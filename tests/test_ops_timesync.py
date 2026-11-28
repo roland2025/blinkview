@@ -544,8 +544,8 @@ class TestOffsetGate:
     @pytest.mark.parametrize("run, moved", [(0, False), (OFFSET_GATE_MAX_RUN, True)])
     def test_a_long_gated_run_lets_the_next_pong_through(self, run, moved):
         """A steady 2.05 ms link, then one pong 1 ms longer on the return path: gated it leaves the model where it
-        was, unless OFFSET_GATE_MAX_RUN pongs in a row were gated already; then it moves the offset by 1/8 of
-        the 0.5 ms it reads."""
+        was, unless OFFSET_GATE_MAX_RUN pongs in a row were gated already; then it moves the offset by the settled
+        gain (1/64, the drift history is full after 100 pongs) of the 0.5 ms it reads."""
         engine, sync = _engine(), _sync()
         host0, dev0 = 1_795_000_000_000_000_000, 10**12
         for i in range(100):
@@ -561,9 +561,32 @@ class TestOffsetGate:
         assert accepted
         shift = _project(sync, probe) - before
         if moved:
-            assert 50_000 < shift < 75_000, shift
+            assert 6_500 < shift < 9_000, shift
         else:
             assert abs(shift) < 1_000, shift
+
+
+@pytest.mark.parametrize("n_steady, gain", [(30, 1 / 8), (100, 1 / 64)])
+def test_the_offset_gain_drops_once_the_drift_history_is_full(n_steady, gain):
+    """1/8 of a residual per pong while the drift is still being measured (the loop has to follow the drift
+    itself then; at 1/64 a cold start lagged a 10 ppm clock by up to 0.9 ms on the BlinkSync rig), 1/64 once
+    the drift history is full. The residual here: the device clock steps 200 us, the RTT stays the same."""
+    engine, sync = _engine(), _sync()
+    host0, dev0 = 1_795_000_000_000_000_000, 10**12
+    for i in range(n_steady):
+        dev = dev0 + i * 10**9 + 1_025_000
+        nb_sync_kernel(host0 + i * 10**9, dev, dev, host0 + i * 10**9 + 2_050_000, engine, sync, False)
+    assert (int(engine.scalars[IDX_PPB_COUNT]) == len(engine.ppb_hist)) == (gain < 1 / 8)
+    probe = dev0 + n_steady * 10**9
+    before = _project(sync, probe)
+
+    tx = host0 + n_steady * 10**9
+    dev = probe + 1_025_000 - 200_000
+    accepted, *_ = nb_sync_kernel(tx, dev, dev, tx + 2_050_000, engine, sync, False)
+
+    assert accepted
+    shift = _project(sync, probe) - before
+    assert abs(shift - 200_000 * gain) < 1_500, shift
 
 
 def test_rtt_rank_matches_a_sort():

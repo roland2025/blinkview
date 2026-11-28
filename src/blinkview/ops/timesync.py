@@ -21,6 +21,11 @@ MAX_RTT_SKIPS = 20
 # These constants are what kill the staircase. See nb_sync_kernel, step 4b.
 PHASE_GAIN_SHIFT = 3  # steady-state damping: take 1/8 of the
 # residual per sample instead of all of it
+# ...and 1/64 once the drift history is full (PPB history length samples). Until a drift is measured the loop
+# has to follow the drift itself and lags it by ~ drift x ping period x (2^shift - 1): 0.65-0.87 ms for the
+# first 1-2 minutes of a cold start at 1/64, as at 1/8 only ~0.1 ms. Settled, 1/64 halves the offset sd on the
+# BlinkSync rig (replayed: esp_b 7.1 -> 3.6 us, nRFs 29-31 -> 19-22 us, ESP32 over Wi-Fi 78-125 -> 26-42 us).
+PHASE_GAIN_SHIFT_SETTLED = 6
 PHASE_WARMUP_SAMPLES = 8  # snap fully for the first N samples so
 # initial lock-on isn't artificially slow
 
@@ -302,8 +307,12 @@ def nb_sync_kernel(pc_tx, phone_mono, phone_boot, pc_rx, engine: EngineState, sy
                 # one clean jump.
                 new_offset = raw_offset
             else:
-                # Steady state: take a damped fraction of the residual.
-                new_offset = predicted_offset + (phase_error >> PHASE_GAIN_SHIFT)
+                # Steady state: take a damped fraction of the residual, a smaller one once the drift is settled.
+                # The count is from before this pong's drift sample; a reboot clears it, back to the faster gain.
+                gain_shift = PHASE_GAIN_SHIFT
+                if sc[IDX_PPB_COUNT] >= len(ppb_hist):
+                    gain_shift = PHASE_GAIN_SHIFT_SETTLED
+                new_offset = predicted_offset + (phase_error >> gain_shift)
 
     # 5. Fixed-Point Drift Calculation (ABSOLUTE DRIFT FIX)
     ppb_scale = 1_000_000_000
