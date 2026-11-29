@@ -122,6 +122,30 @@ def test_bake_text_search_matches_device_and_module_names(log_filter):
     assert arrays.mod_mask[module.id]
 
 
+class _GrowingDict(dict):
+    """A registry dict a pipeline thread is adding to while it is iterated."""
+
+    def __iter__(self):
+        raise RuntimeError("dictionary changed size during iteration")
+
+    def items(self):
+        raise RuntimeError("dictionary changed size during iteration")
+
+    keys = values = items
+
+
+def test_bake_text_search_does_not_iterate_the_registry_dicts(log_filter):
+    registry = log_filter.registry
+    module = registry.get_device("phone").get_module("wifi")
+    registry.devices = _GrowingDict(registry.devices)
+    registry.modules = _GrowingDict(registry.modules)
+
+    log_filter.set_text_filter("wifi")
+    arrays = log_filter.bake_text_search()
+
+    assert arrays.mod_mask[module.id]
+
+
 @pytest.mark.parametrize(
     "text,expected",
     [

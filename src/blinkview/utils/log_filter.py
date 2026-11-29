@@ -120,9 +120,11 @@ class LogFilter:
         cache_key = (self.text_filter_text, len(self.registry.devices), len(self.registry.modules))
         if self._text_baked_key != cache_key or self._text_baked_arrays is None:
             self._text_baked_key = cache_key
-            self._text_baked_arrays = build_text_search_arrays(
-                self.text_filter_text, self.registry.devices, self.registry.modules
-            )
+            # From the registry's lists, not its dicts: this runs on the UI thread while a pipeline
+            # thread registers modules, and iterating a growing dict raises (seen on a live phone)
+            devices = {device.id: device for device in self.registry.get_all_devices()}
+            modules = {module.id: module for module in self.registry.get_all_modules()}
+            self._text_baked_arrays = build_text_search_arrays(self.text_filter_text, devices, modules)
         return self._text_baked_arrays
 
     def bake_process_filter(self, pid_history) -> ProcessFilter:
