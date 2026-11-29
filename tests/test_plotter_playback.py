@@ -67,6 +67,36 @@ def test_live_fetch_discovers_and_populates_the_module_buffer(plotter):
     assert buf.size > 0
 
 
+def test_background_tab_skips_the_regular_tick_and_catches_up_when_shown(plotter, qtbot):
+    from qtpy.QtWidgets import QTabWidget, QWidget
+
+    tabs = QTabWidget()
+    qtbot.addWidget(tabs)
+    tabs.addTab(QWidget(), "front")
+    tabs.addTab(plotter, "plot")
+    tabs.show()
+    assert not plotter.isVisible()
+
+    for _ in range(3):
+        plotter._last_update_ns = 0  # past the throttle gate, so only visibility can skip
+        plotter.apply_updates()
+    assert plotter.module not in plotter.buffers
+
+    tabs.setCurrentWidget(plotter)
+    buf = plotter.buffers.get(plotter.module)
+    assert buf is not None and buf.size > 0
+
+    # The fixture's qtbot teardown owns the plotter; the tab widget would delete it first
+    tabs.removeTab(tabs.indexOf(plotter))
+    plotter.setParent(None)
+
+
+def test_forced_update_runs_while_hidden(plotter):
+    assert not plotter.isVisible()
+    plotter.apply_updates(force=True)
+    assert plotter.module in plotter.buffers
+
+
 def test_replay_follow_populates_a_separate_replay_buffer_without_touching_the_live_ring(plotter):
     for _ in range(3):
         plotter.apply_updates(force=True)
@@ -349,10 +379,13 @@ def _push_second_module(plotter, base_ts_ns):
 
 
 @pytest.mark.parametrize("browsing", [False, True], ids=["paused_following", "browsing_panned_window"])
-def test_module_dropped_during_stationary_replay_gets_replay_data(plotter, browsing):
+def test_module_dropped_during_stationary_replay_gets_replay_data(plotter, browsing, monkeypatch):
     """Dropping a module onto the plotter while REPLAY is stationary used to add it to the legend
     (live-edge discovery) but never fetch its replay window: the follow fetch only runs while the
     playhead moves and the browse fetch only on pan/zoom, so its curve stayed empty."""
+    # The regular ticks below skip a hidden plot; showing it would run a forced update in
+    # showEvent, which would do the pending fetch this test is about.
+    monkeypatch.setattr(plotter, "isVisible", lambda: True)
     for _ in range(3):
         plotter.apply_updates(force=True)
 

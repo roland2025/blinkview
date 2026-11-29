@@ -21,6 +21,8 @@ from blinkview.core.config_schema import (
     check_change,
     check_config,
     for_agent,
+    parse_plot_duration,
+    parse_plot_rate_hz,
     schema_at,
 )
 from blinkview.core.factory_category_registry import build_system_factory_registry
@@ -145,6 +147,24 @@ def test_changed_entries_names_each_entry_that_differs():
 
     assert changed_entries(before, after) == ["/central", "/pipelines/pipe_a", "/sources/src_b", "/version"]
     assert changed_entries(before, deepcopy(before)) == []
+
+
+def test_a_by_id_root_added_whole_names_its_entries():
+    assert changed_entries({}, {"plots": {"plot_a": {"name": "A"}}}) == ["/plots/plot_a"]
+    assert changed_entries({"watches": {"w": {}}}, {}) == ["/watches/w"]
+
+
+@pytest.mark.parametrize(
+    "text, seconds", [("60s", 60.0), ("5m", 300.0), ("1h", 3600.0), ("10", 10.0), (" 2M ", 120.0), ("5 min", None), (5, None)]
+)
+def test_plot_duration(text, seconds):
+    assert parse_plot_duration(text) == seconds
+
+
+@pytest.mark.parametrize("text, hz", [("30 Hz", 30), ("1hz", 1), ("60", 60), ("0 Hz", None), ("fast", None), (30, None)])
+def test_plot_rate(text, hz):
+    # 0 Hz has no redraw interval: the plot would divide by it
+    assert parse_plot_rate_hz(text) == hz
 
 
 def test_check_change_refuses_only_what_the_edit_itself_breaks(factories):

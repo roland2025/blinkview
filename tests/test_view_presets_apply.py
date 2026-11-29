@@ -146,7 +146,7 @@ class TestViewMenu:
         return [(a.text(), a.isEnabled()) for a in main_window.view_menu.actions() if not a.isSeparator()]
 
     def test_toolbar_order(self, main_window):
-        """Menu, View, Rotate, Playback, Devices | Live Logs, System Logs, Telemetry, Watch | rate."""
+        """Menu, View, Rotate, Playback, Devices | Live Logs, System Logs, Telemetry, Watch, Plot | rate."""
         labels = []
         for action in main_window.toolbar.actions():
             if action.isSeparator():
@@ -158,7 +158,7 @@ class TestViewMenu:
 
         assert labels == [
             "Menu", "View", "Rotate", "Playback", "Devices", "|",
-            "Live Logs", "System Logs", "Telemetry", "Watch", "|", "rate",
+            "Live Logs", "System Logs", "Telemetry", "Watch", "Plot", "|", "rate",
         ]  # fmt: skip
 
     def test_playback_toggle_is_not_duplicated_in_the_view_menu(self, main_window):

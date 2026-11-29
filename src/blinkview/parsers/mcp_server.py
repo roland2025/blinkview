@@ -15,6 +15,7 @@ from blinkview.core.agent_log_read import current_sequence, list_modules, read_l
 from blinkview.core.agent_telemetry import telemetry_latest, telemetry_series
 from blinkview.core.config_schema import (
     CONFIG_ROOTS,
+    PLOTS_ROOT,
     WATCHES_ROOT,
     ConfigPatchError,
     changed_entries,
@@ -48,6 +49,9 @@ _NO_FILE_EDIT_HINT = (
     "Do not edit the profile's files directly instead: the user turned this off. "
     "Tell them what you wanted to change; they can allow it in this pipeline's settings."
 )
+
+# `open_view` kinds and where their saved views are in the GUI config
+_VIEW_ROOTS = {"watch": WATCHES_ROOT, "plot": PLOTS_ROOT}
 
 # Key prefixes of the watch entries that need a key, as the watch window generates them.
 _WATCH_KEY_PREFIXES = {"row": "row", "button": "btn", "group_start": "grp_start", "group_end": "grp_end"}
@@ -136,13 +140,13 @@ def _int_arg(args: dict, name: str, required: bool = False, default=None) -> int
 )
 @configuration_property(
     "allow_watches",
-    title="Agent may create and change watch lists",
+    title="Agent may create and change watch lists and plot views",
     type="boolean",
     default=True,
     required=True,
     ui_order=7,
-    description="Lets the agent create, change and open watch lists (Watches menu). Each change is shown "
-    "with an Undo button.",
+    description="Lets the agent create, change and open watch lists (Watch menu) and saved plot views "
+    "(Plot menu). Each change is shown with an Undo button.",
 )
 @configuration_property(
     "allow_post",
@@ -455,7 +459,7 @@ Connect an agent with `claude mcp add blinkview -- blink mcp`."""
 
     def _config_target(self, args: dict, write: bool):
         """(ConfigManager, name) of a tool's `target`: the profile, or the GUI's own config
-        (the watch lists). With `write`, refused unless the pipeline allows changing it."""
+        (the watch lists and plot views). With `write`, refused unless the pipeline allows changing it."""
         target = args.get("target", "profile")
         registry = self.shared.registry
         if target == "profile":
@@ -467,10 +471,11 @@ Connect an agent with `claude mcp add blinkview -- blink mcp`."""
         if target == "gui":
             if write and not self.allow_watches:
                 raise AgentApiError(
-                    f"changing watch lists is turned off on the '{self.name}' pipeline. {_NO_FILE_EDIT_HINT}"
+                    f"changing watch lists and plot views is turned off on the '{self.name}' pipeline. "
+                    f"{_NO_FILE_EDIT_HINT}"
                 )
             if registry.gui_config is None:
-                raise AgentApiError("this BlinkView runs without a window: it has no watch lists")
+                raise AgentApiError("this BlinkView runs without a window: it has no watch lists or plot views")
             return registry.gui_config, target
         raise AgentApiError("'target' must be 'profile' or 'gui'")
 
@@ -612,11 +617,12 @@ Connect an agent with `claude mcp add blinkview -- blink mcp`."""
     def _tool_open_view(self, args: dict) -> dict:
         manager, _target = self._config_target({"target": "gui"}, write=False)
         kind, view_id = args.get("kind", "watch"), args.get("id")
-        if kind != "watch":
-            raise AgentApiError("'kind' must be 'watch'")
-        watches = manager.get_by_path(f"/{WATCHES_ROOT}") or {}
-        if view_id not in watches:
-            raise AgentApiError(f"no watch '{view_id}', have: {sorted(watches)}")
+        root = _VIEW_ROOTS.get(kind)
+        if root is None:
+            raise AgentApiError(f"'kind' must be one of {sorted(_VIEW_ROOTS)}")
+        views = manager.get_by_path(f"/{root}") or {}
+        if view_id not in views:
+            raise AgentApiError(f"no {kind} '{view_id}', have: {sorted(views)}")
         return {"kind": kind, "id": view_id, "opened": self.shared.registry.open_view(kind, view_id)}
 
     def _tool_command(self, args: dict) -> dict:

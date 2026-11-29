@@ -32,6 +32,7 @@ from shiboken6 import isValid
 from blinkview import __version__ as blinkview_version
 from blinkview.core.batch_queue import BatchQueue
 from blinkview.core.config_manager import ConfigManager
+from blinkview.core.config_schema import PLOTS_ROOT, WATCHES_ROOT
 from blinkview.ui.constants import WidgetName
 from blinkview.ui.gui_context import GUIContext
 from blinkview.ui.native_dark_mode import set_native_dark_mode
@@ -49,6 +50,7 @@ from blinkview.ui.widgets.device_sidebar import DeviceSidebarWidget
 from blinkview.ui.widgets.message_box import MessageBox
 from blinkview.ui.widgets.pipelines_sidebar import PipelinesSidebarWidget
 from blinkview.ui.widgets.playback_control import PlaybackControlWidget
+from blinkview.ui.widgets.plotter import add_plot_view, plot_view_title
 from blinkview.ui.widgets.TelemetryWatch import TelemetryWatch
 from blinkview.ui.widgets.title_bar import TitleBar
 from blinkview.ui.widgets.toast import ToastManager, ToastType
@@ -81,6 +83,9 @@ USER_NOTICE_ACTION_SECONDS = 20.0
 
 # How often to check whether the profile files were saved by someone else (one stat() each).
 PROFILE_WATCH_INTERVAL_MS = 2000
+
+# The saved views of the toolbar's Watch and Plot menus: kind -> (label, GUI config root).
+_SAVED_VIEW_KINDS = {"watch": ("Watch", WATCHES_ROOT), "plot": ("Plot", PLOTS_ROOT)}
 
 
 class _ShutdownWorker(QObject):
@@ -266,7 +271,7 @@ class BlinkMainWindow(QMainWindow):
         gui_config = ConfigManager(
             fm.get_config_path("gui"),
             fm.get_session_path("gui", suffix="autosave"),
-            {"watches": {}},
+            {"watches": {}, "plots": {}},
         )
 
         self.gui_context.set_gui_config_handler(gui_config)
@@ -365,7 +370,7 @@ class BlinkMainWindow(QMainWindow):
                 "closed there) and start a fresh one - every view starts over empty.\n"
                 "Right-click to name the new session first."
             )
-        # Toolbar order: Menu, View, Rotate, Playback, Devices | Live Logs, System Logs, Telemetry, Watch | rate.
+        # Toolbar order: Menu, View, Rotate, Playback, Devices | Live Logs, System Logs, Telemetry, Watch, Plot | rate.
         # Rotate/Playback/Devices are created further down than the log buttons, so they're inserted
         # in front of Live Logs rather than appended.
         self.rotate_tool_action = self.toolbar.insertWidget(self.btn_open_logs, self.rotate_button)
@@ -375,6 +380,13 @@ class BlinkMainWindow(QMainWindow):
         self.watch_button.clicked.connect(self.show_watch_menu)
 
         self.toolbar.addWidget(self.watch_button)
+
+        # Saved plot views (wiki:plans/saved-plot-views.md), the same menu shape as Watch.
+        self.plot_button = QToolButton()
+        self.plot_button.setText("Plot")
+        self.plot_button.setToolTip("Open a saved plot view, or start a new one")
+        self.plot_button.clicked.connect(self.show_plot_menu)
+        self.toolbar.addWidget(self.plot_button)
 
         # --- Sidebar Setup ---
         self.sources_dock = QDockWidget("Sources", self)
@@ -554,6 +566,7 @@ class BlinkMainWindow(QMainWindow):
         self.sources_node.on_update(self.sync_device_toolbars)
 
         self.watches_node = None
+        self.plots_node = None
 
         # Shutdown-time compression progress state (see closeEvent) - kept as instance attrs so
         # the toast/thread/worker aren't garbage-collected mid-flight.
@@ -1496,13 +1509,16 @@ class BlinkMainWindow(QMainWindow):
     def _on_view_requested(self, kind: str, view_id: str):
         """A view asked for from another thread (see _ViewRequestBridge). An open one is
         brought forward instead of opened twice (create_widget)."""
-        if kind != "watch":
-            return
-        # Not through open_watch: its node only exists once the Watches menu was opened.
-        watch = self.gui_context.gui_config.get_by_path(f"/watches/{view_id}")
-        if isinstance(watch, dict):
-            name = watch.get("name", "Default")
-            self.create_widget(WidgetName.TELEMETRY_WATCH, f"Watch {name}", params={"id": view_id})
+        # Not through open_watch/open_plot: their node only exists once the menu was opened.
+        if kind == "watch":
+            watch = self.gui_context.gui_config.get_by_path(f"/watches/{view_id}")
+            if isinstance(watch, dict):
+                name = watch.get("name", "Default")
+                self.create_widget(WidgetName.TELEMETRY_WATCH, f"Watch {name}", params={"id": view_id})
+        elif kind == "plot":
+            view = self.gui_context.gui_config.get_by_path(f"/{PLOTS_ROOT}/{view_id}")
+            if isinstance(view, dict):
+                self._open_plot_widget(view_id, view.get("name") or view_id)
 
     def _on_session_rotation_requested(self, request: _SessionRotationRequest):
         """A rotation asked for from another thread (see _SessionRotationBridge)."""
@@ -1748,60 +1764,99 @@ class BlinkMainWindow(QMainWindow):
                 print(f"[UI] Removed toolbar for: {source_id}")
 
     def show_watch_menu(self):
-        """Triggered by the button click."""
+        """Triggered by the Watch button."""
+        self._show_saved_view_menu("watch")
+
+    def show_plot_menu(self):
+        """Triggered by the Plot button."""
+        self._show_saved_view_menu("plot")
+
+    def _show_saved_view_menu(self, kind: str):
+        """The Watch or Plot menu: the saved views of that kind in the GUI config, plus "+ New"."""
+        label, root = _SAVED_VIEW_KINDS[kind]
+        button = self.watch_button if kind == "watch" else self.plot_button
+        node_attr = f"{root}_node"
+
         # Create the temporary menu
         menu = QMenu(self)
         menu.setAttribute(Qt.WA_DeleteOnClose)
 
         # Necessary only now: Create the node
-        node_didnt_exist = self.watches_node is None
+        node_didnt_exist = getattr(self, node_attr) is None
         if node_didnt_exist:
-            self.watches_node = self.gui_context.gui_config_manager.create_node(
-                "/watches", on_update=lambda config, schema: self._rebuild_menu(menu, config)
+            setattr(
+                self,
+                node_attr,
+                self.gui_context.gui_config_manager.create_node(
+                    f"/{root}", on_update=lambda config, schema: self._rebuild_menu(menu, config, kind)
+                ),
             )
+        node = getattr(self, node_attr)
 
         # Initial Build (likely shows "Loading..." the first time)
-        self._rebuild_menu(menu, None if node_didnt_exist else self.watches_node.config)
+        self._rebuild_menu(menu, None if node_didnt_exist else node.config, kind)
 
         # Position and Show
-        pos = self.watch_button.mapToGlobal(self.watch_button.rect().bottomLeft())
+        pos = button.mapToGlobal(button.rect().bottomLeft())
         menu.exec(pos)
 
         # Cleanup: When the menu closes, stop listening to updates to prevent
         # the menu from trying to update while it's being garbage collected.
-        print("[UI] Watch menu closed")
+        dev_print(f"[UI] {label} menu closed")
         if node_didnt_exist:
             try:
-                self.watches_node.signal_received.disconnect()
+                node.signal_received.disconnect()
             except (RuntimeError, TypeError):
                 pass
 
-    def _rebuild_menu(self, menu: QMenu, config: Optional[dict]):
-        # print(f"[UI] Rebuilding menu for: {config}")
+    def _rebuild_menu(self, menu: QMenu, config: Optional[dict], kind: str = "watch"):
         """Wipes the menu and populates it with current data."""
         if not menu:
             return
+        label, _root = _SAVED_VIEW_KINDS[kind]
+        open_fn = self.open_watch if kind == "watch" else self.open_plot
+        plural = f"{label.lower()}es" if kind == "watch" else f"{label.lower()} views"
 
         menu.clear()
 
         if config is None:
             # loading
-            act = menu.addAction("Loading watches...")
+            act = menu.addAction(f"Loading {plural}...")
             act.setEnabled(False)
             return
 
         if not config:
-            # Check if we are still waiting on the first fetch
-            act = menu.addAction("No saved watches")
+            act = menu.addAction(f"No saved {plural}")
             act.setEnabled(False)
         else:
-            for watch_id, data in sorted(config.items()):
-                name = data.get("name", f"Watch {watch_id}")
+            for view_id, data in sorted(config.items()):
+                name = data.get("name", f"{label} {view_id}")
                 action = menu.addAction(name)
-                action.triggered.connect(lambda _, wid=watch_id: self.open_watch(wid))
+                action.triggered.connect(lambda _, vid=view_id: open_fn(vid))
 
         menu.addSeparator()
-        menu.addAction("+ New Watch...").triggered.connect(lambda: self.open_watch(None))
+        menu.addAction(f"+ New {label}...").triggered.connect(lambda: open_fn(None))
+
+    def open_plot(self, plot_id=None):
+        """Opens a saved plot view, or (no plot_id) asks for a name and starts a new, empty one."""
+        if plot_id is None:
+            name, ok = QInputDialog.getText(
+                self, titled("New Plot View"), "Name for the new plot view:", text="New Plot"
+            )
+            if not ok or not name.strip():
+                return None
+            name = name.strip()
+            plot_id, _write = add_plot_view(
+                self.gui_context.gui_config_manager.manager,
+                self.gui_context.registry.system_ctx.tasks.run_task,
+                name,
+            )
+        else:
+            name = (self.plots_node.get(plot_id) or {}).get("name") or plot_id
+        return self._open_plot_widget(plot_id, name)
+
+    def _open_plot_widget(self, plot_id: str, name: str):
+        return self.create_widget(WidgetName.TELEMETRY_PLOTTER, plot_view_title(name), params={"id": plot_id})
 
     def open_watch(self, watch_id=None):
         """Opens a Telemetry Watch tab for the given watch name."""

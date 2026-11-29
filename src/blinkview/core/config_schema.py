@@ -14,6 +14,7 @@ together instead of handing both to `jsonschema`.
 
 Pure functions on dicts and a FactoryRegistry: no Qt, no numba, no running registry."""
 
+import re
 from typing import Any, List, NamedTuple, Optional, Tuple
 
 from blinkview.core.constants import FactoryCategory
@@ -31,9 +32,12 @@ CONFIG_ROOTS = {
     "reorder": (FactoryCategory.REORDER, False),
 }
 
-# The GUI config (a second ConfigManager, see BlinkMainWindow) holds the watch lists by id.
+# The GUI config (a second ConfigManager, see BlinkMainWindow) holds the watch lists and the
+# saved plot views by id.
 WATCHES_ROOT = "watches"
-_BY_ID_ROOTS = frozenset([WATCHES_ROOT, *(root for root, (_category, by_id) in CONFIG_ROOTS.items() if by_id)])
+PLOTS_ROOT = "plots"
+GUI_ROOTS = (WATCHES_ROOT, PLOTS_ROOT)
+_BY_ID_ROOTS = frozenset([*GUI_ROOTS, *(root for root, (_category, by_id) in CONFIG_ROOTS.items() if by_id)])
 
 # What each kind of watch entry needs (ui/widgets/TelemetryWatch.py reads these without a default)
 # and may also have. A row shows the latest value of its modules; a button sends a command.
@@ -44,6 +48,30 @@ WATCH_ENTRY_FIELDS = {
     "group_start": (("key",), ("label",)),
     "group_end": (("key",), ()),
 }
+
+# The fields of a saved plot view (ui/widgets/plotter.py restores these) and their JSON types.
+# A view may leave any of them out but `name`: the plot ignores a view without one.
+PLOT_VIEW_FIELDS = {
+    "id": "string",
+    "name": "string",
+    "series": "array",
+    "modules": "array",
+    "is_split": "boolean",
+    "view_duration": "string",
+    "show_overview": "boolean",
+    "update_freq": "string",
+}
+PLOT_SERIES_FIELDS = {
+    "module": "string",
+    "index": "integer",
+    "name": "string",
+    "color": "string",
+    "visible": "boolean",
+    "is_discrete": "boolean",
+}
+_PLOT_DURATION_RE = re.compile(r"^(\d*\.?\d+)\s*([smh]?)$")
+_PLOT_DURATION_UNITS_S = {"": 1.0, "s": 1.0, "m": 60.0, "h": 3600.0}
+_PLOT_RATE_RE = re.compile(r"^\s*(\d+)\s*(hz)?\s*$", re.IGNORECASE)
 
 # Pipelines an outside edit may not touch: they decide what the editor itself is allowed to do.
 PROTECTED_PIPELINE_TYPES = ("mcp_server",)
@@ -248,6 +276,10 @@ def changed_entries(before: dict, after: dict) -> List[str]:
         if old == new:
             continue
         by_id = root in _BY_ID_ROOTS
+        if by_id:
+            # A root added or removed whole still names the entries in it, not just itself
+            old = {} if old is None else old
+            new = {} if new is None else new
         if by_id and isinstance(old, dict) and isinstance(new, dict):
             changed.extend(f"/{root}/{key}" for key in sorted(set(old) | set(new)) if old.get(key) != new.get(key))
         else:
@@ -422,15 +454,112 @@ def check_watches(config: dict, known_modules=None) -> ConfigCheck:
     return check
 
 
-def check_gui_change(before: dict, after: dict, known_modules=None) -> List[str]:
-    """check_change for the GUI config: only the watch lists may change. Raises
-    ConfigPatchError, or returns the warnings the edit adds."""
-    for path in changed_entries(before, after):
-        if split_path(path)[0] != WATCHES_ROOT:
-            raise ConfigPatchError(f"'{path}' cannot be changed here, only /{WATCHES_ROOT}")
+def parse_plot_duration(text: Any) -> Optional[float]:
+    """A plot's time window, '10s' / '5m' / '2h' (no unit: seconds), in seconds; None when it is
+    not one."""
+    if not isinstance(text, str):
+        return None
+    match = _PLOT_DURATION_RE.match(text.lower().strip())
+    if not match:
+        return None
+    return float(match.group(1)) * _PLOT_DURATION_UNITS_S[match.group(2)]
 
-    old, new = check_watches(before, known_modules), check_watches(after, known_modules)
-    errors = [error for error in new.errors if error not in old.errors]
+
+def parse_plot_rate_hz(text: Any) -> Optional[int]:
+    """A plot's redraw rate, '30 Hz', in Hz; None when it is not one or is 0 (no interval)."""
+    match = _PLOT_RATE_RE.match(text) if isinstance(text, str) else None
+    hz = int(match.group(1)) if match else 0
+    return hz or None
+
+
+def _plot_field_ok(expected: str, value: Any) -> bool:
+    # _matches_type lets any value through as an array: elsewhere the schema walk checks arrays
+    return isinstance(value, list) if expected == "array" else _matches_type(expected, value)
+
+
+def _check_module_names(names: Any, path: str, check: ConfigCheck, known_modules) -> None:
+    if not isinstance(names, list) or not all(isinstance(m, str) and "." in m for m in names):
+        check.errors.append(f"{path}: expected a list of 'device.module' names")
+        return
+    if known_modules is not None:
+        for name in names:
+            if name not in known_modules:
+                check.warnings.append(f"{path}: no module '{name}' has logged in this session")
+
+
+def check_plots(config: dict, known_modules=None) -> ConfigCheck:
+    """The saved plot views of a GUI config: what a plot needs to open one. An unknown module is
+    a warning, as for watches: opening the view registers it under that name."""
+    check = ConfigCheck([], [])
+    plots = config.get(PLOTS_ROOT)
+    if plots is None:
+        return check
+    if not isinstance(plots, dict):
+        check.errors.append(f"/{PLOTS_ROOT}: expected an object of plot views by id, got {_describe(plots)}")
+        return check
+
+    for plot_id, view in plots.items():
+        path = f"/{PLOTS_ROOT}/{plot_id}"
+        if not isinstance(view, dict):
+            check.errors.append(f"{path}: expected an object, got {_describe(view)}")
+            continue
+        if not isinstance(view.get("name"), str) or not view["name"].strip():
+            check.errors.append(f"{path}: 'name' must be a non-empty string")
+        if view.get("id", plot_id) != plot_id:
+            check.errors.append(f"{path}: 'id' must be the view's key '{plot_id}', got {_describe(view['id'])}")
+        for field, value in view.items():
+            expected = PLOT_VIEW_FIELDS.get(field)
+            if expected is None:
+                check.warnings.append(f"{path}: unknown key '{field}' (a plot view has: {', '.join(PLOT_VIEW_FIELDS)})")
+            elif not _plot_field_ok(expected, value):
+                check.errors.append(f"{path}/{field}: expected {expected}, got {_describe(value)}")
+
+        duration = view.get("view_duration")
+        if isinstance(duration, str) and not (parse_plot_duration(duration) or 0) > 0:
+            check.errors.append(f"{path}/view_duration: expected a time like '60s', '5m' or '1h', got {duration!r}")
+        rate = view.get("update_freq")
+        if isinstance(rate, str) and parse_plot_rate_hz(rate) is None:
+            check.errors.append(f"{path}/update_freq: expected a rate like '30 Hz', got {rate!r}")
+        if isinstance(view.get("modules"), list):
+            _check_module_names(view["modules"], f"{path}/modules", check, known_modules)
+
+        series = view.get("series")
+        if not isinstance(series, list):
+            continue
+        for index, entry in enumerate(series):
+            entry_path = f"{path}/series/{index}"
+            if not isinstance(entry, dict):
+                check.errors.append(f"{entry_path}: expected an object, got {_describe(entry)}")
+                continue
+            # The plot skips a series without these two instead of showing it.
+            if not isinstance(entry.get("index"), int) or isinstance(entry["index"], bool) or entry["index"] < 0:
+                check.errors.append(f"{entry_path}: needs 'index', the module's channel (0 for its first value)")
+            _check_module_names([entry.get("module")], f"{entry_path}/module", check, known_modules)
+            for field, value in entry.items():
+                expected = PLOT_SERIES_FIELDS.get(field)
+                if expected is None:
+                    known = ", ".join(PLOT_SERIES_FIELDS)
+                    check.warnings.append(f"{entry_path}: unknown key '{field}' (a series has: {known})")
+                elif field not in ("module", "index") and not _plot_field_ok(expected, value):
+                    check.errors.append(f"{entry_path}/{field}: expected {expected}, got {_describe(value)}")
+    return check
+
+
+def check_gui_change(before: dict, after: dict, known_modules=None) -> List[str]:
+    """check_change for the GUI config: only the watch lists and the plot views may change.
+    Raises ConfigPatchError, or returns the warnings the edit adds."""
+    for path in changed_entries(before, after):
+        if split_path(path)[0] not in GUI_ROOTS:
+            allowed = " and ".join(f"/{root}" for root in GUI_ROOTS)
+            raise ConfigPatchError(f"'{path}' cannot be changed here, only {allowed}")
+
+    errors, warnings = [], []
+    for what, check_root in (("watch", check_watches), ("plot view", check_plots)):
+        old, new = check_root(before, known_modules), check_root(after, known_modules)
+        new_errors = [error for error in new.errors if error not in old.errors]
+        if new_errors:
+            errors.append(f"it would leave a {what} unusable:\n" + "\n".join(new_errors))
+        warnings.extend(warning for warning in new.warnings if warning not in old.warnings)
     if errors:
-        raise ConfigPatchError("the patch was not applied, it would leave a watch unusable:\n" + "\n".join(errors))
-    return [warning for warning in new.warnings if warning not in old.warnings]
+        raise ConfigPatchError("the patch was not applied, " + "\n".join(errors))
+    return warnings

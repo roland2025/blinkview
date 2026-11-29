@@ -1121,15 +1121,66 @@ def test_a_watch_is_edited_by_patch_and_bad_edits_are_refused(registry, run_dir,
     assert gui.config.get_full_config() == before
 
 
+def test_a_plot_view_is_written_by_patch_and_opened(registry, run_dir, gui):
+    registry.id_registry.get_device("board").get_module("battery")
+    view = {
+        "name": "Battery",
+        "series": [{"module": "board.battery", "index": 0, "name": "vbat"}, {"module": "board.motor", "index": 1}],
+        "view_duration": "5m",
+    }
+    # The fixture's GUI config predates plot views: /plots is added with the view inside.
+    created = _call(
+        run_dir,
+        "apply_config_patch",
+        target="gui",
+        patch=[{"op": "add", "path": "/plots", "value": {"plot_battery": view}}],
+    )
+
+    assert created["applied"] is True and created["changed"] == ["/plots/plot_battery"]
+    assert created["warnings"] == ["/plots/plot_battery/series/1/module: no module 'board.motor' has logged in this session"]
+    assert gui.config.get_by_path("/plots/plot_battery") == view
+    assert _call(run_dir, "open_view", kind="plot", id="plot_battery") == {
+        "kind": "plot",
+        "id": "plot_battery",
+        "opened": True,
+    }
+    assert gui.opened == [("plot", "plot_battery")]
+
+    before = gui.config.get_full_config()
+    path = "/plots/plot_battery"
+    for op, message in [
+        ({"op": "replace", "path": "/name", "value": " "}, "'name' must be a non-empty string"),
+        ({"op": "add", "path": "/id", "value": "other"}, "'id' must be the view's key"),
+        ({"op": "replace", "path": "/series", "value": "board.battery"}, "series: expected array"),
+        ({"op": "add", "path": "/series/-", "value": {"module": "board.battery"}}, "series/2: needs 'index'"),
+        ({"op": "add", "path": "/series/-", "value": {"module": "nodot", "index": 0}}, "'device.module' names"),
+        ({"op": "add", "path": "/series/0/visible", "value": "yes"}, "series/0/visible: expected boolean"),
+        ({"op": "replace", "path": "/view_duration", "value": "5 minutes"}, "a time like '60s'"),
+        ({"op": "add", "path": "/update_freq", "value": "0 Hz"}, "a rate like '30 Hz'"),
+        ({"op": "add", "path": "/is_split", "value": 1}, "is_split: expected boolean"),
+    ]:
+        with pytest.raises(AgentApiError, match=message):
+            _call(run_dir, "apply_config_patch", target="gui", path=path, patch=[op])
+    assert gui.config.get_full_config() == before
+
+    result = _call(run_dir, "apply_config_patch", target="gui", path=path, patch=[{"op": "add", "path": "/zoom", "value": 2}])
+    assert len(result["warnings"]) == 1 and "unknown key 'zoom' (a plot view has: " in result["warnings"][0]
+
+    with pytest.raises(AgentApiError, match="no plot 'nope', have: \\['plot_battery'\\]"):
+        _call(run_dir, "open_view", kind="plot", id="nope")
+    with pytest.raises(AgentApiError, match="'kind' must be one of \\['plot', 'watch'\\]"):
+        _call(run_dir, "open_view", kind="logs", id="plot_battery")
+
+
 def test_allow_watches_off(registry, run_dir, gui):
     registry.config.apply_patch("/pipelines/pipe_mcp", [{"op": "add", "path": "/allow_watches", "value": False}])
     _wait_for(
         lambda: [i for i in agent_api.list_instances(run_dir) if i["info"]["can_edit_watches"] is False],
         what="the restarted server",
     )
-    with pytest.raises(AgentApiError, match="changing watch lists is turned off"):
+    with pytest.raises(AgentApiError, match="changing watch lists and plot views is turned off"):
         _call(run_dir, "create_watch", name="Battery")
-    with pytest.raises(AgentApiError, match="changing watch lists is turned off"):
+    with pytest.raises(AgentApiError, match="changing watch lists and plot views is turned off"):
         _call(run_dir, "apply_config_patch", target="gui", patch=[{"op": "add", "path": "/watches/w", "value": {}}])
     # Reading them is reading: allow_read.
     assert _call(run_dir, "get_config", target="gui", path="/watches")["config"] == {}

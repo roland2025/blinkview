@@ -62,7 +62,8 @@ INSTRUCTIONS = (
     "another tool of your own: they go through BlinkView's open probe session, where a second session "
     "can disturb the RTT stream. "
     "`create_watch` puts chosen values in "
-    "a live window for the user. While you work on devices, `post` your progress (steps, results, "
+    "a live window for the user; to plot values over time, write a plot view with "
+    "`apply_config_patch(target='gui', path='/plots/<id>')` and open it with `open_view(kind='plot')`. While you work on devices, `post` your progress (steps, results, "
     "numbers) to BlinkView so the user can follow it there next to the devices' logs. For a whole "
     "recorded session use the shell command `blink export SESSION_ID` (see `blink export --help`)."
 )
@@ -128,8 +129,19 @@ _TARGET_PROPERTY = {
     "type": "string",
     "enum": ["profile", "gui"],
     "description": "Which configuration: 'profile' (default; sources, pipelines, storage) or 'gui' "
-    "(the watch lists, under `/watches/<id>`).",
+    "(the watch lists under `/watches/<id>`, the saved plot views under `/plots/<id>`).",
 }
+_PLOT_VIEW_DESCRIPTION = (
+    "A plot view at `/plots/<id>` (an id of your choice, e.g. 'plot_battery') is an object with `name` "
+    "(the tab title) and `series`: the lines to draw, each `{\"module\": \"device.module\", \"index\": n}` "
+    "where `index` is the module's channel as `telemetry_series` numbers them (0 for its first value), "
+    "optionally `name` (legend), `color` ('#rrggbb'), `visible` and `is_discrete` (a state drawn as "
+    "steps). Optional: `is_split` (one plot per module instead of one shared plot), `view_duration` "
+    "('60s', '5m', '1h'), `show_overview`, and `update_freq`: how often the screen redraws, not a sample "
+    "rate (no data is lost at a low one) - leave it out for the default '1 Hz'. A GUI config without "
+    "`/plots` yet (older profiles) needs `/plots` itself added, with the view inside. Open it with "
+    "`open_view(kind='plot', id=...)`; an open plot follows a later change at once."
+)
 _WATCH_ENTRIES_DESCRIPTION = (
     "A watch's `entries` are shown top to bottom, each an object with a `type`: "
     "`row` (`label`, `modules`: a list of 'device.module' names as `list_modules` gives them, joined with "
@@ -357,8 +369,11 @@ TOOLS = [
         "usually a typo), `undo` (a token: `apply_config_patch(undo=<token>)` reverts this change, as "
         "long as the same place was not changed again) and `seq`, the "
         "log cursor from just before the change. A new entry needs an id of your choice as its key. "
-        "With `target='gui'` it edits the watch lists instead (needs 'Agent may create and change watch "
-        "lists'; an open watch window follows the change at once). " + _WATCH_ENTRIES_DESCRIPTION,
+        "With `target='gui'` it edits the watch lists and plot views instead (needs 'Agent may create "
+        "and change watch lists and plot views'; an open watch or plot follows the change at once). "
+        + _WATCH_ENTRIES_DESCRIPTION
+        + " "
+        + _PLOT_VIEW_DESCRIPTION,
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -411,11 +426,12 @@ TOOLS = [
     {
         "name": "open_view",
         "description": "Opens a view in BlinkView's window, or brings it forward when it is open already. "
-        "`kind` 'watch' with a watch id from `get_config(target='gui', path='/watches', depth=2)`.",
+        "`kind` 'watch' with a watch id from `get_config(target='gui', path='/watches', depth=2)`, "
+        "or 'plot' with a plot view id from `get_config(target='gui', path='/plots', depth=2)`.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "kind": {"type": "string", "enum": ["watch"], "description": "Default 'watch'."},
+                "kind": {"type": "string", "enum": ["watch", "plot"], "description": "Default 'watch'."},
                 "id": {"type": "string"},
                 "instance": _INSTANCE_PROPERTY,
             },

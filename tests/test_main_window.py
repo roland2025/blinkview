@@ -923,6 +923,69 @@ class TestRebuildMenu:
     def test_none_menu_is_a_noop(self, main_window):
         main_window._rebuild_menu(None, {})  # must not raise
 
+    def test_plot_menu_lists_plot_views_plus_new_plot_action(self, main_window):
+        from qtpy.QtWidgets import QMenu
+
+        menu = QMenu()
+        main_window._rebuild_menu(menu, {"plot_b": {"name": "Motor"}, "plot_a": {"name": "Battery"}}, "plot")
+
+        texts = [a.text() for a in menu.actions() if not a.isSeparator()]
+        assert texts == ["Battery", "Motor", "+ New Plot..."]
+
+    def test_empty_plot_menu_says_no_saved_plot_views(self, main_window):
+        from qtpy.QtWidgets import QMenu
+
+        menu = QMenu()
+        main_window._rebuild_menu(menu, {}, "plot")
+
+        texts = [a.text() for a in menu.actions() if not a.isSeparator()]
+        assert texts == ["No saved plot views", "+ New Plot..."]
+
+
+class TestOpenPlot:
+    def test_existing_plot_view_opens_a_tab_named_after_it(self, main_window):
+        main_window.widget_factories[WidgetName.TELEMETRY_PLOTTER] = FakeWidget
+        main_window.plots_node = SimpleNamespace(get=lambda plot_id: {"name": "Battery"})
+
+        main_window.open_plot("plot_1")
+
+        assert main_window.central_tabs.tabText(0) == "Plot Battery"
+        assert main_window.central_tabs.widget(0).params["id"] == "plot_1"
+
+    def test_new_plot_view_is_written_to_the_gui_config_and_opened(self, main_window, qtbot, monkeypatch):
+        from qtpy.QtWidgets import QInputDialog
+
+        main_window.widget_factories[WidgetName.TELEMETRY_PLOTTER] = FakeWidget
+        monkeypatch.setattr(QInputDialog, "getText", staticmethod(lambda *a, **kw: ("Motor", True)))
+
+        main_window.open_plot(None)
+
+        assert main_window.central_tabs.tabText(0) == "Plot Motor"
+        plot_id = main_window.central_tabs.widget(0).params["id"]
+        gui_config = main_window.gui_context.gui_config
+        qtbot.waitUntil(lambda: (gui_config.get_by_path("/plots") or {}).get(plot_id) is not None, timeout=5000)
+        assert gui_config.get_by_path(f"/plots/{plot_id}") == {"id": plot_id, "name": "Motor"}
+
+    def test_cancelled_name_dialog_creates_nothing(self, main_window, monkeypatch):
+        from qtpy.QtWidgets import QInputDialog
+
+        monkeypatch.setattr(QInputDialog, "getText", staticmethod(lambda *a, **kw: ("", False)))
+
+        main_window.open_plot(None)
+
+        assert main_window.central_tabs.count() == 0
+        assert not main_window.gui_context.gui_config.get_by_path("/plots")
+
+    def test_view_request_for_a_plot_opens_it(self, main_window):
+        main_window.widget_factories[WidgetName.TELEMETRY_PLOTTER] = FakeWidget
+        main_window.gui_context.gui_config.apply_patch(
+            "/", [{"op": "add", "path": "/plots", "value": {"plot_1": {"id": "plot_1", "name": "Battery"}}}]
+        )
+
+        main_window._on_view_requested("plot", "plot_1")
+
+        assert main_window.central_tabs.tabText(0) == "Plot Battery"
+
 
 class TestOpenWatch:
     def test_existing_watch_id_opens_a_tab_named_after_it(self, main_window, monkeypatch):

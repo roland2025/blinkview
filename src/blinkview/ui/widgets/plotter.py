@@ -4,7 +4,6 @@
 #
 # Copyright (c) 2026 Roland Uuesoo
 
-import re
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, List, Optional
 
@@ -35,14 +34,65 @@ if TYPE_CHECKING:
 
     from blinkview.core.warmup import NumbaWarmupHelper
 
+from qtpy.QtCore import QTimer, Signal
 from qtpy.QtGui import QAction, QColor
-from qtpy.QtWidgets import QComboBox, QLabel, QMenu, QSizePolicy, QToolBar, QVBoxLayout, QWidget
+from qtpy.QtWidgets import (
+    QComboBox,
+    QInputDialog,
+    QLabel,
+    QMenu,
+    QSizePolicy,
+    QTabWidget,
+    QToolBar,
+    QToolButton,
+    QVBoxLayout,
+    QWidget,
+)
 
+from blinkview.core.config_schema import PLOTS_ROOT, parse_plot_duration, parse_plot_rate_hz
 from blinkview.core.device_identity import ModuleIdentity
 from blinkview.ui.constants import WidgetName
 from blinkview.ui.gui_context import GUIContext
+from blinkview.ui.utils.window_title import titled
 from blinkview.ui.widget_registry import register_widget_factory
+from blinkview.ui.widgets.message_box import MessageBox
 from blinkview.utils.dev_mode import dev_print
+from blinkview.utils.generate_id import generate_id
+
+# The fields of a saved plot view (wiki:plans/saved-plot-views.md) that describe the plot's
+# setup, as opposed to its "id" and "name". A view config may leave any of them out.
+VIEW_SETUP_KEYS = ("modules", "is_split", "series", "view_duration", "show_overview", "update_freq")
+
+# A bound plot writes its setup this long after the last change, so a drop of several modules
+# or a quick run through the duration combo is one write.
+VIEW_SAVE_DELAY_MS = 300
+
+
+def plot_view_title(name: str) -> str:
+    return f"Plot {name}"
+
+
+def add_plot_view(config_manager, run_task, name: str, setup: Optional[dict] = None) -> tuple:
+    """Adds a saved plot view named `name` under /plots of `config_manager` (the GUI config),
+    through `run_task` (the registry's TaskManager.run_task, off the UI thread). Returns
+    (plot_id, Future of the write).
+
+    A GUI config written before saved views existed has no /plots, and a patch adding
+    /plots/<id> does not apply there, so the first view adds /plots itself. The check runs in
+    the same task as the write."""
+    plots = config_manager.get_by_path(f"/{PLOTS_ROOT}")
+    plot_id = generate_id("plot", list(plots) if isinstance(plots, dict) else [])
+    view = {"id": plot_id, "name": name, **(setup or {})}
+
+    def write():
+        current = config_manager.get_by_path(f"/{PLOTS_ROOT}")
+        if isinstance(current, dict):
+            patch = [{"op": "add", "path": f"/{PLOTS_ROOT}/{plot_id}", "value": view}]
+        else:
+            patch = [{"op": "add", "path": f"/{PLOTS_ROOT}", "value": {plot_id: view}}]
+        config_manager.apply_patch("/", patch)
+
+    return plot_id, run_task(write)
 
 
 @dataclass
@@ -99,8 +149,25 @@ class TelemetryPlotter(QWidget):
     # regardless of that setting.
     REPLAY_FOLLOW_UPDATE_INTERVAL_NS = 100_000_000
 
+    # Closes the tab or window (wired by BlinkMainWindow.create_widget): the saved view this
+    # plot is bound to was deleted.
+    signal_destroy = Signal(QWidget)
+
     def __init__(self, gui_context, state=None, parent=None):
         super().__init__(parent)
+
+        # Saved plot view binding (wiki:plans/saved-plot-views.md). An ad hoc plot has no
+        # plot_id and keeps its setup only in the window layout.
+        self.plot_id: Optional[str] = None
+        self.view_name: Optional[str] = None
+        self.node = None
+        self._view_loaded = False  # the node has delivered the view's config at least once
+        self._applying_view = False
+        self._last_sent_setup: Optional[dict] = None
+        self._view_save_timer = QTimer(self)
+        self._view_save_timer.setSingleShot(True)
+        self._view_save_timer.setInterval(VIEW_SAVE_DELAY_MS)
+        self._view_save_timer.timeout.connect(self._flush_view_save)
 
         import pyqtgraph as pg
 
@@ -283,6 +350,15 @@ class TelemetryPlotter(QWidget):
 
         self.toolbar.addSeparator()
 
+        self.view_menu_btn = QToolButton()
+        self.view_menu_btn.setText("Saved View")
+        self.view_menu_btn.setToolTip("Keep this plot's setup under a name, to open again from the Plot menu")
+        self.view_menu_btn.setPopupMode(QToolButton.InstantPopup)
+        self.view_menu = QMenu(self.view_menu_btn)
+        self.view_menu.aboutToShow.connect(self._populate_view_menu)
+        self.view_menu_btn.setMenu(self.view_menu)
+        self.toolbar.addWidget(self.view_menu_btn)
+
         self.toolbar.addAction("Clear", self.clear)
 
         self.graph_view = pg.GraphicsLayoutWidget()
@@ -297,6 +373,9 @@ class TelemetryPlotter(QWidget):
         self.setAcceptDrops(True)
 
         self.gui_context.add_updatable(self)
+
+        if self.plot_id:
+            self._bind_view(self.plot_id)
 
     def _set_defaults(self):
         self.tab_name = self.__class__.__name__
@@ -313,10 +392,22 @@ class TelemetryPlotter(QWidget):
     def restore(self, state: dict):
         dev_print(f"[TelemetryPlotter] restoring state '{state}'")
         self.tab_name = state.get("tab_name", self.tab_name)
-        self.is_split = state.get("is_split", self.is_split)
-        self.view_duration_text = state.get("view_duration", self.view_duration_text)
-        self.view_duration = self._parse_duration(self.view_duration_text)
-        self.show_overview = state.get("show_overview", True)
+        # A bound plot's layout state is only {"tab_name", "id"}: the setup comes from the saved
+        # view once the node is bound (end of __init__).
+        self.plot_id = state.get("id") or None
+        self._restore_setup(state)
+
+    def _restore_setup(self, state: dict):
+        """Takes the plot's setup (VIEW_SETUP_KEYS) from `state`: a layout state or a saved
+        view's config. Fields it leaves out get their defaults."""
+        self.is_split = bool(state.get("is_split", False))
+        duration_text = state.get("view_duration", "60s")
+        duration = self._parse_duration(duration_text) if isinstance(duration_text, str) else None
+        if duration is None or duration <= 0:
+            duration_text, duration = "60s", 60.0
+        self.view_duration_text = duration_text
+        self.view_duration = duration
+        self.show_overview = bool(state.get("show_overview", True))
 
         self.update_freq_text = state.get("update_freq", "1 Hz")
         self._on_freq_changed(self.update_freq_text)
@@ -335,28 +426,34 @@ class TelemetryPlotter(QWidget):
         self.log_seq = SEQ_NONE
         self.latest_seq = SEQ_NONE
 
+        self.series_list = []
         series = state.get("series", [])
         for i, s in enumerate(series):
+            if not isinstance(s, dict) or not isinstance(s.get("index"), int):
+                continue
             mod = self.gui_context.id_registry.resolve_module(s.get("module"))
             if mod:
                 self.series_list.append(
                     SeriesContainer(
                         module=mod,
                         index=s["index"],
-                        name=s["name"],
-                        color=self.get_color(i).name(),
-                        visible=s["visible"],
+                        name=s.get("name") or f"{mod.short_name} {s['index']}",
+                        color=s.get("color") or self.get_color(i).name(),
+                        visible=s.get("visible", True),
                         is_discrete=s.get("is_discrete", False),
                     )
                 )
+                # A hand-written view may name a module only in its series.
+                if mod not in self.modules:
+                    self.modules.append(mod)
 
     def _on_freq_changed(self, text: str):
         """Parses '30 Hz' into a nanosecond interval for the update gate."""
-        match = re.search(r"(\d+)", text)
-        if match:
-            hz = int(match.group(1))
+        hz = parse_plot_rate_hz(text)
+        if hz:
             self.update_freq_text = text
             self._update_interval_ns = 1_000_000_000 // hz
+            self._schedule_view_save()
 
         self._update_axis_visibility()
 
@@ -366,21 +463,8 @@ class TelemetryPlotter(QWidget):
 
     def _parse_duration(self, text: str) -> Optional[float]:
         """Parses strings like '10s', '5m', '2h' into total seconds."""
-        text = text.lower().strip()
-        # Regex to capture the number and the unit suffix
-        match = re.match(r"^(\d*\.?\d+)\s*([smh]?)$", text)
-        if not match:
-            return None
-
-        value = float(match.group(1))
-        unit = match.group(2)
-
-        if unit == "m":
-            return value * 60.0
-        elif unit == "h":
-            return value * 3600.0
-        else:  # Default to seconds
-            return value
+        # Shared with the agent's check of a saved view, so what it accepts the plot can open
+        return parse_plot_duration(text)
 
     def _on_duration_changed(self, text: str):
         seconds = self._parse_duration(text)
@@ -388,6 +472,8 @@ class TelemetryPlotter(QWidget):
             return
 
         self.view_duration = seconds
+        self.view_duration_text = text
+        self._schedule_view_save()
 
         # REPLAY: is_auto_scroll is a LIVE-only concept (see follow_playback's class-level
         # comment) - anchor on the playhead while following, or the current browsed center
@@ -532,6 +618,10 @@ class TelemetryPlotter(QWidget):
                     line.hide()
 
     def apply_updates(self, force: bool = False):
+        # A plot in a background tab would still fetch and redraw every tick, and several open
+        # plots add up; showEvent catches up.
+        if not force and not self.isVisible():
+            return
         registry = self.gui_context.registry
         now_ns_func = registry.now_ns
         now_ns = now_ns_func()
@@ -751,6 +841,13 @@ class TelemetryPlotter(QWidget):
             buf.is_dirty = False
 
     def get_state(self):
+        if self.plot_id:
+            return {"tab_name": self.tab_name, "id": self.plot_id}
+        return self._setup_state()
+
+    def _setup_state(self) -> dict:
+        """The plot's setup: what a saved view stores (VIEW_SETUP_KEYS), and an ad hoc plot's
+        layout state."""
         series = []
         for s in self.series_list:
             series.append(
@@ -767,14 +864,186 @@ class TelemetryPlotter(QWidget):
             "modules": [m.name_with_device() for m in self.modules],
             "is_split": self.is_split,
             "series": series,
-            "view_duration": self.duration_combo.currentText(),
+            "view_duration": self.view_duration_text,
             "show_overview": self.show_overview,
             "update_freq": self.update_freq_text,
         }
 
+    # --- Saved plot view (wiki:plans/saved-plot-views.md) ---
+
+    def _bind_view(self, plot_id: str, name: Optional[str] = None):
+        """Links this plot to /plots/<plot_id> of the GUI config: the saved setup is applied
+        when it arrives, and every change is written back. `name` is given when the view was
+        just written from this plot's own setup (save_as_view)."""
+        self.plot_id = plot_id
+        self._last_sent_setup = self._setup_state() if name else None
+        if name:
+            self._set_view_name(name)
+        self.node = self.gui_context.gui_config_manager.create_node(
+            f"/{PLOTS_ROOT}/{plot_id}", on_update=self._on_view_config
+        )
+        self.node.signal_deleted.connect(self._on_view_deleted)
+
+    def _on_view_config(self, config, _schema):
+        # Nothing yet: the first fetch may have run before the write that created the view
+        # (both go through the thread pool). That write's broadcast fetches again.
+        if not isinstance(config, dict) or not config.get("name"):
+            return
+        self._view_loaded = True
+        if config["name"] != self.view_name:
+            self._set_view_name(config["name"])
+
+        # A change of ours not written yet wins; it is written on top of this.
+        if self._view_save_timer.isActive():
+            return
+        setup = {key: config[key] for key in VIEW_SETUP_KEYS if key in config}
+        if setup == self._last_sent_setup:
+            # Our own write coming back. A change made before the view had loaded wasn't
+            # saved (_schedule_view_save waits for it): write it now.
+            if self._setup_state() != setup:
+                self._schedule_view_save()
+            return
+        current = self._setup_state()
+        if all(current.get(key) == value for key, value in setup.items()):
+            return
+        self._apply_view_setup(setup)
+
+    def _apply_view_setup(self, setup: dict):
+        """Replaces the setup of the open plot with a saved view's (a view just opened, or one
+        changed elsewhere: Claude, another window, Reload)."""
+        self._applying_view = True
+        try:
+            # Series rediscover their channels and refetch their history (log_seq is SEQ_NONE).
+            self.buffers = {}
+            self.replay_buffers = {}
+            self._restore_setup(setup)
+
+            for combo, text in (
+                (self.duration_combo, self.view_duration_text),
+                (self.freq_combo, self.update_freq_text),
+            ):
+                combo.blockSignals(True)
+                idx = combo.findText(text)
+                if idx >= 0:
+                    combo.setCurrentIndex(idx)
+                else:
+                    combo.setCurrentText(text)
+                combo.blockSignals(False)
+            self.overview_action.setChecked(self.show_overview)
+            self.split_action.setChecked(self.is_split)
+
+            if self.series_list:
+                self.set_split_mode(self.is_split)
+            else:
+                # set_split_mode does nothing without series: drop the old plots here. Series
+                # are made once a module's data arrives.
+                self.graph_view.clear()
+                self._playhead_lines = []
+                self._overview_playhead_line = None
+                self.overview_plot = None
+                self.region = None
+                self.apply_updates(force=True)
+        finally:
+            self._applying_view = False
+
+    def _schedule_view_save(self):
+        if self.node is None or not self._view_loaded or self._applying_view:
+            return
+        self._view_save_timer.start()
+
+    def _flush_view_save(self):
+        if self.node is None or not self._view_loaded:
+            return
+        setup = self._setup_state()
+        # Keys this plot doesn't know (written by hand or by a newer version) are kept.
+        config = {**self.node.config, **setup, "id": self.plot_id, "name": self.view_name}
+        if config != self.node.config:
+            self._last_sent_setup = setup
+            self.node.send_config(config)
+
+    def _on_view_deleted(self):
+        self.node = None
+        self.plot_id = None
+        self._view_save_timer.stop()
+        self.signal_destroy.emit(self)
+
+    def _set_view_name(self, name: str):
+        self.view_name = name
+        self._set_title(plot_view_title(name))
+
+    def _set_title(self, title: str):
+        """Renames the tab or the detached window holding this plot."""
+        self.tab_name = title
+        parent = self.parentWidget()
+        while parent is not None:
+            if isinstance(parent, QTabWidget):
+                index = parent.indexOf(self)
+                if index >= 0:
+                    parent.setTabText(index, title)
+                break
+            parent = parent.parentWidget()
+        window = self.window()
+        if window is not self and getattr(window, "widget", None) is self:  # DetachedTabWindow
+            window.title = title
+            window.setWindowTitle(titled(f"{title} - BlinkView"))
+
+    def _populate_view_menu(self):
+        menu = self.view_menu
+        menu.clear()
+        if self.plot_id:
+            current = menu.addAction(f"Saved as '{self.view_name or self.plot_id}'")
+            current.setEnabled(False)
+            menu.addSeparator()
+            menu.addAction("Rename View...", self.prompt_rename_view)
+            menu.addAction("Delete View...", self.prompt_delete_view)
+        else:
+            menu.addAction("Save as View...", self.prompt_save_as_view)
+
+    def prompt_save_as_view(self):
+        name, ok = QInputDialog.getText(self, titled("Save Plot View"), "Name for this plot view:")
+        if ok and name.strip():
+            self.save_as_view(name.strip())
+
+    def save_as_view(self, name: str):
+        """Saves this ad hoc plot's setup as a new view and binds the plot to it."""
+        if self.plot_id:
+            return None
+        manager = self.gui_context.gui_config_manager
+        plot_id, write = add_plot_view(
+            manager.manager, self.gui_context.registry.system_ctx.tasks.run_task, name, self._setup_state()
+        )
+        self._bind_view(plot_id, name)
+        return write
+
+    def prompt_rename_view(self):
+        if not self.plot_id:
+            return
+        name, ok = QInputDialog.getText(self, titled("Rename Plot View"), "New name:", text=self.view_name or "")
+        if ok and name.strip():
+            self.rename_view(name.strip())
+
+    def rename_view(self, name: str):
+        if self.node is None:
+            return
+        self._set_view_name(name)
+        self._view_save_timer.stop()
+        self._flush_view_save()
+
+    def prompt_delete_view(self):
+        if self.node is None:
+            return
+        reply = MessageBox.question(
+            self,
+            "Delete Plot View?",
+            f"Permanently delete the plot view '{self.view_name}'?\nThis closes the plot. This cannot be undone.",
+        )
+        if reply == MessageBox.Btn.Yes:
+            self.node.delete()
+
     def set_split_mode(self, split: bool):
         pg = self._pg
         self.is_split = split
+        self._schedule_view_save()
         if not self.series_list:
             return
 
@@ -1185,8 +1454,20 @@ class TelemetryPlotter(QWidget):
         self._update_plots()
         self._update_overview()
 
+    def showEvent(self, event):
+        super().showEvent(event)
+        registry = self.gui_context.registry
+        # Shown during construction, before the pipeline exists: the next tick covers it
+        if registry is not None and getattr(registry, "central", None) is not None:
+            self.apply_updates(force=True)
+
     def closeEvent(self, event):
         """Cleanup registration when the widget is closed."""
+        if self.node is not None:
+            if self._view_save_timer.isActive():
+                self._view_save_timer.stop()
+                self._flush_view_save()
+            self.node.deregister()
         self.gui_context.deregister_log_target(self)
         self.gui_context.remove_updatable(self)
         super().closeEvent(event)
@@ -1230,6 +1511,7 @@ class TelemetryPlotter(QWidget):
         if self.is_split and series.plot_item:
             series.plot_item.setVisible(visible)
 
+        self._schedule_view_save()
         # Force a refresh of both to account for the new/hidden data
         self.apply_updates(force=True)
 
@@ -1238,6 +1520,7 @@ class TelemetryPlotter(QWidget):
         if 0 <= index < len(self.series_list):
             s = self.series_list[index]
             s.name = new_name
+            self._schedule_view_save()
             # If the UI exists, update the legend/label immediately
             if s.curve:
                 s.curve.opts["name"] = new_name
@@ -1308,8 +1591,8 @@ class TelemetryPlotter(QWidget):
                         is_bottom = i == len(self.series_list) - 1
                         # Show values only if it's the bottom plot AND we are paused
                         s.plot_item.getAxis("bottom").setStyle(showValues=(show_labels and is_bottom))
-            else:
-                # Single plot mode
+            elif self.series_list[0].plot_item:
+                # Single plot mode. No plot item yet: restored series before their first data.
                 self.series_list[0].plot_item.getAxis("bottom").setStyle(showValues=show_labels)
 
         # 2. Update the overview plot (Usually keep labels on here for context, or hide if you're hardcore)
@@ -1391,6 +1674,7 @@ class TelemetryPlotter(QWidget):
         if any_added:
             # Trigger your layout updates / plot redraws here if needed
             event.acceptProposedAction()
+            self._schedule_view_save()
 
     def _get_target_resolution(self, plot_item) -> int:
         """Returns the number of bins required based on pixel width."""
@@ -1572,6 +1856,7 @@ class TelemetryPlotter(QWidget):
     def toggle_discrete(self, series: SeriesContainer, is_discrete: bool):
         """Updates the discrete mode flag and forces a redraw."""
         series.is_discrete = is_discrete
+        self._schedule_view_save()
 
         # Force a refresh so your downsampler runs with the new flag immediately
         self.apply_updates(force=True)

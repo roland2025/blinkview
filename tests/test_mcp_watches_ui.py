@@ -17,6 +17,7 @@ import shiboken6
 from blinkview import agent_mcp
 from blinkview.core import agent_api
 from blinkview.ui.main_window import BlinkMainWindow
+from blinkview.ui.widgets.plotter import TelemetryPlotter
 from blinkview.ui.widgets.TelemetryWatch import RowEntry, SectionEntry, TelemetryWatch
 from blinkview.ui.widgets.toast import ToastManager
 from tests.fakes.real_registry import make_real_registry
@@ -127,6 +128,35 @@ def test_a_created_watch_opens_as_a_tab_and_follows_a_patch(qtbot, main_window, 
         patch=[{"op": "replace", "path": "/entries/1/label", "value": "Pack voltage"}],
     )
     qtbot.waitUntil(lambda: watch.entries[1].label == "Pack voltage", timeout=TIMEOUT_MS)
+
+
+def test_a_plot_view_written_by_patch_opens_and_follows_a_patch(qtbot, main_window, registry, run_dir):
+    registry.id_registry.get_device("board").get_module("battery")
+    view = {"name": "Battery", "series": [{"module": "board.battery", "index": 0, "name": "vbat"}]}
+    _call(
+        qtbot,
+        run_dir,
+        "apply_config_patch",
+        target="gui",
+        patch=[{"op": "add", "path": "/plots/plot_battery", "value": view}],
+    )
+
+    assert _call(qtbot, run_dir, "open_view", kind="plot", id="plot_battery")["opened"] is True
+    qtbot.waitUntil(lambda: any(p.series_list for p in main_window.findChildren(TelemetryPlotter)), timeout=TIMEOUT_MS)
+    plot = main_window.findChildren(TelemetryPlotter)[0]
+    assert plot.plot_id == "plot_battery" and plot.view_name == "Battery"
+    assert [(s.module.name_with_device(), s.index, s.name) for s in plot.series_list] == [("board.battery", 0, "vbat")]
+
+    _call(
+        qtbot,
+        run_dir,
+        "apply_config_patch",
+        target="gui",
+        path="/plots/plot_battery",
+        patch=[{"op": "add", "path": "/view_duration", "value": "5m"}],
+    )
+    qtbot.waitUntil(lambda: plot.view_duration_text == "5m", timeout=TIMEOUT_MS)
+    assert plot.view_duration == 300.0 and plot.duration_combo.currentText() == "5m"
 
 
 def test_a_change_is_shown_as_a_toast_whose_undo_button_reverts_it(qtbot, main_window, registry, run_dir):
