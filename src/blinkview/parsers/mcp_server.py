@@ -31,6 +31,9 @@ from blinkview.utils.generate_id import generate_id
 from blinkview.utils.log_level import LogLevel
 
 MAX_SEND_CHARS = 4096
+# A command's own output returned by `send` (sources with run_command, e.g. ADB): the start of it,
+# so a `dumpsys` cannot flood the reply. The rest is cut and `output_truncated` set.
+MAX_COMMAND_OUTPUT_CHARS = 32_000
 # get_config's answer as JSON text. Above it the agent is told to narrow the path or pass 'depth'.
 # Also the most a patch given to apply_config_patch may be.
 MAX_CONFIG_CHARS = 50_000
@@ -318,12 +321,21 @@ Connect an agent with `claude mcp add blinkview -- blink mcp`."""
         seq = current_sequence(self.shared.registry)
         self.logger.info("send to '%s': %r", source_id, payload)
         self._log_tx(source_id, source, "send: " + text.replace("\r", "\\r").replace("\n", "\\n"))
-        written = source.send_data(payload)
 
-        # Readers that know report bytes written (RTT); 0 then means it never left this PC.
-        if written == 0:
-            raise AgentApiError(f"nothing was written to '{source_id}': not connected, or its buffer is full")
-        result = {"source": source_id, "bytes": len(payload.encode()), "written": written, "seq": seq}
+        run_command = getattr(source, "run_command", None)
+        if run_command is not None:
+            # A shell (ADB): the command runs to its end and its own output comes back with it
+            exit_code, output = run_command(payload)
+            result = {"source": source_id, "bytes": len(payload.encode()), "seq": seq, "exit_code": exit_code}
+            result["output"] = output[:MAX_COMMAND_OUTPUT_CHARS]
+            if len(output) > MAX_COMMAND_OUTPUT_CHARS:
+                result["output_truncated"] = len(output)
+        else:
+            written = source.send_data(payload)
+            # Readers that know report bytes written (RTT); 0 then means it never left this PC.
+            if written == 0:
+                raise AgentApiError(f"nothing was written to '{source_id}': not connected, or its buffer is full")
+            result = {"source": source_id, "bytes": len(payload.encode()), "written": written, "seq": seq}
 
         if args.get("wait_s") and self.allow_read:
             # 'text' is what was sent, not a log filter; everything else is read_logs' own.

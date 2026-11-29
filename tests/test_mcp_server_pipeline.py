@@ -131,6 +131,69 @@ def test_send_reaches_the_device_through_the_real_source(registry, run_dir, list
         conn.close()
 
 
+class _ShellSource:
+    """A source with run_command, as the ADB sources have."""
+
+    name = "phone"
+
+    def __init__(self, output, exit_code=0):
+        self.output = output
+        self.exit_code = exit_code
+        self.commands = []
+
+    def run_command(self, text):
+        self.commands.append(text)
+        return self.exit_code, self.output
+
+    def send_data(self, text):  # must not be used when run_command exists
+        raise AssertionError("send_data called")
+
+
+def _bare_server(monkeypatch, source):
+    """McpServer._tool_send without a registry: the source lookup, tx line and cursor stubbed."""
+    from blinkview.parsers import mcp_server
+
+    monkeypatch.setattr(mcp_server, "current_sequence", lambda registry: 41)
+    server = mcp_server.McpServer.__new__(mcp_server.McpServer)
+    server.logger = SimpleNamespace(info=lambda *a, **k: None)
+    server.allow_read = False
+    server.shared = SimpleNamespace(registry=None)
+    server._resolve_source = lambda args: ("src_phone", source)
+    tx = []
+    server._log_tx = lambda source_id, src, text: tx.append(text)
+    return server, tx
+
+
+def test_send_returns_a_shell_commands_own_output_and_exit_code(monkeypatch):
+    source = _ShellSource("sdk_gphone64\n", exit_code=0)
+    server, tx = _bare_server(monkeypatch, source)
+
+    result = server._tool_send({"text": "getprop ro.product.model"})
+
+    assert source.commands == ["getprop ro.product.model\n"]
+    assert tx == ["send: getprop ro.product.model"]
+    assert result == {
+        "source": "src_phone",
+        "bytes": len("getprop ro.product.model\n"),
+        "seq": 41,
+        "exit_code": 0,
+        "output": "sdk_gphone64\n",
+    }
+
+
+def test_send_caps_a_long_command_output(monkeypatch):
+    from blinkview.parsers.mcp_server import MAX_COMMAND_OUTPUT_CHARS
+
+    source = _ShellSource("x" * (MAX_COMMAND_OUTPUT_CHARS + 10), exit_code=1)
+    server, _ = _bare_server(monkeypatch, source)
+
+    result = server._tool_send({"text": "dumpsys"})
+
+    assert len(result["output"]) == MAX_COMMAND_OUTPUT_CHARS
+    assert result["output_truncated"] == MAX_COMMAND_OUTPUT_CHARS + 10
+    assert result["exit_code"] == 1
+
+
 def test_send_to_a_source_outside_send_to_is_refused(registry, run_dir):
     _wait_for_server(run_dir)
     with pytest.raises(AgentApiError, match="unknown or not allowed source 'src_other'"):

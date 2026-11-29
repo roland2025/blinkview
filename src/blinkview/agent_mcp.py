@@ -156,7 +156,10 @@ TOOLS = [
         "description": "Sends text to a source's device (e.g. a shell command over J-Link RTT or UART), "
         "as if typed in BlinkView. The reply arrives as ordinary log lines a moment later: pass `wait_s` "
         "to get the lines logged after the send back in the same call (filter with `device` to drop "
-        "other devices' chatter), or read them later with `read_logs(after_seq=<the returned seq>)`.",
+        "other devices' chatter), or read them later with `read_logs(after_seq=<the returned seq>)`. "
+        "On an ADB source the text is a shell command run on the device: the call waits for it to end "
+        "and also returns its own output (`output`, stdout and stderr together, the first 32000 "
+        "characters) and `exit_code`.",
         "inputSchema": {
             "type": "object",
             "properties": {
