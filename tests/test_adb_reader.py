@@ -13,7 +13,6 @@ from types import SimpleNamespace
 import pytest
 
 from blinkview.core.array_pool import NumpyArrayPool
-from blinkview.core.id_history import IdHistory
 from blinkview.core.logger import PrintLogger
 from blinkview.io.adb_reader import AdbReader
 
@@ -260,157 +259,14 @@ class TestSendData:
         assert reader._shell is None
 
 
-class TestPidHistoryKey:
-    def test_packs_device_id_and_pid_into_a_single_uint64(self):
-        assert AdbReader._pid_history_key(1, 2) == (1 << 32) | 2
-
-    def test_different_device_ids_never_collide_for_the_same_pid(self):
-        key_a = AdbReader._pid_history_key(1, 500)
-        key_b = AdbReader._pid_history_key(2, 500)
-        assert key_a != key_b
-
-
-class FakePipeline:
-    def __init__(self, sources, device_id):
-        self.sources_ = sources
-        self.local = SimpleNamespace(device_id=SimpleNamespace(id=device_id))
-
-
-class TestOwningPipelineDeviceIds:
-    def test_returns_empty_list_when_no_pipelines_attribute(self):
-        reader = make_reader()
-        reader.reference_id = "adb1"
-        reader.shared = SimpleNamespace(registry=SimpleNamespace(pipelines=SimpleNamespace()))
-
-        assert reader._owning_pipeline_device_ids() == []
-
-    def test_matches_pipelines_whose_sources_include_this_readers_reference_id(self):
-        reader = make_reader()
-        reader.reference_id = "adb1"
-        pipelines = {
-            "p1": FakePipeline(sources=["adb1"], device_id=100),
-            "p2": FakePipeline(sources=["other"], device_id=200),
-            "p3": FakePipeline(sources="adb1", device_id=300),  # single string, not a list
-        }
-        reader.shared = SimpleNamespace(registry=SimpleNamespace(pipelines=SimpleNamespace(pipelines=pipelines)))
-
-        assert sorted(reader._owning_pipeline_device_ids()) == [100, 300]
-
-
-class TestResolveProcessName:
-    def test_returns_first_resolved_name_across_owning_pipelines(self):
-        reader = make_reader()
-        reader._owning_pipeline_device_ids = lambda: [1, 2]
-        resolved = {}
-
-        class FakeHistory:
-            def resolve(self, key, ts_ns):
-                return resolved.get(key)
-
-        reader.shared = SimpleNamespace(pid_history=FakeHistory())
-        resolved[AdbReader._pid_history_key(2, 42)] = "com.example.app"
-
-        assert reader.resolve_process_name(42, ts_ns=123) == "com.example.app"
-
-    def test_returns_none_when_no_pipeline_resolves_it(self):
-        reader = make_reader()
-        reader._owning_pipeline_device_ids = lambda: [1]
-        reader.shared = SimpleNamespace(pid_history=SimpleNamespace(resolve=lambda key, ts_ns: None))
-
-        assert reader.resolve_process_name(42, ts_ns=123) is None
-
-
-class TestRefreshProcessIds:
-    def test_populates_process_ids_from_ps_output(self):
-        reader = make_reader()
-        reader.reference_id = "adb1"
-        reader._run = lambda cmd: (0, ["NAME PID", "com.example.app 1234", "system_server 55"])
-        reader.shared = SimpleNamespace(
-            time_ns=lambda: 1_000,
-            pid_history=IdHistory(),
-            registry=SimpleNamespace(pipelines=SimpleNamespace(pipelines={})),
-        )
-
-        reader._refresh_process_ids()
-
-        assert reader._process_ids == {"com.example.app": 1234, "system_server": 55}
-
-    def test_skips_malformed_lines(self):
-        reader = make_reader()
-        reader._run = lambda cmd: (0, ["not-a-valid-line-at-all", "good_proc 99"])
-        reader.shared = SimpleNamespace(
-            time_ns=lambda: 1_000,
-            pid_history=IdHistory(),
-            registry=SimpleNamespace(pipelines=SimpleNamespace(pipelines={})),
-        )
-
-        reader._refresh_process_ids()
-
-        assert reader._process_ids == {"good_proc": 99}
-
-    def test_feeds_pid_history_for_each_owning_device(self):
-        reader = make_reader()
-        history = IdHistory()
-        reader._run = lambda cmd: (0, ["app_a 10"])
-        reader._owning_pipeline_device_ids = lambda: [7]
-        reader.shared = SimpleNamespace(time_ns=lambda: 5_000, pid_history=history)
-
-        reader._refresh_process_ids()
-
-        key = AdbReader._pid_history_key(7, 10)
-        assert history.resolve(key, ts_ns=5_000) == "app_a"
-
-    def test_closes_history_for_pids_that_disappeared_since_last_poll(self):
-        reader = make_reader()
-        history = IdHistory()
-        reader._owning_pipeline_device_ids = lambda: [7]
-        reader.shared = SimpleNamespace(time_ns=lambda: 1_000, pid_history=history)
-
-        reader._run = lambda cmd: (0, ["app_a 10"])
-        reader._refresh_process_ids()
-
-        reader._run = lambda cmd: (0, [])  # app_a's pid is gone this poll
-        reader.shared = SimpleNamespace(time_ns=lambda: 2_000, pid_history=history)
-        reader._refresh_process_ids()
-
-        key = AdbReader._pid_history_key(7, 10)
-        # Resolving at a timestamp after the close should no longer find the name.
-        assert history.resolve(key, ts_ns=2_500) is None
-        # But it did exist at the earlier timestamp, before the close.
-        assert history.resolve(key, ts_ns=1_500) == "app_a"
-
-
-class TestRefreshProcessIdsOnShellFailure:
-    def test_failed_poll_keeps_the_known_pids_open(self):
-        from blinkview.io.adb_reader import AdbShellError
-
-        reader = make_reader()
-        history = IdHistory()
-        reader._owning_pipeline_device_ids = lambda: [7]
-        reader.shared = SimpleNamespace(time_ns=lambda: 1_000, pid_history=history)
-        reader._run = lambda cmd: (0, ["app_a 10"])
-        reader._refresh_process_ids()
-
-        def fail(cmd):
-            raise AdbShellError("ADB shell ended")
-
-        reader._run = fail
-        reader.shared = SimpleNamespace(time_ns=lambda: 2_000, pid_history=history)
-        reader._refresh_process_ids()  # must not raise
-
-        assert reader._process_ids == {"app_a": 10}
-        assert history.resolve(AdbReader._pid_history_key(7, 10), ts_ns=2_500) == "app_a"
-
-
 class TestGetNameFromPid:
-    def test_strips_trailing_nulls_and_updates_process_ids(self):
+    def test_strips_trailing_nulls(self):
         reader = make_reader()
         reader.query = lambda cmd: ["com.example.app\x00\x00"]
 
         name = reader.get_name_from_pid(1234)
 
         assert name == "com.example.app"
-        assert reader._process_ids["com.example.app"] == 1234
 
     def test_returns_none_when_query_yields_nothing(self):
         reader = make_reader()
@@ -426,7 +282,6 @@ class TestGetPidFromName:
         pid = reader.get_pid_from_name("com.example.app")
 
         assert pid == 1234
-        assert reader._process_ids["com.example.app"] == 1234
 
     def test_returns_none_when_nothing_matches_exactly(self):
         reader = make_reader()
@@ -483,6 +338,12 @@ class TestFinalizeSubprocess:
 
         reader._finalize_subprocess(proc)  # must not raise
 
+    def test_error_handling_does_not_raise_for_an_object_without_pid(self):
+        reader = make_reader()
+
+        reader._finalize_subprocess(None)
+        reader._finalize_subprocess(object())  # terminate() and pid both missing
+
 
 class TestCleanupProcess:
     def test_terminates_process_and_clears_reference(self):
@@ -533,16 +394,60 @@ class TestCleanupProcess:
         assert shell.terminated is True
         assert reader._shell is None
 
-    def test_stops_the_pid_poll_task_if_one_is_registered(self):
-        reader = make_reader()
-        stopped = []
-        reader.shared = SimpleNamespace(tasks=SimpleNamespace(stop_periodic=lambda tid: stopped.append(tid)))
-        reader._pid_poll_task_id = "task-123"
+    @pytest.mark.parametrize("drop_in", ["write", "wait"])
+    def test_shell_dropped_by_another_thread_during_cleanup(self, drop_in):
+        # A command on another thread (process monitor, time syncer, send_data) hits a dead shell and
+        # calls _drop_shell while cleanup is between its polite exit and _finalize_subprocess.
+        # This used to end in None.terminate() and then None.pid escaping the reader's finally.
+        shell = LiveFakeShell()
+        shell.pid = 999
+        shell.terminate = lambda: setattr(shell, "terminated", True)
+        shell.wait = lambda timeout=None: None
+        reader = connected_reader(shell)
+        reader._process = None
 
-        reader._cleanup_process()
+        if drop_in == "write":
+            write = shell.stdin.write
 
-        assert stopped == ["task-123"]
-        assert reader._pid_poll_task_id is None
+            def dropping_write(data):
+                reader._drop_shell(shell)
+                write(data)
+
+            shell.stdin.write = dropping_write
+        else:
+            shell.wait = lambda timeout=None: reader._drop_shell(shell)
+
+        reader._cleanup_process()  # must not raise
+
+        assert shell.terminated is True
+        assert shell.killed is True
+        assert reader._shell is None
+
+    def test_cleanup_during_a_shell_restart_does_not_leak_the_new_shell(self):
+        # _run on another thread restarts a dead shell; the reader is cleaned up while
+        # _start_shell runs. The new shell must not be installed on the closed reader.
+        from blinkview.io.adb_reader import AdbShellError
+
+        dead = LiveFakeShell()
+        dead.returncode = 1
+        reader = connected_reader(dead)
+        fresh = LiveFakeShell()
+        fresh.pid = 1000
+        fresh.terminate = lambda: setattr(fresh, "terminated", True)
+        fresh.wait = lambda timeout=None: None
+
+        def start_shell(base_cmd):
+            reader._cleanup_process()
+            return fresh
+
+        reader._start_shell = start_shell
+
+        with pytest.raises(AdbShellError, match="closed while the shell restarted"):
+            reader._ensure_shell()
+
+        assert fresh.terminated is True
+        assert reader._shell is None
+        assert reader._process is None
 
 
 class QueueParser:

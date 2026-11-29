@@ -12,9 +12,10 @@ from threading import Event, Lock, Timer
 from time import monotonic, sleep
 
 from blinkview.core.configurable import configuration_property, override_property
+from blinkview.io.adb_process_monitor import AdbProcessMonitor
 from blinkview.io.BaseReader import BaseReader, DeviceFactory
 from blinkview.io.batch_feeder import BatchFeeder
-from blinkview.utils.adb import detect_adb_path, list_adb_devices
+from blinkview.utils.adb import adb_connect, detect_adb_path, is_network_serial, list_adb_devices
 
 # Ends every command's output on the persistent shell, followed by the command's exit code.
 SENTINEL = b"__BlinkSync_Done__"
@@ -24,23 +25,18 @@ _SENTINEL_RE = re.compile(re.escape(SENTINEL) + rb" (\d+)\r?\n")
 QUERY_TIMEOUT_S = 10.0
 # How long the config schema reuses one `adb devices -l` result (see AdbReader._connected_devices).
 DEVICE_LIST_TTL_S = 5.0
+# Reconnect attempts after a failed open: 1 s, growing x1.5 up to the cap.
+RETRY_BACKOFF_START_S = 1.0
+RETRY_BACKOFF_MAX_S = 5.0
+# A network device (host:port) that has been away this long is only retried every
+# NETWORK_SLOW_RETRY_S: a Wi-Fi blip reconnects on the ladder above, while a phone that left the
+# network would otherwise cost an `adb connect` that hangs for its whole timeout every few seconds.
+NETWORK_SLOW_RETRY_AFTER_S = 60.0
+NETWORK_SLOW_RETRY_S = 30.0
 
 
 class AdbShellError(RuntimeError):
     """A command could not be run on the device's shell; the message says why."""
-
-
-_PS_ELAPSED_RE = re.compile(r"^(?:(?:(\d+)-)?(\d+):)?(\d+):(\d+)$")
-
-
-def parse_ps_elapsed_s(text: str) -> int | None:
-    """Seconds from toybox ps's ELAPSED column (`-o ETIME`): `[[dd-]hh:]mm:ss`. None when it
-    doesn't look like one."""
-    match = _PS_ELAPSED_RE.match(text)
-    if match is None:
-        return None
-    days, hours, minutes, seconds = (int(g) if g else 0 for g in match.groups())
-    return ((days * 24 + hours) * 60 + minutes) * 60 + seconds
 
 
 def _shorten(text: str, limit: int = 80) -> str:
@@ -60,7 +56,9 @@ def _kill_quietly(proc: subprocess.Popen):
     "device_id",
     type="string",
     default="",
-    description="Optional: The specific device serial number to connect to (equivalent to adb -s <device_id>). Leave empty to use the default/only connected device.",
+    description="Optional: The specific device serial number to connect to (equivalent to adb -s <device_id>). "
+    "Leave empty to use the default/only connected device. An address with a port (192.168.1.23:5555, "
+    "adb over Wi-Fi or Tailscale) is connected with `adb connect` first, each time the source connects.",
 )
 @configuration_property(
     "filters",
@@ -122,7 +120,10 @@ ensuring high throughput without pipeline stalls."""
         self._process = None
 
         self._shell = None  # The persistent command shell
-        self._shell_lock = Lock()
+        self._shell_lock = Lock()  # held by _run for a whole command
+        # Held only to read and swap _shell / _process together, never across I/O, so that
+        # _cleanup_process stays fast while a command holds _shell_lock
+        self._shell_state_lock = Lock()
         self._base_cmd: list[str] | None = None  # adb [-s serial], to restart the shell with
 
         self._syncer = None
@@ -130,11 +131,43 @@ ensuring high throughput without pipeline stalls."""
         self.sleep_offset_ns = 0
 
         self._last_error_log_ns = 0
+        # When the device stopped answering (0 while connected), for _retry_delay_s
+        self._away_since_ns = 0
+        self._slow_retry = False
 
-        self._process_ids: dict[str, int] = {}
-        self._last_polled_pids: set[int] = set()
-        self._pid_poll_task_id = None
-        self._ps_has_elapsed = True  # cleared once a device's ps rejects `-o ETIME`
+        # Counts the connections that came up, so the process monitor names the running
+        # processes again after a reconnect (the device may have rebooted)
+        self.connection_epoch = 0
+        # pipeline (parser) -> the AdbProcessMonitor attached to it
+        self._process_monitors: dict = {}
+        self._process_monitors_lock = Lock()
+
+    def subscribe(self, subscriber):
+        """Also attaches a process monitor to a pipeline that subscribes, so its rows' PIDs get
+        names (io/adb_process_monitor.py)."""
+        super().subscribe(subscriber)
+        from blinkview.parsers.parser import BaseParser  # parsers import io: not at module level
+
+        if not isinstance(subscriber, BaseParser):
+            return
+        with self._process_monitors_lock:
+            if subscriber not in self._process_monitors:
+                self._process_monitors[subscriber] = AdbProcessMonitor.attach(subscriber, self)
+
+    def unsubscribe(self, subscriber):
+        super().unsubscribe(subscriber)
+        with self._process_monitors_lock:
+            monitor = self._process_monitors.pop(subscriber, None)
+        if monitor is not None:
+            monitor.detach()
+
+    def clear_all_links(self):
+        super().clear_all_links()
+        with self._process_monitors_lock:
+            monitors = list(self._process_monitors.values())
+            self._process_monitors.clear()
+        for monitor in monitors:
+            monitor.detach()
 
     # Shared by every AdbReader: (devices or None when adb failed, monotonic time the fetch ended)
     _device_list_lock = Lock()
@@ -187,9 +220,8 @@ ensuring high throughput without pipeline stalls."""
         time_ns = self.shared.time_ns
         logger = self.logger
 
-        # Backoff configuration (All in Nanoseconds)
-        current_backoff_ns = 1_000_000_000  # Start at 1s
-        max_backoff_ns = 5_000_000_000  # Cap at Xs
+        current_backoff_s = RETRY_BACKOFF_START_S
+        current_backoff_ns = int(current_backoff_s * 1e9)  # the wait after a stream ends
         next_reconnect_ns = 0
 
         feeder = None
@@ -209,21 +241,16 @@ ensuring high throughput without pipeline stalls."""
 
                         # IF OPEN FAILED: We MUST continue to avoid the crash below
                         if self._process is None:
-                            next_reconnect_ns = now + current_backoff_ns
-
-                            current_backoff_ns = min(int(current_backoff_ns * 1.5), max_backoff_ns)
-                            # Only log as INFO every once in a while to keep the terminal clean
-                            if current_backoff_ns == max_backoff_ns:
-                                logger.debug("Device not found. Polling at max frequency...")
-                            else:
-                                logger.info("Device not found. Retrying in %.1fs...", current_backoff_ns / 1e9)
+                            next_reconnect_ns = now + int(self._retry_delay_s(now, current_backoff_s) * 1e9)
+                            current_backoff_s = min(current_backoff_s * 1.5, RETRY_BACKOFF_MAX_S)
+                            current_backoff_ns = int(current_backoff_s * 1e9)
 
                             # Stay responsive to stop_is_set while waiting for next attempt
                             sleep(0.2)
                             continue
                         else:
-                            # Connection Successful! Reset backoff
-                            current_backoff_ns = 1_000_000_000
+                            current_backoff_s = RETRY_BACKOFF_START_S
+                            current_backoff_ns = int(current_backoff_s * 1e9)
                     else:
                         # We are in the backoff wait period
                         sleep(0.2)
@@ -285,6 +312,7 @@ ensuring high throughput without pipeline stalls."""
                 base_cmd.extend(["-s", self.device_id])
 
             self._base_cmd = base_cmd
+            self._connect_network_device()
 
             # Start the persistent shell first (necessary for the anchor)
             self._shell = self._start_shell(base_cmd)
@@ -311,12 +339,8 @@ ensuring high throughput without pipeline stalls."""
                 bufsize=-1,
             )
 
-            # Finalize environment
-            self._refresh_process_ids()
-            self._pid_poll_task_id = self.shared.tasks.run_periodic(15.0, self._refresh_process_ids)
-
             self.logger.info("ADB Connected")
-            self._last_error_log_ns = 0  # Reset so the next failure is 'Red' immediately
+            self._connected()
             return self._process.stdout
 
         except Exception as e:
@@ -331,6 +355,51 @@ ensuring high throughput without pipeline stalls."""
 
             self._cleanup_process()
             return None
+
+    def _connect_network_device(self):
+        """For a device_id like 192.168.1.23:5555 (adb over Wi-Fi or Tailscale), has the adb
+        server connect to it first, as `adb connect` does. The server forgets such a device when
+        it restarts, and the source would otherwise wait for someone to reconnect it by hand.
+        Raises ConnectionError when it can't connect: nothing after it could reach the device."""
+        if not is_network_serial(self.device_id):
+            return
+        try:
+            answer = adb_connect(self.device_id)
+        except Exception as e:
+            raise ConnectionError(f"adb connect {self.device_id}: {e}") from e
+        if answer.startswith("connected"):
+            self.logger.info("adb %s", answer)
+
+    def _connected(self):
+        """open() succeeded: the next failure logs an ERROR at once and retries from the start."""
+        self._last_error_log_ns = 0
+        self._away_since_ns = 0
+        self._slow_retry = False
+        self.connection_epoch += 1
+
+    def _retry_delay_s(self, now_ns: int, backoff_s: float) -> float:
+        """How long to wait after a failed open() at now_ns: backoff_s, or NETWORK_SLOW_RETRY_S
+        once a network device has been away for NETWORK_SLOW_RETRY_AFTER_S. Logs the wait."""
+        if self._away_since_ns == 0:
+            self._away_since_ns = now_ns
+        away_s = (now_ns - self._away_since_ns) / 1e9
+
+        if is_network_serial(self.device_id) and away_s >= NETWORK_SLOW_RETRY_AFTER_S:
+            if not self._slow_retry:
+                self._slow_retry = True
+                self.logger.info(
+                    "%s has not answered for %.0f s. Retrying every %.0f s...",
+                    self.device_id,
+                    away_s,
+                    NETWORK_SLOW_RETRY_S,
+                )
+            return NETWORK_SLOW_RETRY_S
+
+        if backoff_s >= RETRY_BACKOFF_MAX_S:
+            self.logger.debug("Device not found. Retrying every %.1fs...", backoff_s)
+        else:
+            self.logger.info("Device not found. Retrying in %.1fs...", backoff_s)
+        return backoff_s
 
     def _start_shell(self, base_cmd: list[str]) -> subprocess.Popen:
         """Starts the persistent `adb shell` that send_data() and query() write their commands to.
@@ -361,48 +430,53 @@ ensuring high throughput without pipeline stalls."""
         """
         Safely terminates both the Logcat stream and the persistent
         command shell subprocesses.
-        """
-        # 1. Handle the Logcat Stream
-        if self._process is not None:
-            self.logger.debug("Terminating ADB Logcat subprocess...")
-            self._finalize_subprocess(self._process)
-            self._process = None
 
-        # 2. Handle the Persistent Shell
-        if self._shell is not None:
+        Both are taken out of the reader once, under the short _shell_state_lock, and only the
+        local copies are touched after that: a command running on another thread (the process monitor,
+        the time syncer, send_data) may drop the shell meanwhile, and _ensure_shell sees the
+        cleared _process and does not install a restarted shell. _shell_lock is not taken: a
+        command holds it for up to QUERY_TIMEOUT_S, and killing the shell here is what ends it.
+        """
+        with self._shell_state_lock:
+            process, self._process = self._process, None
+            shell, self._shell = self._shell, None
+
+        if process is not None:
+            self.logger.debug("Terminating ADB Logcat subprocess...")
+            self._finalize_subprocess(process)
+
+        if shell is not None:
             self.logger.debug("Terminating persistent ADB shell...")
             # Try to be polite and exit the shell first (stdin is a binary pipe, so bytes).
             # Give it a brief chance to close the remote session before force-terminating.
             try:
-                if self._shell.stdin:
-                    self._shell.stdin.write(b"exit\n")
-                    self._shell.stdin.flush()
-                    self._shell.stdin.close()
-                self._shell.wait(timeout=0.5)
+                if shell.stdin:
+                    shell.stdin.write(b"exit\n")
+                    shell.stdin.flush()
+                    shell.stdin.close()
+                shell.wait(timeout=0.5)
             except Exception:
                 pass
 
-            self._finalize_subprocess(self._shell)
-            self._shell = None
+            self._finalize_subprocess(shell)
 
         # if self._syncer_task_id is not None:
         #     self.shared.tasks.stop_periodic(self._syncer_task_id)
 
-        if self._pid_poll_task_id is not None:
-            self.shared.tasks.stop_periodic(self._pid_poll_task_id)
-            self._pid_poll_task_id = None
-
     def _finalize_subprocess(self, proc: subprocess.Popen):
-        """Helper to terminate, wait, and eventually kill a process."""
+        """Helper to terminate, wait, and eventually kill a process. Never raises."""
+        if proc is None:
+            return
+        pid = getattr(proc, "pid", None)
         try:
             proc.terminate()
             try:
                 proc.wait(timeout=2.0)
             except subprocess.TimeoutExpired:
-                self.logger.warning("Process %s didn't stop in time. Killing...", proc.pid)
+                self.logger.warning("Process %s didn't stop in time. Killing...", pid)
                 proc.kill()
         except Exception as e:
-            self.logger.error("Error while finalizing process %s: %s", proc.pid, e)
+            self.logger.error("Error while finalizing process %s: %s", pid, e)
 
     def reset_device(self):
         """
@@ -434,6 +508,13 @@ ensuring high throughput without pipeline stalls."""
             self.logger.warning("send: %r exited with %s: %s", _shorten(data), rc, detail)
             raise AdbShellError(f"command exited with {rc}: {detail}")
 
+    def run_command(self, cmd: str) -> tuple[int, str]:
+        """Runs `cmd` like send_data and returns (exit code, its output with stdout and stderr
+        together), for callers that show the command's own answer, such as the MCP `send`. A
+        non-zero exit is returned, not raised; AdbShellError only when the command could not
+        be run."""
+        return self._run_text(cmd)
+
     def query(self, cmd: str) -> list[str]:
         """The output lines of `cmd`, for BlinkView's own lookups (ps, /proc): [] when not
         connected or the shell failed, which is logged. Never raises."""
@@ -444,7 +525,13 @@ ensuring high throughput without pipeline stalls."""
             return []
 
     def _run(self, cmd: str, timeout_s: float = QUERY_TIMEOUT_S) -> tuple[int, list[str]]:
-        """Runs `cmd` on the persistent shell and returns (exit code, output lines).
+        """Runs `cmd` as _run_text does and returns (exit code, the non-blank output lines,
+        stripped)."""
+        rc, body = self._run_text(cmd, timeout_s)
+        return rc, [line.strip() for line in body.splitlines() if line.strip()]
+
+    def _run_text(self, cmd: str, timeout_s: float = QUERY_TIMEOUT_S) -> tuple[int, str]:
+        """Runs `cmd` on the persistent shell and returns (exit code, output text).
 
         The command runs in its own `sh -c` with stdin from /dev/null, so nothing in it reaches
         the persistent shell's parser or input: a trailing newline (the MCP `send` and watch
@@ -452,7 +539,7 @@ ensuring high throughput without pipeline stalls."""
         shell exit, and a command reading stdin would eat the sentinel. A shell that died
         anyway is restarted; when the write itself failed the command never ran and is retried
         once. Raises AdbShellError, after logging it, when the command can't be run."""
-        wire = f"sh -c {shlex.quote(cmd.rstrip())} </dev/null 2>&1; echo {SENTINEL.decode()} $?\n".encode()
+        wire = self._command_line(cmd)
 
         with self._shell_lock:
             for attempt in range(2):
@@ -501,9 +588,12 @@ ensuring high throughput without pipeline stalls."""
                 detail = tail[-1] if tail else "no output"
                 raise self._fail(f"ADB shell ended before {_shorten(cmd)!r} finished ({detail})")
 
-            body = output[: match.start()].decode(errors="ignore")
-            lines = [line.strip() for line in body.splitlines() if line.strip()]
-            return int(match.group(1)), lines
+            return int(match.group(1)), output[: match.start()].decode(errors="replace")
+
+    def _command_line(self, cmd: str) -> bytes:
+        """The line _run writes to the persistent shell for `cmd`: the command isolated as its
+        docstring describes, then the sentinel with the exit code."""
+        return f"sh -c {shlex.quote(cmd.rstrip())} </dev/null 2>&1; echo {SENTINEL.decode()} $?\n".encode()
 
     def _ensure_shell(self) -> subprocess.Popen:
         """The live persistent shell, restarted if it exited. Call with _shell_lock held."""
@@ -513,129 +603,33 @@ ensuring high throughput without pipeline stalls."""
         if shell is not None:
             self.logger.warning("ADB shell had exited (code %s); restarting it", shell.returncode)
             self._drop_shell(shell)
-        if self._process is None or self._base_cmd is None:
+        process = self._process
+        if process is None or self._base_cmd is None:
             raise self._fail("ADB source is not connected")
         try:
-            self._shell = self._start_shell(self._base_cmd)
+            shell = self._start_shell(self._base_cmd)
         except Exception as e:
             raise self._fail(f"could not restart the ADB shell: {e}")
+        # _cleanup_process may have run while the shell started: installing it then would leak it
+        with self._shell_state_lock:
+            still_open = self._process is process
+            if still_open:
+                self._shell = shell
+        if not still_open:
+            self._finalize_subprocess(shell)
+            raise self._fail("ADB source closed while the shell restarted")
         self.logger.info("ADB shell restarted")
-        return self._shell
+        return shell
 
     def _drop_shell(self, shell: subprocess.Popen):
-        if self._shell is shell:
-            self._shell = None
+        with self._shell_state_lock:
+            if self._shell is shell:
+                self._shell = None
         _kill_quietly(shell)
 
     def _fail(self, message: str) -> "AdbShellError":
         self.logger.error("ADB send failed: %s", message)
         return AdbShellError(message)
-
-    def _run_ps(self) -> list[str]:
-        """`ps` lines with each process's elapsed run time as a third column when the device's ps
-        supports it (toybox: `-o ETIME`, header ELAPSED), else NAME,PID only. A ps that rejects
-        the field says so on its output, not its exit code; then NAME,PID is used from then on."""
-        if self._ps_has_elapsed:
-            lines = self._run("ps -A -o NAME,PID,ETIME")[1]
-            if not any(line.startswith("ps:") for line in lines[:2]):
-                return lines
-            self._ps_has_elapsed = False
-            self.logger.info("ps has no ETIME column; process start times fall back to poll times")
-        return self._run("ps -A -o NAME,PID")[1]
-
-    def _refresh_process_ids(self):
-        """Uses the persistent shell to map all process names to PIDs. Also feeds the shared,
-        Numba-backed IdHistory (self.shared.pid_history) so that a PID's process name can later
-        be resolved as of any past timestamp, not just "whatever currently holds it" - Android
-        recycles PIDs, so the two are not the same thing over the life of a session.
-
-        Each new PID's interval starts at the process's start time (now minus ps's elapsed time,
-        rounded down by ps's 1 s resolution), not at this poll - the poll runs every 15 s, so
-        otherwise an app's startup logs would never resolve to its name."""
-        # A failed run (already logged) skips this poll: an empty list would close every PID's
-        # history interval.
-        try:
-            lines = self._run_ps()
-        except AdbShellError:
-            return
-
-        now_ns = self.shared.time_ns()
-        logger = self.logger
-
-        # Every (pid, name, started_ns), including several PIDs sharing a name (sh, app helper
-        # processes). The header line has no integer PID and is skipped.
-        processes: list[tuple[int, str, int | None]] = []
-        for line in lines:
-            parts = line.split()
-            if len(parts) < 2:
-                continue
-            try:
-                pid = int(parts[1])
-            except ValueError:
-                continue
-            elapsed_s = parse_ps_elapsed_s(parts[2]) if len(parts) >= 3 else None
-            started_ns = None if elapsed_s is None else now_ns - (elapsed_s + 1) * 1_000_000_000
-            processes.append((pid, parts[0], started_ns))
-            logger.debug("pid=%s name=%s elapsed_s=%s", pid, parts[0], elapsed_s)
-
-        self._process_ids = {name: pid for pid, name, _ in processes}
-        logger.info("Captured %s application PIDs via shell.", len(processes))
-
-        history = self.shared.pid_history
-        current_pids = {pid for pid, _, _ in processes}
-        device_ids = self._owning_pipeline_device_ids()
-
-        for device_id in device_ids:
-            for pid, name, started_ns in processes:
-                history.update(self._pid_history_key(device_id, pid), name, now_ns, started_ns=started_ns)
-
-            # Any PID we saw last poll but not this one is gone (process died) - close its
-            # interval rather than leaving it open forever.
-            for pid in self._last_polled_pids - current_pids:
-                history.close(self._pid_history_key(device_id, pid), now_ns)
-
-        self._last_polled_pids = current_pids
-
-    def _owning_pipeline_device_ids(self) -> list[int]:
-        """Finds every pipeline (parser) configured to consume from this source and returns each
-        one's registry device id. This raw io source has no device identity of its own - device
-        ids are resolved at the pipeline/parser layer (core/pipeline_manager.py: `device_id =
-        self.shared.id_registry.get_device(name)`), and a source's own config name is a separate,
-        unrelated string that's never registered as a DeviceIdentity. PID history has to be keyed
-        by the SAME device id LogBundle rows end up tagged with, so this reader must look it up
-        rather than guess at its own. A single source can legitimately feed more than one
-        differently-named pipeline (e.g. two frame_parser configs decoding the same raw bytes
-        two different ways), so this returns a list, not a single id."""
-        pipelines = getattr(self.shared.registry.pipelines, "pipelines", None)
-        if not pipelines:
-            return []
-
-        device_ids = []
-        for pipeline in pipelines.values():
-            sources = getattr(pipeline, "sources_", None)
-            if isinstance(sources, str):
-                sources = [sources]
-            if sources and self.reference_id in sources:
-                device_ids.append(pipeline.local.device_id.id)
-        return device_ids
-
-    @staticmethod
-    def _pid_history_key(device_id: int, pid: int) -> int:
-        """Bit-packs a pipeline's registry device id with a locally-scoped PID into the single
-        opaque uint64 key IdHistory expects, so PIDs from different simultaneously-connected ADB
-        devices never collide (both halves comfortably fit 32 bits)."""
-        return (device_id << 32) | pid
-
-    def resolve_process_name(self, pid: int, ts_ns: int) -> str | None:
-        """Convenience wrapper so callers (UI, future logfmt filtering) don't need to know the
-        key-packing convention above. Checks every pipeline fed by this source, since PID history
-        is recorded per-pipeline-device-id (see _owning_pipeline_device_ids)."""
-        history = self.shared.pid_history
-        for device_id in self._owning_pipeline_device_ids():
-            name = history.resolve(self._pid_history_key(device_id, pid), ts_ns)
-            if name:
-                return name
-        return None
 
     def get_name_from_pid(self, pid: int) -> str | None:
         """
@@ -650,7 +644,6 @@ ensuring high throughput without pipeline stalls."""
             # We strip any trailing null characters.
             name = res[0].strip("\x00")
             if name:
-                self._process_ids[name] = pid  # Sync our internal map
                 return name
         return None
 
@@ -673,7 +666,6 @@ ensuring high throughput without pipeline stalls."""
 
                     # Ensure it's an exact match, not just a substring
                     if name == package_name:
-                        self._process_ids[name] = pid
                         return pid
                 except ValueError:
                     continue

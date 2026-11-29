@@ -6,7 +6,7 @@
 
 """Per-row process-name matching for the scan kernels (ops/segments.py): a row's process is the
 name its (device, pid) held at the row's timestamp in pid_history (core/id_history.py, fed by
-AdbReader's ps poll). Two uses, baked together into one ProcessFilter by LogFilter:
+the ADB process monitor, io/adb_process_monitor.py). Two uses, baked together into one ProcessFilter by LogFilter:
 
 - text_mask: names matching the free-text search - ORed with the device/module/message matches.
 - require_mask: names matching every `process=` term of the kv box - ANDed with the other

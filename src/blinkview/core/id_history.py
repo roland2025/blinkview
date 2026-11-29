@@ -45,7 +45,7 @@ class IdHistory:
     the part a future hot-path caller (bulk row rendering, a logfmt-style filter) might call a
     lot - is Numba-backed.
 
-    Written by a source's polling thread (AdbReader's ps poll) while UI threads resolve and
+    Written by an ADB pipeline's process monitor thread (io/adb_process_monitor.py) while UI threads resolve and
     snapshot it, so every method takes self._lock. table() hands kernels an immutable snapshot
     (IdHistoryTable), rebuilt only when `version` - bumped by every real change - has moved."""
 
