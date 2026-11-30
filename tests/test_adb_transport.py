@@ -18,8 +18,7 @@ import blinkview.io.adb_reader as adb_reader_mod
 import blinkview.utils.adb as adb_mod
 from blinkview.core.array_pool import NumpyArrayPool
 from blinkview.core.logger import PrintLogger
-from blinkview.io.adb_reader import SENTINEL, AdbShellError
-from blinkview.io.adb_socket_reader import AdbSocketReader, SocketShell
+from blinkview.io.adb_reader import SENTINEL, AdbReader, AdbShellError, SocketShell
 from blinkview.utils.adb import (
     SHELL_ID_CLOSE_STDIN,
     SHELL_ID_EXIT,
@@ -245,12 +244,12 @@ def serve_shell(conn: socket.socket, reply) -> "queue.Queue[bytes]":
 
 
 def shell_reader(reply):
-    """An AdbSocketReader whose shell is a SocketShell over a socketpair served by serve_shell."""
+    """An AdbReader whose shell is a SocketShell over a socketpair served by serve_shell."""
     ours, device = socket.socketpair()
-    reader = AdbSocketReader()
-    reader.logger = PrintLogger("test.adb_socket_shell")
+    reader = AdbReader()
+    reader.logger = PrintLogger("test.adb_shell")
     reader._shell = SocketShell(ours)
-    reader._process = object()  # "connected"
+    reader._logcat_sock = object()  # "connected"
     return reader, serve_shell(device, reply), device
 
 
@@ -303,7 +302,7 @@ class TestSocketShell:
         monkeypatch.setattr(adb_reader_mod, "list_adb_devices", lambda: [])
         reader, commands, _ = shell_reader(lambda line: (b"", 0))
         reader.shared = SimpleNamespace(tasks=SimpleNamespace(stop_periodic=lambda tid: None))
-        reader._process = None
+        reader._logcat_sock = None
         shell = reader._shell
 
         reader._cleanup_process()
@@ -318,7 +317,7 @@ class TestSocketShell:
         monkeypatch.setattr(adb_reader_mod, "list_adb_devices", lambda: [])
         reader, _, _ = shell_reader(lambda line: None)
         reader.shared = SimpleNamespace(tasks=SimpleNamespace(stop_periodic=lambda tid: None))
-        reader._process = None
+        reader._logcat_sock = None
         shell = reader._shell
         wait = shell.wait
 
@@ -337,7 +336,7 @@ class TestSocketShell:
 
         assert shell.poll() is not None
         assert reader._shell is None
-        assert reader._process is None
+        assert reader._logcat_sock is None
         assert errors == []
 
 
@@ -424,8 +423,8 @@ def make_reader(monkeypatch):
     readers = []
 
     def make(**config):
-        reader = AdbSocketReader()
-        reader.logger = PrintLogger("test.adb_socket_reader")
+        reader = AdbReader()
+        reader.logger = PrintLogger("test.adb_reader")
         reader.apply_config({"delay": 20, **config})
         reader.enabled = True
         reader.shared = SimpleNamespace(
@@ -433,7 +432,7 @@ def make_reader(monkeypatch):
             time_ns=time.time_ns,
             tasks=SimpleNamespace(run_periodic=lambda interval, fn: "poll", stop_periodic=lambda tid: None),
         )
-        reader._start_shell = lambda base_cmd: FakeShellProc()
+        reader._start_shell = lambda: FakeShellProc()
         subscriber = QueueSubscriber()
         reader.subscribe(subscriber)
         readers.append(reader)
@@ -445,7 +444,7 @@ def make_reader(monkeypatch):
     adb_reader_mod.AdbReader._reset_device_list_cache()
 
 
-class TestAdbSocketReaderRun:
+class TestRun:
     def test_reads_logcat_over_the_shell_protocol(self, adb_server, make_reader):
         server = adb_server()
         reader, subscriber = make_reader(device_id="emulator-5554", filters="MyApp:D *:S")
@@ -560,4 +559,4 @@ class TestAdbSocketReaderRun:
         reader.stop()
 
         assert time.monotonic() - started < 1.0
-        assert reader._process is None
+        assert reader._logcat_sock is None

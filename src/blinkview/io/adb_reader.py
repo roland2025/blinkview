@@ -4,18 +4,32 @@
 #
 # Copyright (c) 2026 Roland Uuesoo
 
-import os
 import re
 import shlex
+import socket
+import struct
 import subprocess
 from threading import Event, Lock, Timer
-from time import monotonic, sleep
+from time import monotonic
 
+import numpy as np
+
+from blinkview.core import dtypes
 from blinkview.core.configurable import configuration_property, override_property
 from blinkview.io.adb_process_monitor import AdbProcessMonitor
 from blinkview.io.BaseReader import BaseReader, DeviceFactory
 from blinkview.io.batch_feeder import BatchFeeder
-from blinkview.utils.adb import adb_connect, detect_adb_path, is_network_serial, list_adb_devices
+from blinkview.utils.adb import (
+    SHELL_ID_CLOSE_STDIN,
+    SHELL_ID_STDIN,
+    AdbServerError,
+    ShellProtocolDemux,
+    adb_connect,
+    adb_exec_command,
+    is_network_serial,
+    list_adb_devices,
+    open_adb_service,
+)
 
 # Ends every command's output on the persistent shell, followed by the command's exit code.
 SENTINEL = b"__BlinkSync_Done__"
@@ -34,6 +48,22 @@ RETRY_BACKOFF_MAX_S = 5.0
 NETWORK_SLOW_RETRY_AFTER_S = 60.0
 NETWORK_SLOW_RETRY_S = 30.0
 
+# The decode_adb_long_frame decoder and the time syncers expect this format; monotonic is the
+# device's crystal time.
+LOGCAT_ARGS = ["logcat", "-v", "long", "-v", "monotonic", "-v", "nsec", "-T", "1"]
+# The service `adb logcat` itself uses. Raw "exec:" needs no demuxing but adbd sends it at under half
+# the rate (a full `logcat -d` on the emulator: ~3 MB/s against ~6-7 MB/s), so it is only the fallback
+# for a device without the shell protocol (before Android 7).
+LOGCAT_SERVICE = "shell,v2,raw:"
+FALLBACK_LOGCAT_SERVICE = "exec:"
+RECV_BUFFER_BYTES = 65536
+# The read timeout is half the batch delay, so a quiet stream's last batch leaves at most ~1.5x
+# delay after its first row; this floor keeps delay=0 from spinning.
+MIN_READ_TIMEOUT_S = 0.005
+# An interactive sh without a PTY: commands go in as stdin packets, output comes back demuxed.
+SHELL_SERVICE = "shell,v2,raw:"
+_PACKET_HEADER = struct.Struct("<BI")
+
 
 class AdbShellError(RuntimeError):
     """A command could not be run on the device's shell; the message says why."""
@@ -44,11 +74,95 @@ def _shorten(text: str, limit: int = 80) -> str:
     return text if len(text) <= limit else text[: limit - 3] + "..."
 
 
-def _kill_quietly(proc: subprocess.Popen):
+def _kill_quietly(shell: "SocketShell"):
     try:
-        proc.kill()
+        shell.kill()
     except Exception:
         pass
+
+
+class _ShellStdin:
+    def __init__(self, shell: "SocketShell"):
+        self._shell = shell
+
+    def write(self, data: bytes):
+        self._shell._sock.sendall(_PACKET_HEADER.pack(SHELL_ID_STDIN, len(data)) + data)
+
+    def flush(self):
+        pass
+
+    def close(self):
+        """Ends the shell's input, as closing a pipe would: sh then exits and the server ends the stream."""
+        self._shell._sock.sendall(_PACKET_HEADER.pack(SHELL_ID_CLOSE_STDIN, 0))
+
+
+class _ShellStdout:
+    def __init__(self, shell: "SocketShell"):
+        self._shell = shell
+
+    def read1(self, size: int) -> bytes:
+        return self._shell._read1(size)
+
+
+class SocketShell:
+    """A persistent device shell on a socket to the adb server. It has the subprocess.Popen-like
+    surface _run_text drives (stdin.write/flush/close, stdout.read1, poll, returncode, kill,
+    wait). kill() closes the socket, which ends a read blocked on another thread."""
+
+    def __init__(self, sock: socket.socket):
+        sock.settimeout(None)
+        self._sock = sock
+        self._demux = ShellProtocolDemux()
+        self._buf = bytearray(RECV_BUFFER_BYTES)
+        self._view = memoryview(self._buf)
+        self._out = bytearray()
+        self.returncode: int | None = None
+        self.stdin = _ShellStdin(self)
+        self.stdout = _ShellStdout(self)
+
+    def _collect(self, start: int, end: int):
+        self._out += self._view[start:end]
+
+    def _read1(self, size: int) -> bytes:
+        """Up to `size` bytes of output, blocking until there is some; b"" once the shell ended."""
+        while not self._out:
+            if self.returncode is not None:
+                return b""
+            n = self._sock.recv_into(self._buf)
+            if n == 0:
+                exit_code = self._demux.exit_code
+                self.returncode = exit_code if exit_code is not None else -1
+                return b""
+            self._demux.feed(self._buf, n, self._collect)
+        chunk = bytes(self._out[:size])
+        del self._out[:size]
+        return chunk
+
+    def poll(self) -> int | None:
+        return self.returncode
+
+    def wait(self, timeout: float | None = None) -> int:
+        """Reads (and drops) output until the shell ends; TimeoutExpired after `timeout` seconds."""
+        if self.returncode is not None:
+            return self.returncode
+        try:
+            self._sock.settimeout(timeout)
+            while self._read1(RECV_BUFFER_BYTES):
+                pass
+        except socket.timeout:
+            raise subprocess.TimeoutExpired("adb shell (socket)", timeout)
+        except OSError:
+            self.returncode = -1
+        return self.returncode
+
+    def kill(self):
+        if self.returncode is None:
+            self.returncode = -1
+        try:
+            self._sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        self._sock.close()
 
 
 @DeviceFactory.register("adb")
@@ -72,12 +186,6 @@ def _kill_quietly(proc: subprocess.Popen):
     default="",
     description="Additional arguments for logcat formatting (e.g., '-v color', '-v long').",
 )
-# @configuration_property(
-#     "clear_log",
-#     type="boolean",
-#     default=False,
-#     description="If true, executes 'adb logcat -c' to clear the device log buffer before streaming begins.",
-# )
 @configuration_property(
     "delay",
     type="integer",
@@ -92,23 +200,21 @@ def _kill_quietly(proc: subprocess.Popen):
     description="Record the incoming bytes to a session file. The file is not a plain byte dump and not text: each received chunk is stored as a timestamped header followed by its bytes.",
 )
 class AdbReader(BaseReader):
-    __doc__ = """The primary data ingestion source for Android ADB logcat streams.
+    __doc__ = """Android logcat and device commands over the adb server's socket.
 
-* Streams real-time text output from a connected Android device or emulator.
-* Supports standard logcat filtering and formatting directly via properties.
-* Capable of flushing device logs prior to connection for a clean slate.
-* Safely manages the background ADB subprocess to prevent zombie processes.
+* Streams logcat from a connected Android device or emulator, with logcat filters and formatting set here.
+* Commands run on a persistent shell on its own socket; process names and time sync use it too.
+* Reads time out, so a quiet stream still flushes its last lines after `delay`, and stopping
+  does not wait for the next log line.
+* Starts the adb server when it is not running; no adb.exe process per stream or shell."""
 
-This reader batches incoming standard output using unbuffered OS reads (`read1`), 
-ensuring high throughput without pipeline stalls."""
-
-    time_syncer_type = "adb_time_syncer"
+    # Pings the BlinkSync app over its own socket instead of `am broadcast` + a logcat pong
+    time_syncer_type = "adb_socket_time_syncer"
 
     type: str
     device_id: str
     filters: str
     logcat_args: str
-    clear_log: bool
     delay: int
 
     def __init__(self):
@@ -117,14 +223,15 @@ ensuring high throughput without pipeline stalls."""
         self.logging_type = "default"
         self.logging_processor = "text"  # ADB is mostly text
 
-        self._process = None
+        self._logcat_sock: socket.socket | None = None
+        # Set by open(): the shell-protocol demuxer, or None on the raw exec: fallback
+        self._demux: ShellProtocolDemux | None = None
 
-        self._shell = None  # The persistent command shell
+        self._shell: SocketShell | None = None  # The persistent command shell
         self._shell_lock = Lock()  # held by _run for a whole command
-        # Held only to read and swap _shell / _process together, never across I/O, so that
+        # Held only to read and swap _shell / _logcat_sock together, never across I/O, so that
         # _cleanup_process stays fast while a command holds _shell_lock
         self._shell_state_lock = Lock()
-        self._base_cmd: list[str] | None = None  # adb [-s serial], to restart the shell with
 
         self._syncer = None
 
@@ -215,142 +322,114 @@ ensuring high throughput without pipeline stalls."""
         return schema
 
     def run(self):
-        # Setup and Localize Lookups
         stop_is_set = self._stop_event.is_set
+        stop_wait = self._stop_event.wait
         time_ns = self.shared.time_ns
         logger = self.logger
 
         current_backoff_s = RETRY_BACKOFF_START_S
-        current_backoff_ns = int(current_backoff_s * 1e9)  # the wait after a stream ends
-        next_reconnect_ns = 0
+
+        recv_buffer = bytearray(RECV_BUFFER_BYTES)
+        data_view = np.frombuffer(recv_buffer, dtype=dtypes.BYTE)
 
         feeder = None
 
         try:
-            feeder = BatchFeeder(self, msg_size_bytes=64, default_buffer_bytes=65536)
-            push = feeder.push
+            feeder = BatchFeeder(self, msg_size_bytes=64, default_buffer_bytes=RECV_BUFFER_BYTES)
+            push_view = feeder.push_view
             maybe_flush = feeder.maybe_flush
+            flush = feeder.flush
+
+            now = 0
+
+            def push_range(start, end):
+                # One row per packet payload (or piece of one), stamped with its read's time
+                push_view(now, data_view[start:], end - start)
 
             while not stop_is_set():
-                # Subprocess Lifecycle Management
-                if self._process is None:
-                    now = time_ns()
-
-                    if now >= next_reconnect_ns:
-                        self.open()
-
-                        # IF OPEN FAILED: We MUST continue to avoid the crash below
-                        if self._process is None:
-                            next_reconnect_ns = now + int(self._retry_delay_s(now, current_backoff_s) * 1e9)
-                            current_backoff_s = min(current_backoff_s * 1.5, RETRY_BACKOFF_MAX_S)
-                            current_backoff_ns = int(current_backoff_s * 1e9)
-
-                            # Stay responsive to stop_is_set while waiting for next attempt
-                            sleep(0.2)
-                            continue
-                        else:
-                            current_backoff_s = RETRY_BACKOFF_START_S
-                            current_backoff_ns = int(current_backoff_s * 1e9)
-                    else:
-                        # We are in the backoff wait period
-                        sleep(0.2)
+                if self._logcat_sock is None:
+                    # Hand on what the last connection delivered: nothing else would while the device is gone
+                    flush()
+                    if self.open() is None:
+                        stop_wait(self._retry_delay_s(time_ns(), current_backoff_s))
+                        current_backoff_s = min(current_backoff_s * 1.5, RETRY_BACKOFF_MAX_S)
                         continue
 
-                    # We localize the read method for performance
-                    # read1(size) blocks until *at least* 1 byte is available,
-                    # then returns whatever is buffered up to the size limit.
-                    _read1 = self._process.stdout.read1
-                    fd = self._process.stdout.fileno()
-                    os_read = os.read
+                    current_backoff_s = RETRY_BACKOFF_START_S
+                    recv_into = self._logcat_sock.recv_into
+                    demux_feed = self._demux.feed if self._demux is not None else None
 
                 try:
-                    # Read incoming chunk
-                    # 65536 is a standard healthy OS buffer size
-                    # chunk = _read1(65536)
-                    chunk = os_read(fd, 65536)
+                    bytes_read = recv_into(recv_buffer)
+                    now = time_ns()
 
-                    if chunk:
-                        now = time_ns()
-
-                        # One row per chunk, each with its own timestamp
-                        push(now, chunk)
-
-                        # Batching Window Check: flushes on the first arrival in this batch.
-                        maybe_flush(now)
-
-                        # if len(chunk) < 2048:
-                        # sleep(0.016)
-
-                    else:
-                        # If read1 returns empty bytes, the subprocess reached EOF (ADB died)
-                        logger.warning("ADB process stream ended. Restarting...")
+                    if bytes_read == 0:
+                        # The server closed the stream: the device went away, adbd restarted or logcat exited
+                        exit_code = self._demux.exit_code if self._demux is not None else None
+                        logger.warning("ADB logcat stream ended (exit code %s). Reconnecting...", exit_code)
                         self._cleanup_process()
-                        next_reconnect_ns = time_ns() + current_backoff_ns
+                        continue
 
+                    if demux_feed is not None:
+                        demux_feed(recv_buffer, bytes_read, push_range)
+                    else:
+                        push_view(now, data_view, bytes_read)
+
+                except socket.timeout:
+                    # Nothing arrived: lets a batch that has waited out its delay go
+                    now = time_ns()
                 except Exception as e:
-                    logger.error("ADB read error: %s", e)
+                    logger.error("ADB logcat socket read error: %s", e)
                     self._cleanup_process()
-                    next_reconnect_ns = time_ns() + current_backoff_ns
+                    stop_wait(0.5)
+                    continue
+
+                maybe_flush(now)
 
         except Exception as e:
-            logger.exception("Fatal error in ADB Reader loop", exc=e)
+            logger.exception("Fatal error in ADB reader loop", exc=e)
         finally:
-            # Final Cleanup
             if feeder is not None:
                 feeder.close()
-
             self._cleanup_process()
 
     def open(self):
-        adb_bin = detect_adb_path()
-        time_ns = self.shared.time_ns
-        now_ns = time_ns()
+        now_ns = self.shared.time_ns()
 
         try:
-            base_cmd = [adb_bin]
-            if self.device_id:
-                base_cmd.extend(["-s", self.device_id])
-
-            self._base_cmd = base_cmd
             self._connect_network_device()
 
-            # Start the persistent shell first (necessary for the anchor)
-            self._shell = self._start_shell(base_cmd)
+            # The persistent shell serves send/query, the process monitor and the time syncer
+            self._shell = self._start_shell()
 
-            # Clear logs if requested (now safe to do since shell is open)
-            # if self.clear_log or True:
-            #     self.logger.info("Clearing device logs...")
-            #     subprocess.run([*base_cmd, "logcat", "-c"], check=False, capture_output=True)
-
-            # We use 'monotonic' to get hardware-level crystal time
-            cmd = [*base_cmd, "logcat", "-v", "long", "-v", "monotonic", "-v", "nsec", "-T", "1"]
-
+            args = list(LOGCAT_ARGS)
             if self.logcat_args:
-                cmd.extend(self.logcat_args.split())
+                args.extend(self.logcat_args.split())
             if self.filters:
-                cmd.extend(self.filters.split())
+                args.extend(self.filters.split())
+            command = adb_exec_command(args)
 
-            self.logger.debug("Opening Monotonic ADB stream: %s", " ".join(cmd))
-            self._process = subprocess.Popen(
-                cmd,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                stdin=subprocess.DEVNULL,
-                bufsize=-1,
-            )
+            self.logger.debug("Opening ADB logcat socket: %s%s", LOGCAT_SERVICE, command)
+            try:
+                sock = open_adb_service(LOGCAT_SERVICE + command, self.device_id)
+                self._demux = ShellProtocolDemux()
+            except AdbServerError as e:
+                self.logger.info("Shell protocol refused (%s); reading logcat over %s", e, FALLBACK_LOGCAT_SERVICE)
+                sock = open_adb_service(FALLBACK_LOGCAT_SERVICE + command, self.device_id)
+                self._demux = None
+            sock.settimeout(max(self.delay / 2000.0, MIN_READ_TIMEOUT_S))
+            self._logcat_sock = sock
 
             self.logger.info("ADB Connected")
             self._connected()
-            return self._process.stdout
+            return sock
 
         except Exception as e:
-            # --- SUPPRESSION LOGIC ---
-            # We only show the ERROR level every 30 seconds
+            # ERROR at most every 30 s while the device stays away
             if (now_ns - self._last_error_log_ns) > 30_000_000_000:
                 self.logger.error("ADB Connection failed: %s", e)
                 self._last_error_log_ns = now_ns
             else:
-                # Keep it quiet in the meantime
                 self.logger.debug("Retrying ADB... (%s)", e)
 
             self._cleanup_process()
@@ -401,82 +480,45 @@ ensuring high throughput without pipeline stalls."""
             self.logger.info("Device not found. Retrying in %.1fs...", backoff_s)
         return backoff_s
 
-    def _start_shell(self, base_cmd: list[str]) -> subprocess.Popen:
-        """Starts the persistent `adb shell` that send_data() and query() write their commands to.
-
-        stderr goes into stdout: an undrained stderr pipe would fill up over a long session and
-        block the shell, and an error then arrives in the reply instead of being lost."""
-        self.logger.debug("Opening ADB shell...")
-        shell = subprocess.Popen(
-            [*base_cmd, "shell"],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=False,
-            bufsize=-1,
-        )
-
-        # Give it a moment to fail
-        sleep(0.1)
-        if shell.poll() is not None:
-            out, _ = shell.communicate()
-            raise ConnectionError(out.decode(errors="replace").strip() if out else "No devices found")
-        return shell
+    def _start_shell(self) -> SocketShell:
+        """The persistent shell that send_data() and query() write their commands to. Raises
+        AdbServerError when the device is missing."""
+        self.logger.debug("Opening ADB shell socket...")
+        return SocketShell(open_adb_service(SHELL_SERVICE, self.device_id))
 
     def is_connected(self):
-        return self.enabled and self._shell and self._process
+        return self.enabled and self._shell and self._logcat_sock
 
     def _cleanup_process(self):
-        """
-        Safely terminates both the Logcat stream and the persistent
-        command shell subprocesses.
+        """Closes the logcat socket and the persistent command shell.
 
         Both are taken out of the reader once, under the short _shell_state_lock, and only the
         local copies are touched after that: a command running on another thread (the process monitor,
         the time syncer, send_data) may drop the shell meanwhile, and _ensure_shell sees the
-        cleared _process and does not install a restarted shell. _shell_lock is not taken: a
+        cleared _logcat_sock and does not install a restarted shell. _shell_lock is not taken: a
         command holds it for up to QUERY_TIMEOUT_S, and killing the shell here is what ends it.
         """
         with self._shell_state_lock:
-            process, self._process = self._process, None
+            sock, self._logcat_sock = self._logcat_sock, None
             shell, self._shell = self._shell, None
 
-        if process is not None:
-            self.logger.debug("Terminating ADB Logcat subprocess...")
-            self._finalize_subprocess(process)
+        if sock is not None:
+            self.logger.debug("Closing ADB logcat socket...")
+            try:
+                sock.close()
+            except OSError:
+                pass
 
         if shell is not None:
-            self.logger.debug("Terminating persistent ADB shell...")
-            # Try to be polite and exit the shell first (stdin is a binary pipe, so bytes).
-            # Give it a brief chance to close the remote session before force-terminating.
+            self.logger.debug("Closing persistent ADB shell...")
+            # Exit politely first so adbd ends the remote session, then close the socket regardless
             try:
-                if shell.stdin:
-                    shell.stdin.write(b"exit\n")
-                    shell.stdin.flush()
-                    shell.stdin.close()
+                shell.stdin.write(b"exit\n")
+                shell.stdin.close()
                 shell.wait(timeout=0.5)
             except Exception:
                 pass
-
-            self._finalize_subprocess(shell)
-
-        # if self._syncer_task_id is not None:
-        #     self.shared.tasks.stop_periodic(self._syncer_task_id)
-
-    def _finalize_subprocess(self, proc: subprocess.Popen):
-        """Helper to terminate, wait, and eventually kill a process. Never raises."""
-        if proc is None:
-            return
-        pid = getattr(proc, "pid", None)
-        try:
-            proc.terminate()
-            try:
-                proc.wait(timeout=2.0)
-            except subprocess.TimeoutExpired:
-                self.logger.warning("Process %s didn't stop in time. Killing...", pid)
-                proc.kill()
-        except Exception as e:
-            self.logger.error("Error while finalizing process %s: %s", pid, e)
+            _kill_quietly(shell)
 
     def reset_device(self):
         """
@@ -533,8 +575,8 @@ ensuring high throughput without pipeline stalls."""
     def _run_text(self, cmd: str, timeout_s: float = QUERY_TIMEOUT_S) -> tuple[int, str]:
         """Runs `cmd` on the persistent shell and returns (exit code, output text).
 
-        The command runs in its own `sh -c` with stdin from /dev/null, so nothing in it reaches
-        the persistent shell's parser or input: a trailing newline (the MCP `send` and watch
+        The command runs isolated (see _command_line) with stdin from /dev/null, so nothing in it
+        reaches the persistent shell's parser or input: a trailing newline (the MCP `send` and watch
         buttons add one), a syntax error or `exit` would otherwise make the non-interactive
         shell exit, and a command reading stdin would eat the sentinel. A shell that died
         anyway is restarted; when the write itself failed the command never ran and is retried
@@ -549,8 +591,8 @@ ensuring high throughput without pipeline stalls."""
                     shell.stdin.flush()
                     break
                 except (OSError, ValueError) as e:
-                    # The pipe is closed: the shell is gone, the command never left this PC
-                    self.logger.warning("ADB shell pipe is closed (%s); restarting the shell", e)
+                    # The socket is closed: the shell is gone, the command never left this PC
+                    self.logger.warning("ADB shell socket is closed (%s); restarting the shell", e)
                     self._drop_shell(shell)
             else:
                 raise self._fail("could not write to a fresh ADB shell")
@@ -591,11 +633,15 @@ ensuring high throughput without pipeline stalls."""
             return int(match.group(1)), output[: match.start()].decode(errors="replace")
 
     def _command_line(self, cmd: str) -> bytes:
-        """The line _run writes to the persistent shell for `cmd`: the command isolated as its
-        docstring describes, then the sentinel with the exit code."""
-        return f"sh -c {shlex.quote(cmd.rstrip())} </dev/null 2>&1; echo {SENTINEL.decode()} $?\n".encode()
+        """The line _run writes to the persistent shell for `cmd`, then the sentinel with the exit
+        code. `(eval '<cmd>')`: the persistent shell only parses a quoted word, and eval parses and
+        runs the command in a forked subshell, so a syntax error, `exit` or a stdin reader still
+        cannot reach the persistent shell - without starting a new sh per command as `sh -c` would
+        (emulator: `echo` 6.3 -> 2.2 ms, the time-sync `am broadcast` 21.8 -> 17.5 ms). The subshell
+        sees the persistent shell's unexported variables, which sh -c would not; nothing sets any."""
+        return f"(eval {shlex.quote(cmd.rstrip())}) </dev/null 2>&1; echo {SENTINEL.decode()} $?\n".encode()
 
-    def _ensure_shell(self) -> subprocess.Popen:
+    def _ensure_shell(self) -> SocketShell:
         """The live persistent shell, restarted if it exited. Call with _shell_lock held."""
         shell = self._shell
         if shell is not None and shell.poll() is None:
@@ -603,25 +649,25 @@ ensuring high throughput without pipeline stalls."""
         if shell is not None:
             self.logger.warning("ADB shell had exited (code %s); restarting it", shell.returncode)
             self._drop_shell(shell)
-        process = self._process
-        if process is None or self._base_cmd is None:
+        logcat_sock = self._logcat_sock
+        if logcat_sock is None:
             raise self._fail("ADB source is not connected")
         try:
-            shell = self._start_shell(self._base_cmd)
+            shell = self._start_shell()
         except Exception as e:
             raise self._fail(f"could not restart the ADB shell: {e}")
         # _cleanup_process may have run while the shell started: installing it then would leak it
         with self._shell_state_lock:
-            still_open = self._process is process
+            still_open = self._logcat_sock is logcat_sock
             if still_open:
                 self._shell = shell
         if not still_open:
-            self._finalize_subprocess(shell)
+            _kill_quietly(shell)
             raise self._fail("ADB source closed while the shell restarted")
         self.logger.info("ADB shell restarted")
         return shell
 
-    def _drop_shell(self, shell: subprocess.Popen):
+    def _drop_shell(self, shell: SocketShell):
         with self._shell_state_lock:
             if self._shell is shell:
                 self._shell = None

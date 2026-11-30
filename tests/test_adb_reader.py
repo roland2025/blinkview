@@ -4,15 +4,11 @@
 #
 # Copyright (c) 2026 Roland Uuesoo
 
-import os
-import queue
 import subprocess
 import time
-from types import SimpleNamespace
 
 import pytest
 
-from blinkview.core.array_pool import NumpyArrayPool
 from blinkview.core.logger import PrintLogger
 from blinkview.io.adb_reader import AdbReader
 
@@ -25,9 +21,8 @@ def make_reader(**config_overrides):
 
 
 class FakeStream:
-    """Stand-in for a subprocess pipe's stdin/stdout half, backed by an in-memory byte queue
-    rather than a real OS pipe - used for query()/send_data() tests that don't need a real
-    read1()-driven event loop."""
+    """Stand-in for a SocketShell's stdin/stdout half, backed by an in-memory byte queue, for
+    query()/send_data() tests that don't need a real socket."""
 
     def __init__(self, chunks=()):
         self._chunks = list(chunks)
@@ -60,23 +55,23 @@ class TestIsConnected:
         reader = make_reader()
         reader.enabled = False
         reader._shell = object()
-        reader._process = object()
+        reader._logcat_sock = object()
         assert not reader.is_connected()
 
-    def test_false_when_shell_or_process_missing(self):
+    def test_false_when_shell_or_logcat_missing(self):
         reader = make_reader()
         reader.enabled = True
         reader._shell = None
-        reader._process = object()
+        reader._logcat_sock = object()
         assert not reader.is_connected()
 
-    def test_true_when_enabled_with_shell_and_process(self):
-        # `enabled and self._shell and self._process` short-circuits to the last truthy operand
-        # (self._process itself), not a real bool - assert truthiness, not identity with True.
+    def test_true_when_enabled_with_shell_and_logcat(self):
+        # `enabled and self._shell and self._logcat_sock` short-circuits to the last truthy operand
+        # (self._logcat_sock itself), not a real bool - assert truthiness, not identity with True.
         reader = make_reader()
         reader.enabled = True
         reader._shell = object()
-        reader._process = object()
+        reader._logcat_sock = object()
         assert reader.is_connected()
 
 
@@ -114,8 +109,7 @@ class LiveFakeShell(FakeShell):
 def connected_reader(shell):
     reader = make_reader()
     reader._shell = shell
-    reader._process = object()  # logcat is up
-    reader._base_cmd = ["adb"]
+    reader._logcat_sock = FakeSock()  # logcat is up
     return reader
 
 
@@ -125,13 +119,13 @@ class TestQuery:
         reader._shell = None
         assert reader.query("echo hi") == []
 
-    def test_runs_the_command_in_its_own_sh_and_returns_stripped_lines(self):
+    def test_runs_the_command_in_its_own_subshell_and_returns_stripped_lines(self):
         reader = connected_reader(LiveFakeShell([b"line one\nline two\n__BlinkSync_Done__ 0\n"]))
 
         result = reader.query("some command")
 
         assert result == ["line one", "line two"]
-        assert reader._shell.stdin.written == b"sh -c 'some command' </dev/null 2>&1; echo __BlinkSync_Done__ $?\n"
+        assert reader._shell.stdin.written == b"(eval 'some command') </dev/null 2>&1; echo __BlinkSync_Done__ $?\n"
 
     def test_sentinel_split_across_chunks(self):
         reader = connected_reader(LiveFakeShell([b"a\n__BlinkSync_Do", b"ne_", b"_ 0", b"\r\n"]))
@@ -140,7 +134,7 @@ class TestQuery:
 
     def test_echoed_input_does_not_count_as_the_sentinel(self):
         # A shell with a pty echoes the line it was sent, which contains the sentinel text
-        echoed = b"sh -c 'cmd' </dev/null 2>&1; echo __BlinkSync_Done__ $?\r\n"
+        echoed = b"(eval cmd) </dev/null 2>&1; echo __BlinkSync_Done__ $?\r\n"
         reader = connected_reader(LiveFakeShell([echoed, b"out\n__BlinkSync_Done__ 0\n"]))
 
         assert reader.query("cmd")[-1] == "out"
@@ -163,10 +157,10 @@ class TestRunIsolatesTheCommand:
         reader.send_data("am broadcast -a X --es msg hi\n")
 
         assert reader._shell.stdin.written == (
-            b"sh -c 'am broadcast -a X --es msg hi' </dev/null 2>&1; echo __BlinkSync_Done__ $?\n"
+            b"(eval 'am broadcast -a X --es msg hi') </dev/null 2>&1; echo __BlinkSync_Done__ $?\n"
         )
 
-    def test_quotes_and_shell_syntax_stay_inside_the_sh_c_argument(self):
+    def test_quotes_and_shell_syntax_stay_inside_the_eval_argument(self):
         import shlex
 
         text = "echo 'it''s' \"x\"; exit; (unclosed"
@@ -175,7 +169,8 @@ class TestRunIsolatesTheCommand:
         reader.send_data(text)
 
         wire = bytes(reader._shell.stdin.written).decode()
-        assert shlex.split(wire.split(" </dev/null")[0]) == ["sh", "-c", text]
+        inner = wire.removeprefix("(eval ").split(") </dev/null")[0]
+        assert shlex.split(inner) == [text]
 
 
 class TestSendData:
@@ -208,7 +203,7 @@ class TestSendData:
         dead = LiveFakeShell(write_raises=OSError(22, "Invalid argument"))
         fresh = LiveFakeShell([b"__BlinkSync_Done__ 0\n"])
         reader = connected_reader(dead)
-        reader._start_shell = lambda base_cmd: fresh
+        reader._start_shell = lambda: fresh
 
         reader.send_data("am broadcast")
 
@@ -221,7 +216,7 @@ class TestSendData:
         dead.returncode = 1
         fresh = LiveFakeShell([b"__BlinkSync_Done__ 0\n"])
         reader = connected_reader(dead)
-        reader._start_shell = lambda base_cmd: fresh
+        reader._start_shell = lambda: fresh
 
         reader.send_data("am broadcast")
 
@@ -236,7 +231,7 @@ class TestSendData:
         shell = LiveFakeShell([b"Broadcasting: Intent\n"])
         reader = connected_reader(shell)
         starts = []
-        reader._start_shell = lambda base_cmd: starts.append(1) or LiveFakeShell()
+        reader._start_shell = lambda: starts.append(1) or LiveFakeShell()
 
         with pytest.raises(AdbShellError, match="ended before"):
             reader.send_data("am broadcast")
@@ -290,79 +285,30 @@ class TestGetPidFromName:
         assert reader.get_pid_from_name("com.example.app") is None
 
 
-class FakeProc:
-    def __init__(self, pid=1234, terminate_raises=None, wait_raises=None):
-        self.pid = pid
-        self.terminated = False
-        self.waited = False
-        self.killed = False
-        self._terminate_raises = terminate_raises
-        self._wait_raises = wait_raises
+class FakeSock:
+    def __init__(self):
+        self.closed = False
 
-    def terminate(self):
-        self.terminated = True
-        if self._terminate_raises:
-            raise self._terminate_raises
-
-    def wait(self, timeout=None):
-        self.waited = True
-        if self._wait_raises:
-            raise self._wait_raises
-
-    def kill(self):
-        self.killed = True
-
-
-class TestFinalizeSubprocess:
-    def test_terminates_and_waits_on_the_happy_path(self):
-        reader = make_reader()
-        proc = FakeProc()
-
-        reader._finalize_subprocess(proc)
-
-        assert proc.terminated is True
-        assert proc.waited is True
-        assert proc.killed is False
-
-    def test_kills_when_wait_times_out(self):
-        reader = make_reader()
-        proc = FakeProc(wait_raises=subprocess.TimeoutExpired(cmd="x", timeout=2.0))
-
-        reader._finalize_subprocess(proc)
-
-        assert proc.killed is True
-
-    def test_swallows_exceptions_from_terminate(self):
-        reader = make_reader()
-        proc = FakeProc(terminate_raises=RuntimeError("boom"))
-
-        reader._finalize_subprocess(proc)  # must not raise
-
-    def test_error_handling_does_not_raise_for_an_object_without_pid(self):
-        reader = make_reader()
-
-        reader._finalize_subprocess(None)
-        reader._finalize_subprocess(object())  # terminate() and pid both missing
+    def close(self):
+        self.closed = True
 
 
 class TestCleanupProcess:
-    def test_terminates_process_and_clears_reference(self):
+    def test_closes_the_logcat_socket_and_clears_reference(self):
         reader = make_reader()
-        proc = FakeProc()
-        reader._process = proc
+        sock = FakeSock()
+        reader._logcat_sock = sock
 
         reader._cleanup_process()
 
-        assert proc.terminated is True
-        assert reader._process is None
+        assert sock.closed is True
+        assert reader._logcat_sock is None
 
-    def test_polite_exit_writes_bytes_and_closes_stdin_before_termination(self):
-        # Real _shell.stdin is a binary-mode pipe (Popen(..., text=False)) - FakeStream's
-        # bytearray.extend() rejects str the same way, so this fails if the write regresses to str.
+    def test_polite_exit_writes_bytes_and_closes_stdin_before_the_kill(self):
+        # SocketShell's stdin takes bytes - FakeStream's bytearray.extend() rejects str the same
+        # way, so this fails if the write regresses to str.
         reader = make_reader()
-        shell = FakeShell()
-        shell.pid = 999
-        shell.terminate = lambda: setattr(shell, "terminated", True)
+        shell = LiveFakeShell()
         shell.wait = lambda timeout=None: None
         reader._shell = shell
 
@@ -370,41 +316,36 @@ class TestCleanupProcess:
 
         assert shell.stdin.written == bytearray(b"exit\n")
         assert shell.stdin.closed is True
-        assert shell.terminated is True
+        assert shell.killed is True
         assert reader._shell is None
 
-    def test_still_terminates_when_shell_ignores_polite_exit(self):
+    def test_still_kills_when_shell_ignores_polite_exit(self):
         reader = make_reader()
-        shell = FakeShell()
-        shell.pid = 999
-        shell.terminate = lambda: setattr(shell, "terminated", True)
+        shell = LiveFakeShell()
         waits = []
 
         def wait(timeout=None):
             waits.append(timeout)
-            if len(waits) == 1:
-                raise subprocess.TimeoutExpired("adb shell", timeout)
+            raise subprocess.TimeoutExpired("adb shell", timeout)
 
         shell.wait = wait
         reader._shell = shell
 
         reader._cleanup_process()
 
-        assert waits[0] == 0.5
-        assert shell.terminated is True
+        assert waits == [0.5]
+        assert shell.killed is True
         assert reader._shell is None
 
     @pytest.mark.parametrize("drop_in", ["write", "wait"])
     def test_shell_dropped_by_another_thread_during_cleanup(self, drop_in):
         # A command on another thread (process monitor, time syncer, send_data) hits a dead shell and
-        # calls _drop_shell while cleanup is between its polite exit and _finalize_subprocess.
+        # calls _drop_shell while cleanup is between its polite exit and the kill.
         # This used to end in None.terminate() and then None.pid escaping the reader's finally.
         shell = LiveFakeShell()
-        shell.pid = 999
-        shell.terminate = lambda: setattr(shell, "terminated", True)
         shell.wait = lambda timeout=None: None
         reader = connected_reader(shell)
-        reader._process = None
+        reader._logcat_sock = None
 
         if drop_in == "write":
             write = shell.stdin.write
@@ -419,7 +360,6 @@ class TestCleanupProcess:
 
         reader._cleanup_process()  # must not raise
 
-        assert shell.terminated is True
         assert shell.killed is True
         assert reader._shell is None
 
@@ -432,11 +372,8 @@ class TestCleanupProcess:
         dead.returncode = 1
         reader = connected_reader(dead)
         fresh = LiveFakeShell()
-        fresh.pid = 1000
-        fresh.terminate = lambda: setattr(fresh, "terminated", True)
-        fresh.wait = lambda timeout=None: None
 
-        def start_shell(base_cmd):
+        def start_shell():
             reader._cleanup_process()
             return fresh
 
@@ -445,82 +382,9 @@ class TestCleanupProcess:
         with pytest.raises(AdbShellError, match="closed while the shell restarted"):
             reader._ensure_shell()
 
-        assert fresh.terminated is True
+        assert fresh.killed is True
         assert reader._shell is None
-        assert reader._process is None
-
-
-class QueueParser:
-    def __init__(self):
-        self.queue: "queue.Queue[bytes]" = queue.Queue()
-
-    def put(self, batch):
-        with batch:
-            for _ts, msg, *_rest in batch:
-                self.queue.put(bytes(msg))
-
-
-def _drain_until(q, expected, timeout):
-    collected = bytearray()
-    deadline = time.time() + timeout
-    while bytes(collected) != expected:
-        remaining = deadline - time.time()
-        if remaining <= 0:
-            break
-        try:
-            collected += q.get(timeout=remaining)
-        except queue.Empty:
-            break
-    return bytes(collected)
-
-
-class TestRunRealPipeIngestion:
-    """Runs AdbReader.run() for real against a genuine OS pipe standing in for the ADB
-    subprocess's stdout - open() (which needs a real adb binary/device) is monkeypatched to just
-    set self._process to a fake object wrapping the pipe's read end, so the actual
-    os.read()-driven batch/distribute loop gets exercised end-to-end without any device."""
-
-    def test_ingests_bytes_from_a_real_os_pipe(self):
-        reader = make_reader(delay=20)
-        reader.enabled = True
-        reader.shared = SimpleNamespace(array_pool=NumpyArrayPool(), time_ns=time.time_ns)
-
-        read_fd, write_fd = os.pipe()
-        # Default buffering (not buffering=0) - the code path unconditionally binds
-        # self._process.stdout.read1 (even though it's unused later in favor of os.read), and
-        # unbuffered FileIO has no read1() method, only BufferedReader does.
-        fake_stdout = os.fdopen(read_fd, "rb")
-
-        def fake_open():
-            reader._process = SimpleNamespace(
-                stdout=fake_stdout, terminate=lambda: None, wait=lambda timeout=None: None, kill=lambda: None, pid=-1
-            )
-
-        reader.open = fake_open
-
-        subscriber = QueueParser()
-        reader.subscribe(subscriber)
-
-        expected = b"hello from a fake adb logcat stream"
-
-        reader.start()
-        try:
-            os.write(write_fd, expected)
-
-            # The time-based flush check only runs inside the "a chunk just arrived" branch, so
-            # a single burst with nothing after it never gets flushed on its own - wait past the
-            # configured delay, then write a trailing nudge byte to trigger the next os.read()
-            # cycle, whose flush check now sees enough elapsed time and distributes the batch
-            # (as two separate rows; the first one alone already equals `expected`).
-            time.sleep(0.05)
-            os.write(write_fd, b"x")
-
-            received = _drain_until(subscriber.queue, expected, timeout=5.0)
-        finally:
-            os.close(write_fd)  # EOF wakes the blocking os.read() so stop() doesn't hang
-            reader.stop()
-
-        assert received == expected
+        assert reader._logcat_sock is None
 
 
 ADB_DEVICES_OUTPUT = """* daemon not running; starting now at tcp:5037

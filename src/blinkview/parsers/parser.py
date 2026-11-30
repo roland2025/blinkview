@@ -120,14 +120,18 @@ class BaseParser(BaseDaemon):
     def _load_time_syncer(self):
         """Builds the time syncer when the `time_sync` setting is enabled. Its `type` picks the
         syncer; without one, the syncer is the one this pipeline's source declares
-        (BaseReader.time_syncer_type), loaded once the pipeline is bound to such a source
-        (track_subscription). The first bound source with a syncer type is the one used."""
+        (BaseReader.time_syncer_type). Either way it is loaded once the pipeline is bound to a
+        source (track_subscription), which it sends its pings through: the first bound source
+        with a syncer type, else the first one."""
         time_sync_conf = getattr(self, "time_sync", None)
         if not time_sync_conf or not time_sync_conf.get("enabled", False):
             return
 
         with self._subscribers_lock:
             sources = list(self._subscriptions)
+        if not sources:
+            # A source that failed to build (e.g. an unknown type) leaves nothing to ping through
+            return
         source = next((s for s in sources if getattr(s, "time_syncer_type", None)), None)
 
         syncer_type = time_sync_conf.get("type")
@@ -136,7 +140,7 @@ class BaseParser(BaseDaemon):
                 return  # not bound to a source with a syncer (yet)
             syncer_type = source.time_syncer_type
             self.logger.info("Loading time syncer '%s' for source %s", syncer_type, source)
-        elif source is None and sources:
+        elif source is None:
             source = sources[0]
 
         self._build_time_syncer({**time_sync_conf, "type": syncer_type}, source=source)

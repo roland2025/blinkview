@@ -51,7 +51,7 @@ def parse_pong(line: bytes) -> tuple[int, int, int] | None:
 # halfway through the round trip (emulator: 0.45-0.48, against 0.93 for the broadcast ping)
 @configuration_property("asymmetry_ratio", **{**ASYMMETRY_RATIO_PROPERTY, "default": 500_000})
 class AdbSocketTimeSyncerSubscriber(AdbTimeSyncerSubscriber):
-    """Time sync for the adb_socket source: pings the BlinkSync app over `localabstract:blinksync`
+    """Time sync for the ADB source: pings the BlinkSync app over `localabstract:blinksync`
     through the adb server and reads the pong back on the same socket, instead of `am broadcast`
     and a `blinksync.pong` logcat row. Ping `p <seq>\\n`, pong `r s=<seq> m=<mono> b=<boot> w=<wall>\\n`.
 

@@ -166,11 +166,11 @@ class TestConnectStartingApp:
         assert syncer._sock is None
 
 
-def test_the_adb_socket_source_loads_this_syncer_with_a_symmetric_default():
-    from blinkview.io.adb_socket_reader import AdbSocketReader
+def test_the_adb_source_loads_this_syncer_with_a_symmetric_default():
+    from blinkview.io.adb_reader import AdbReader
     from blinkview.subscribers.subscriber import TimeSyncerFactory
 
-    assert AdbSocketReader.time_syncer_type == "adb_socket_time_syncer"
+    assert AdbReader.time_syncer_type == "adb_socket_time_syncer"
     schema = TimeSyncerFactory.get_schema("adb_socket_time_syncer")
     assert schema["properties"]["asymmetry_ratio"]["default"] == 500_000
     assert TimeSyncerFactory.get_schema("adb_time_syncer")["properties"]["asymmetry_ratio"]["default"] == 930_000

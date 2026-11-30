@@ -67,7 +67,7 @@ def make_pipeline(id_registry, time_sync=None):
 
 class TestReaderDeclarations:
     def test_adb_and_uart_readers_name_their_syncers(self):
-        assert AdbReader.time_syncer_type == "adb_time_syncer"
+        assert AdbReader.time_syncer_type == "adb_socket_time_syncer"
         assert UARTReader.time_syncer_type == "serial_time_syncer"
         assert BaseReader.time_syncer_type is None
 
@@ -191,12 +191,18 @@ class TestNotEnabled:
 class TestExplicitType:
     def test_type_overrides_the_sources_syncer(self, id_registry):
         pipeline = make_pipeline(id_registry, time_sync={"enabled": True, "type": "serial_time_syncer"})
-        explicit = pipeline.time_syncer
-        assert isinstance(explicit, SerialTimeSyncerSubscriber)
+        source = FakeReader("adb_time_syncer")
+        source.subscribe(pipeline)
 
-        FakeReader("adb_time_syncer").subscribe(pipeline)
+        assert isinstance(pipeline.time_syncer, SerialTimeSyncerSubscriber)
+        assert pipeline.time_syncer.local.source is source
 
-        assert pipeline.time_syncer is explicit
+    def test_type_waits_for_a_source(self, id_registry):
+        # The source may never come: one with an unknown type fails to build, and a syncer
+        # started without one crashed looking for something to ping through
+        pipeline = make_pipeline(id_registry, time_sync={"enabled": True, "type": "serial_time_syncer"})
+
+        assert pipeline.time_syncer is None
 
     def test_type_with_the_pipeline_already_bound_pings_through_that_source(self, id_registry):
         pipeline = make_pipeline(id_registry)

@@ -11,7 +11,6 @@
 # core/factory_category_registry.py's module docstring for the registration mechanism itself.
 from . import adb_process_monitor as adb_process_monitor
 from . import adb_reader as adb_reader
-from . import adb_socket_reader as adb_socket_reader
 from . import adb_socket_time_syncer as adb_socket_time_syncer
 from . import adb_time_syncer as adb_time_syncer
 from . import benchmark as benchmark
@@ -28,7 +27,6 @@ from . import udp_reader as udp_reader
 __all__ = [
     "adb_process_monitor",
     "adb_reader",
-    "adb_socket_reader",
     "adb_socket_time_syncer",
     "adb_time_syncer",
     "benchmark",

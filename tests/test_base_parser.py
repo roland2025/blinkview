@@ -40,6 +40,8 @@ def make_parser(**config_overrides):
     parser = BaseParser()
     parser.logger = PrintLogger("test.base_parser")
     parser.shared = SimpleNamespace(factories=FakeFactories(), time_ns=lambda: 1_000_000_000)
+    # Bound to a source: a time syncer is only built once there is one to ping through
+    parser._subscriptions.append(SimpleNamespace(time_syncer_type=None))
     parser.apply_config(config_overrides)
     return parser
 
