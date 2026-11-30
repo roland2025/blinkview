@@ -14,6 +14,7 @@ import pylink
 import pytest
 
 from blinkview.core.array_pool import NumpyArrayPool
+from blinkview.core.configurable import live_choices
 from blinkview.core.logger import PrintLogger
 from blinkview.io import rtt
 from blinkview.io.rtt import JLinkRTTReader
@@ -51,6 +52,11 @@ class FakeJLink:
     def __init__(self, open_raises=None):
         self.calls = []
         self.open_raises = open_raises
+        self.connect_raises = None
+        # JLINKARM_Close() called on the DLL directly, and pylink's per-probe lock file
+        self.dll_closes = 0
+        self._dll = SimpleNamespace(JLINKARM_Close=self._dll_close)
+        self._lock = None
         self.tif = None
         self.connected_target = None
         self.connected_speed = None
@@ -67,15 +73,23 @@ class FakeJLink:
     def exec_command(self, cmd):
         self.calls.append(("exec_command", cmd))
 
+    def _dll_close(self):
+        self.dll_closes += 1
+
     def open(self, serial_no=None):
         self.calls.append(("open", serial_no))
         if self.open_raises:
+            # pylink takes the probe's lock file before JLINKARM_OpenEx and keeps it when that fails
+            self._lock = self.lock_taken = SimpleNamespace(released=False)
+            self._lock.release = lambda lock=self._lock: setattr(lock, "released", True)
             raise self.open_raises
 
     def set_tif(self, tif):
         self.tif = tif
 
     def connect(self, target, speed):
+        if self.connect_raises:
+            raise self.connect_raises
         self.connected_target = target
         self.connected_speed = speed
 
@@ -237,15 +251,39 @@ class TestOpen:
 
         assert fake_jlink_class.instance.tif == pylink.enums.JLinkInterfaces.JTAG
 
-    def test_connection_failure_returns_none_and_closes_the_partial_jlink(self, fake_jlink_class):
-        fake_jlink_class.open_raises = ConnectionError("no device found")
+    def test_failed_open_closes_the_half_done_open_in_the_dll(self, fake_jlink_class):
+        # pylink's close() does nothing after a failed JLINKARM_OpenEx (its open count is 0)
+        fake_jlink_class.open_raises = pylink.errors.JLinkException("Cannot connect to J-Link.")
         reader = make_reader()
         reader.shared = SimpleNamespace(time_ns=lambda: 0)
 
         result = reader.open()
 
+        jl = fake_jlink_class.instance
         assert result is None
-        assert fake_jlink_class.instance.closed is True
+        assert jl.dll_closes == 1
+
+    def test_failed_open_lets_go_of_pylinks_lock_file(self, fake_jlink_class):
+        fake_jlink_class.open_raises = pylink.errors.JLinkException("Cannot connect to J-Link.")
+        reader = make_reader(serial_number="51024923")
+        reader.shared = SimpleNamespace(time_ns=lambda: 0)
+        reader.open()
+
+        jl = fake_jlink_class.instance
+        assert jl.lock_taken.released is True
+        assert jl._lock is None
+
+    def test_failure_after_the_open_closes_through_pylink(self, fake_jlink_class):
+        reader = make_reader()
+        reader.shared = SimpleNamespace(time_ns=lambda: 0)
+        jl = rtt._reader_jlink(reader.serial_number)
+        jl.connect_raises = pylink.errors.JLinkException("Could not connect to the target.")
+
+        result = reader.open()
+
+        assert result is None
+        assert jl.closed is True
+        assert jl.dll_closes == 0
 
 
 class TestCleanupJlink:
@@ -459,9 +497,23 @@ class TestGetCommands:
 class TestGetConfigSchema:
     @pytest.fixture(autouse=True)
     def _fresh_enumerator(self, monkeypatch):
-        # The enumerator JLink is cached for the life of the process; drop it so each
-        # test constructs one from its own monkeypatched pylink.JLink.
+        # The enumerator JLink and the last list are kept for the life of the process; drop
+        # them so each test constructs one from its own monkeypatched pylink.JLink.
         monkeypatch.setattr("blinkview.io.rtt._enumerator_jlink", None)
+        monkeypatch.setattr("blinkview.io.rtt._last_jlink_serials", None)
+
+    @staticmethod
+    def _probes(monkeypatch, *serials):
+        """pylink.JLink listing `serials`; returns the list of listings made."""
+        listings = []
+
+        class FakeJLinkForSchema:
+            def connected_emulators(self):
+                listings.append(serials)
+                return [SimpleNamespace(SerialNumber=sn) for sn in serials]
+
+        monkeypatch.setattr(pylink, "JLink", FakeJLinkForSchema)
+        return listings
 
     def test_reuses_one_jlink_instance_across_schema_fetches(self, monkeypatch):
         created = []
@@ -475,27 +527,75 @@ class TestGetConfigSchema:
 
         monkeypatch.setattr(pylink, "JLink", CountingJLink)
 
-        JLinkRTTReader.get_config_schema()
-        JLinkRTTReader.get_config_schema()
+        with live_choices():
+            JLinkRTTReader.get_config_schema()
+            JLinkRTTReader.get_config_schema()
 
         assert len(created) == 1
 
-    def test_populates_serial_number_enum_from_connected_emulators(self, monkeypatch):
-        class FakeEmu:
-            def __init__(self, sn):
-                self.SerialNumber = sn
+    def test_the_editors_fetch_lists_the_attached_probes(self, monkeypatch):
+        self._probes(monkeypatch, 111, 222)
 
-        class FakeJLinkForSchema:
-            def connected_emulators(self):
-                return [FakeEmu(111), FakeEmu(222)]
-
-        monkeypatch.setattr(pylink, "JLink", FakeJLinkForSchema)
-
-        schema = JLinkRTTReader.get_config_schema()
+        with live_choices():
+            schema = JLinkRTTReader.get_config_schema()
 
         sn_prop = schema["properties"]["serial_number"]
         assert sn_prop["enum"] == ["", "111", "222"]
         assert sn_prop["_allow_custom"] is True
+
+    def test_other_schema_builds_do_not_call_the_dll(self, monkeypatch):
+        # checking a config change, the schema pushed after one, a new reader's defaults
+        listings = self._probes(monkeypatch, 111)
+
+        schema = JLinkRTTReader.get_config_schema()
+        make_reader()
+
+        assert listings == []
+        assert "enum" not in schema["properties"]["serial_number"]
+
+    def test_other_schema_builds_reuse_the_last_list(self, monkeypatch):
+        listings = self._probes(monkeypatch, 111)
+        with live_choices():
+            JLinkRTTReader.get_config_schema()
+
+        schema = JLinkRTTReader.get_config_schema()
+
+        assert len(listings) == 1
+        assert schema["properties"]["serial_number"]["enum"] == ["", "111"]
+
+    def test_no_probes_attached_replaces_the_last_list(self, monkeypatch):
+        monkeypatch.setattr("blinkview.io.rtt._last_jlink_serials", ["111"])
+        self._probes(monkeypatch)
+
+        with live_choices():
+            schema = JLinkRTTReader.get_config_schema()
+
+        assert schema["properties"]["serial_number"]["enum"] == [""]
+
+    def test_gives_up_on_a_busy_dll_and_keeps_the_last_list(self, monkeypatch):
+        # a reader opening its probe holds the DLL; the editor must not wait for it
+        monkeypatch.setattr(rtt, "JLINK_LOCK_TIMEOUT_S", 0.05)
+        monkeypatch.setattr("blinkview.io.rtt._last_jlink_serials", ["111"])
+        listings = self._probes(monkeypatch, 222)
+        held, release = threading.Event(), threading.Event()
+
+        def hold():
+            with rtt._dll_lock:
+                held.set()
+                release.wait()
+
+        thread = threading.Thread(target=hold, daemon=True)
+        thread.start()
+        held.wait()
+        try:
+            with live_choices():
+                schema = JLinkRTTReader.get_config_schema()
+        finally:
+            release.set()
+            thread.join()
+
+        assert listings == []
+        assert schema["properties"]["serial_number"]["enum"] == ["", "111"]
 
     def test_gracefully_falls_back_when_pylink_raises(self, monkeypatch):
         class BrokenJLink:
@@ -504,9 +604,10 @@ class TestGetConfigSchema:
 
         monkeypatch.setattr(pylink, "JLink", BrokenJLink)
 
-        schema = JLinkRTTReader.get_config_schema()  # must not raise
+        with live_choices():
+            schema = JLinkRTTReader.get_config_schema()  # must not raise
 
-        assert "serial_number" in schema["properties"]
+        assert "enum" not in schema["properties"]["serial_number"]
 
 
 class TestStallHooks:

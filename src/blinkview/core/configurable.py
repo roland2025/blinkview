@@ -5,7 +5,30 @@
 # Copyright (c) 2026 Roland Uuesoo
 
 import inspect
+from contextlib import contextmanager
+from contextvars import ContextVar
 from copy import deepcopy
+
+_live_choices = ContextVar("live_choices", default=False)
+
+
+@contextmanager
+def live_choices():
+    """Schemas built in this block may ask the hardware for a field's choices (the J-Links or
+    serial ports attached now). Only the config editor's fetch wants that, for its dropdowns.
+    Every other schema build - checking a change, the schema pushed to open editors after one,
+    a new instance's defaults - must not: they can run under ConfigManager._lock, and a probe
+    DLL call that never returns there froze the whole GUI. Per thread (a ContextVar)."""
+    token = _live_choices.set(True)
+    try:
+        yield
+    finally:
+        _live_choices.reset(token)
+
+
+def live_choices_wanted() -> bool:
+    """True inside live_choices(): see there."""
+    return _live_choices.get()
 
 
 def configurable(cls):

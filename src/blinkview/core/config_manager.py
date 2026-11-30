@@ -337,8 +337,15 @@ class ConfigManager:
         editable: bool = True,
         depth: int = None,
     ):
+        """The config at `path` and its schema, for the config editor: the one schema build that
+        may ask the hardware for choices (live_choices), and it runs outside _lock."""
+        from blinkview.core.configurable import live_choices
+
         config = self.get_by_path(path, drop_keys=drop_keys, make_deep_copy=editable, depth=depth)
-        schema = self.get_schema_by_path(path, drop_keys=drop_keys) if self.get_schema_by_path else None
+        if not self.get_schema_by_path:
+            return config, None
+        with live_choices():
+            schema = self.get_schema_by_path(path, drop_keys=drop_keys)
         return config, schema
 
     def get_data(self):

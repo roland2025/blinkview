@@ -10,6 +10,7 @@ import pytest
 
 from blinkview.core.config_manager import ConfigManager
 from blinkview.core.config_schema import ConfigPatchError
+from blinkview.core.configurable import live_choices_wanted
 
 
 class DummyCallback:
@@ -370,6 +371,21 @@ class TestGetConfigSchema:
         config, schema = cm.get_config_schema("/a")
         assert config == 1
         assert schema == {"type": "integer"}
+
+    def test_only_the_editors_fetch_asks_the_hardware_for_choices(self, paths):
+        # a change's checks and the schema pushed after it run under the config lock, where a
+        # probe DLL call that never returned froze the GUI
+        filepath, autosave = paths
+        cm = ConfigManager(filepath, autosave, default_config={"a": 1})
+        live = []
+        cm.get_schema_by_path = lambda path, drop_keys=None: live.append(live_choices_wanted()) or {}
+        cm.config_changed_cb = lambda path, config, schema: None
+
+        cm.get_config_schema("/a")
+        cm.apply_patch_checked("/", [{"op": "replace", "path": "/a", "value": 2}])
+
+        assert live == [True, False]
+        assert live_choices_wanted() is False
 
 
 class TestApplyPatchChecked:

@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Optional
 import numpy as np
 
 from blinkview.core import dtypes
-from blinkview.core.configurable import configuration_property, override_property
+from blinkview.core.configurable import configuration_property, live_choices_wanted, override_property
 from blinkview.io.BaseReader import BaseReader, DeviceFactory
 from blinkview.io.batch_feeder import BatchFeeder
 from blinkview.io.jlink_debug import JLinkDebug, TargetDebugError
@@ -59,8 +59,18 @@ JLINK_LOCK_TIMEOUT_S = 2.0
 # A read normally returns at once, with or without data.
 SLOW_READ_NS = 1_000_000_000
 
-_enumerator_lock = Lock()
+# Every pylink.JLink() in the process drives the same J-Link DLL and its global state (pylink
+# loads a private copy only for DLLs up to 6.10). Each reader's _jlink_lock guards its own JLink,
+# not the DLL: listing the probes while a reader was inside open() faulted (an access violation
+# reading 0x0 in JLINKARM_IsOpen), and so did a reader's open next to a new JLink(). So creating
+# a JLink, opening and closing a probe, and listing the probes all take this lock. RTT reads do
+# not: they ran next to 80 listings without trouble.
+_dll_lock = RLock()
+
 _enumerator_jlink: Optional["pylink.JLink"] = None
+# What the last listing found, None before the first: every schema build outside the config
+# editor's fetch reuses it (configurable.live_choices).
+_last_jlink_serials: Optional[list[str]] = None
 
 _reader_jlinks_lock = Lock()
 _reader_jlinks: dict[str, "pylink.JLink"] = {}
@@ -82,26 +92,48 @@ def _reader_jlink(serial_number: str) -> "pylink.JLink":
         if jl is None:
             import pylink
 
-            jl = _reader_jlinks[serial_number] = pylink.JLink()
+            with _dll_lock:  # JLink.__init__ calls into the DLL
+                jl = _reader_jlinks[serial_number] = pylink.JLink()
         return jl
 
 
-def _list_jlink_serials() -> list[str]:
-    """Serial numbers of the J-Links currently attached over USB.
+def _list_jlink_serials() -> Optional[list[str]]:
+    """Serial numbers of the J-Links currently attached over USB, or None when the DLL stays
+    busy (a reader opening its probe) for JLINK_LOCK_TIMEOUT_S.
 
-    Uses one long-lived, lock-guarded JLink instance. Every pylink.JLink() in the
-    process shares the same J-Link DLL, and destroying an instance calls into it
-    and FreeLibrary()s it, so a throwaway instance per call (schema fetches run on
-    worker threads) crashes the DLL under a reader thread that is opening its probe.
+    Uses one long-lived JLink instance: destroying an instance calls into the DLL and
+    FreeLibrary()s it, so a throwaway instance per call crashed the DLL under a reader thread
+    that was opening its probe. Only the config editor's fetch calls this (live_choices).
     """
-    global _enumerator_jlink
+    global _enumerator_jlink, _last_jlink_serials
 
-    with _enumerator_lock:
+    if not _dll_lock.acquire(timeout=JLINK_LOCK_TIMEOUT_S):
+        return None
+    try:
         if _enumerator_jlink is None:
             import pylink
 
             _enumerator_jlink = pylink.JLink()
-        return [str(emu.SerialNumber) for emu in _enumerator_jlink.connected_emulators()]
+        serials = [str(emu.SerialNumber) for emu in _enumerator_jlink.connected_emulators()]
+    finally:
+        _dll_lock.release()
+    _last_jlink_serials = serials
+    return serials
+
+
+def _close_after_failed_open(jl: "pylink.JLink", opened: bool):
+    """Closes what a failed open() left behind. Once jl.open() has returned, pylink's close()
+    does it. When JLINKARM_OpenEx itself failed ("Cannot connect to J-Link"), pylink's close()
+    does nothing (its open count is still 0) and the DLL keeps its half-done open. The reader's
+    next open faulted right after one of these (2026-11-30, while nrfjprog held the probe).
+    Close it in the DLL ourselves, and let go of pylink's lock file for the probe."""
+    if opened:
+        jl.close()
+        return
+    jl._dll.JLINKARM_Close()
+    lock, jl._lock = getattr(jl, "_lock", None), None
+    if lock is not None:
+        lock.release()
 
 
 @DeviceFactory.register("jlink_rtt")
@@ -216,23 +248,22 @@ Leverages the `pylink-square` library under the hood. Batches are accumulated ba
     def get_config_schema(cls) -> dict:
         schema = super().get_config_schema()
 
-        try:
-            # Dynamically fetch connected J-Link emulators
-            serials = _list_jlink_serials()
-            descriptions = [f"J-Link {sn}" for sn in serials]
+        # The attached J-Links are choices for the editor's dropdown only (validation allows any
+        # serial). Only the editor's fetch asks the DLL; everything else reuses the last list.
+        serials = _last_jlink_serials
+        if live_choices_wanted():
+            try:
+                listed = _list_jlink_serials()
+                if listed is not None:  # None: the DLL stayed busy
+                    serials = listed
+            except Exception:
+                pass  # no pylink / no DLL: leave the serial as free text
 
-            if "serial_number" in schema["properties"]:
-                sn_prop = schema["properties"]["serial_number"]
-                sn_prop["enum"] = [""] + serials
-                sn_prop["enum_tooltips"] = ["First available device"] + descriptions
-                sn_prop["_allow_custom"] = True
-
-        except ImportError:
-            # If pylink isn't available during schema generation, fail gracefully
-            pass
-        except Exception:
-            # Ignore connection issues during schema fetch
-            pass
+        if serials is not None and "serial_number" in schema["properties"]:
+            sn_prop = schema["properties"]["serial_number"]
+            sn_prop["enum"] = [""] + serials
+            sn_prop["enum_tooltips"] = ["First available device"] + [f"J-Link {sn}" for sn in serials]
+            sn_prop["_allow_custom"] = True
 
         return schema
 
@@ -331,7 +362,7 @@ Leverages the `pylink-square` library under the hood. Batches are accumulated ba
 
     def cleanup_jlink(self):
         """Safely shuts down the J-Link session."""
-        with self._jlink_lock:
+        with self._jlink_lock, _dll_lock:
             if self.jlink:
                 # Step 1: Try to stop RTT
                 try:
@@ -396,37 +427,40 @@ Leverages the `pylink-square` library under the hood. Batches are accumulated ba
     def open(self):
         with self._jlink_lock:
             jl = None
+            opened = False
             try:
                 import pylink
 
                 self.logger_link.info("Connecting to J-Link: %s", self.serial_number)
                 jl = _reader_jlink(self.serial_number)
-                jl.exec_command(
-                    "SuppressGUI = 1"
-                )  # bare "SuppressGUI" makes the DLL print an "Info: No parameter" line per open
+                with _dll_lock:
+                    jl.exec_command(
+                        "SuppressGUI = 1"
+                    )  # bare "SuppressGUI" makes the DLL print an "Info: No parameter" line per open
 
-                if self.serial_number:
-                    jl.open(serial_no=int(self.serial_number))
-                else:
-                    jl.open()
+                    if self.serial_number:
+                        jl.open(serial_no=int(self.serial_number))
+                    else:
+                        jl.open()
+                    opened = True
 
-                tif = (
-                    pylink.enums.JLinkInterfaces.SWD
-                    if self.interface.lower() == "swd"
-                    else pylink.enums.JLinkInterfaces.JTAG
-                )
-                jl.set_tif(tif)
-                try:
-                    jl.connect(self.target_device, speed=self.speed)
-                except (ValueError, pylink.errors.JLinkException) as e:
-                    # What pylink says for a name that is not in the J-Link device list.
-                    if str(e) in ("Invalid index.", "Unsupported device selected."):
-                        raise ValueError(
-                            f"J-Link does not know the target device '{self.target_device}': it needs the exact "
-                            "name from SEGGER's device list (e.g. 'NRF52840_XXAA', not 'NRF52')"
-                        ) from None
-                    raise
-                jl.rtt_start()
+                    tif = (
+                        pylink.enums.JLinkInterfaces.SWD
+                        if self.interface.lower() == "swd"
+                        else pylink.enums.JLinkInterfaces.JTAG
+                    )
+                    jl.set_tif(tif)
+                    try:
+                        jl.connect(self.target_device, speed=self.speed)
+                    except (ValueError, pylink.errors.JLinkException) as e:
+                        # What pylink says for a name that is not in the J-Link device list.
+                        if str(e) in ("Invalid index.", "Unsupported device selected."):
+                            raise ValueError(
+                                f"J-Link does not know the target device '{self.target_device}': it needs the "
+                                "exact name from SEGGER's device list (e.g. 'NRF52840_XXAA', not 'NRF52')"
+                            ) from None
+                        raise
+                    jl.rtt_start()
 
                 self._drain_stale_data(jl)
 
@@ -440,7 +474,8 @@ Leverages the `pylink-square` library under the hood. Batches are accumulated ba
                 self.logger_state_open.error("0")
                 if jl is not None:
                     try:
-                        jl.close()
+                        with _dll_lock:
+                            _close_after_failed_open(jl, opened)
                     except Exception:
                         pass
                 return None
