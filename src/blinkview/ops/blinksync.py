@@ -4,8 +4,9 @@
 #
 # Copyright (c) 2026 Roland Uuesoo
 
-"""BlinkSync pong parsing, shared by the serial (Zephyr `bsync`) and logcat (`blinksync.pong`) time
-syncers. Both transports log the same line (wiki:specs/blinksync-time-sync.md):
+"""BlinkSync pong parsing for the serial (Zephyr `bsync`) time syncer; the ADB socket syncer reads
+the same line off its socket with io/adb_socket_time_syncer.parse_pong. The format
+(wiki:specs/blinksync-time-sync.md):
 
     r s=<seq> m=<mono> b=<boot> w=<wall>
 

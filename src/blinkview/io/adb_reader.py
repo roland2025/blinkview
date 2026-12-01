@@ -208,7 +208,7 @@ class AdbReader(BaseReader):
   does not wait for the next log line.
 * Starts the adb server when it is not running; no adb.exe process per stream or shell."""
 
-    # Pings the BlinkSync app over its own socket instead of `am broadcast` + a logcat pong
+    # Pings the BlinkSync app over its localabstract:blinksync socket
     time_syncer_type = "adb_socket_time_syncer"
 
     type: str

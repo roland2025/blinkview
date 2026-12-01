@@ -8,8 +8,7 @@ import socket
 
 from blinkview.core.configurable import configuration_property
 from blinkview.core.time_sync_engine import ASYMMETRY_RATIO_PROPERTY, TimeSyncEngine
-from blinkview.io.adb_time_syncer import AdbTimeSyncerSubscriber
-from blinkview.subscribers.subscriber import TimeSyncerFactory
+from blinkview.subscribers.subscriber import BaseSubscriber, TimeSyncerFactory
 from blinkview.utils.adb import open_adb_service
 
 # The BlinkSync app's LocalServerSocket (abstract namespace)
@@ -50,10 +49,13 @@ def parse_pong(line: bytes) -> tuple[int, int, int] | None:
 # The socket's two directions take the same path through adb, so the app reads its clocks about
 # halfway through the round trip (emulator: 0.45-0.48, against 0.93 for the broadcast ping)
 @configuration_property("asymmetry_ratio", **{**ASYMMETRY_RATIO_PROPERTY, "default": 500_000})
-class AdbSocketTimeSyncerSubscriber(AdbTimeSyncerSubscriber):
+# False: the rows carry logcat's `-v monotonic` time, which is the pong's `m` (System.nanoTime). Anchoring on
+# `b` (elapsedRealtimeNanos) puts every row off by the time the phone has spent asleep (14 days on one test phone).
+@configuration_property("time_source_boot", type="boolean", default=False, hidden=True, required=True)
+class AdbSocketTimeSyncerSubscriber(BaseSubscriber):
     """Time sync for the ADB source: pings the BlinkSync app over `localabstract:blinksync`
-    through the adb server and reads the pong back on the same socket, instead of `am broadcast`
-    and a `blinksync.pong` logcat row. Ping `p <seq>\\n`, pong `r s=<seq> m=<mono> b=<boot> w=<wall>\\n`.
+    through the adb server and reads the pong back on the same socket.
+    Ping `p <seq>\\n`, pong `r s=<seq> m=<mono> b=<boot> w=<wall>\\n`.
 
     The parsed batches this syncer is subscribed to carry no pongs here; it only drains them.
 
@@ -63,6 +65,9 @@ class AdbSocketTimeSyncerSubscriber(AdbTimeSyncerSubscriber):
 
     def __init__(self):
         super().__init__()
+        # Kept across restarts: run() warm-starts it, so a source restart keeps the drift model
+        self._syncer_engine: TimeSyncEngine | None = None
+        self.command_target = None
         self._sock: socket.socket | None = None
         self._rx = bytearray()
         self._timeouts_in_a_row = 0
@@ -160,10 +165,9 @@ class AdbSocketTimeSyncerSubscriber(AdbTimeSyncerSubscriber):
                     command_target = source._subscriptions[0]
             self.command_target = command_target
 
-            time_source_boot = getattr(self, "time_source_boot", False)
             if self._syncer_engine is None:
                 logger.info("Initializing new TimeSyncEngine")
-                self._syncer_engine = TimeSyncEngine(source.sync_state, time_source_boot, logger)
+                self._syncer_engine = TimeSyncEngine(source.sync_state, self.time_source_boot, logger)
             else:
                 logger.info("Warm-starting existing TimeSyncEngine")
                 self._syncer_engine.soft_reset()
@@ -195,7 +199,7 @@ class AdbSocketTimeSyncerSubscriber(AdbTimeSyncerSubscriber):
                                 pc_tx=pc_tx, phone_mono=phone_mono, phone_boot=phone_boot, pc_rx=pc_rx
                             ):
                                 accepted_pings += 1
-                        # Warm up quickly, then idle back, as the ADB syncer does
+                        # Warm up quickly, then idle back
                         next_ping_ns = time_ns() + (200_000_000 if accepted_pings < 50 else 1_000_000_000)
 
                     next_due_ns = next_ping_ns if self._sock is not None else next_connect_ns

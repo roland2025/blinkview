@@ -252,7 +252,6 @@ def test_for_agent_drops_only_the_editor_only_keys(factories):
 
 # Unfinished time-sync work; they get a description when they are done.
 _UNDESCRIBED_TYPES = {
-    ("time_sync", "adb_time_syncer"),
     ("time_sync", "serial_time_syncer"),
     ("parser", "time_sync_profiler"),
 }

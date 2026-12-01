@@ -12,7 +12,6 @@
 from . import adb_process_monitor as adb_process_monitor
 from . import adb_reader as adb_reader
 from . import adb_socket_time_syncer as adb_socket_time_syncer
-from . import adb_time_syncer as adb_time_syncer
 from . import benchmark as benchmark
 from . import binary_file_reader as binary_file_reader
 from . import can_bus as can_bus
@@ -28,7 +27,6 @@ __all__ = [
     "adb_process_monitor",
     "adb_reader",
     "adb_socket_time_syncer",
-    "adb_time_syncer",
     "benchmark",
     "binary_file_reader",
     "can_bus",

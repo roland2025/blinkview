@@ -4,7 +4,7 @@
 #
 # Copyright (c) 2026 Roland Uuesoo
 
-"""The pong format shared by the serial (bsync) and logcat (blinksync.pong) time syncers:
+"""The pong format the serial (bsync) time syncer reads from its log rows:
 "r s=<seq> m=<mono> b=<boot> w=<wall>" (wiki:specs/blinksync-time-sync.md).
 
 Skipped under BLINKVIEW_DISABLE_NUMBA=1: nb_find_and_parse_int's digit arithmetic on uint8 buffer

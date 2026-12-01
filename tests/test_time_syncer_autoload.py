@@ -20,7 +20,7 @@ from blinkview.core.logger import PrintLogger
 from blinkview.core.time_sync_engine import TimeSyncEngine
 from blinkview.core.types.parsing import create_default_sync
 from blinkview.io.adb_reader import AdbReader
-from blinkview.io.adb_time_syncer import AdbTimeSyncerSubscriber
+from blinkview.io.adb_socket_time_syncer import AdbSocketTimeSyncerSubscriber
 from blinkview.io.BaseReader import BaseReader
 from blinkview.io.serial_time_syncer import SerialTimeSyncerSubscriber
 from blinkview.io.uart import UARTReader
@@ -75,7 +75,7 @@ class TestReaderDeclarations:
 class TestEnabledWithoutType:
     @pytest.mark.parametrize(
         "syncer_type, syncer_cls",
-        [("serial_time_syncer", SerialTimeSyncerSubscriber), ("adb_time_syncer", AdbTimeSyncerSubscriber)],
+        [("serial_time_syncer", SerialTimeSyncerSubscriber), ("adb_socket_time_syncer", AdbSocketTimeSyncerSubscriber)],
     )
     def test_binding_loads_the_sources_syncer(self, id_registry, syncer_type, syncer_cls):
         pipeline = make_pipeline(id_registry, time_sync=AUTO)
@@ -92,7 +92,7 @@ class TestEnabledWithoutType:
         assert syncer in pipeline._children
         assert syncer.enabled is True  # a disabled child would never start with the pipeline
 
-    @pytest.mark.parametrize("syncer_type, asymmetry", [("serial_time_syncer", 500_000), ("adb_time_syncer", 930_000)])
+    @pytest.mark.parametrize("syncer_type, asymmetry", [("serial_time_syncer", 500_000), ("adb_socket_time_syncer", 500_000)])
     def test_syncer_gets_its_config_defaults(self, id_registry, syncer_type, asymmetry):
         pipeline = make_pipeline(id_registry, time_sync=AUTO)
         FakeReader(syncer_type).subscribe(pipeline)
@@ -101,7 +101,7 @@ class TestEnabledWithoutType:
         # Both anchor on the clock the rows are stamped with: logcat -v monotonic is the pong's m, not b
         assert pipeline.time_syncer.time_source_boot is False
 
-    @pytest.mark.parametrize("syncer_type", ["serial_time_syncer", "adb_time_syncer"])
+    @pytest.mark.parametrize("syncer_type", ["serial_time_syncer", "adb_socket_time_syncer"])
     def test_asymmetry_ratio_is_configurable(self, id_registry, syncer_type):
         pipeline = make_pipeline(id_registry, time_sync=AUTO)
         FakeReader(syncer_type).subscribe(pipeline)
@@ -172,7 +172,7 @@ class TestEngineAsymmetry:
         first.subscribe(pipeline)
         syncer = pipeline.time_syncer
 
-        FakeReader("adb_time_syncer").subscribe(pipeline)
+        FakeReader("adb_socket_time_syncer").subscribe(pipeline)
 
         assert pipeline.time_syncer is syncer
         assert syncer.local.source is first
@@ -191,7 +191,7 @@ class TestNotEnabled:
 class TestExplicitType:
     def test_type_overrides_the_sources_syncer(self, id_registry):
         pipeline = make_pipeline(id_registry, time_sync={"enabled": True, "type": "serial_time_syncer"})
-        source = FakeReader("adb_time_syncer")
+        source = FakeReader("adb_socket_time_syncer")
         source.subscribe(pipeline)
 
         assert isinstance(pipeline.time_syncer, SerialTimeSyncerSubscriber)
