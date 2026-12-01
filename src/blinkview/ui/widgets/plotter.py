@@ -38,6 +38,7 @@ from qtpy.QtCore import QTimer, Signal
 from qtpy.QtGui import QAction, QColor
 from qtpy.QtWidgets import (
     QComboBox,
+    QGraphicsItem,
     QInputDialog,
     QLabel,
     QMenu,
@@ -66,6 +67,14 @@ VIEW_SETUP_KEYS = ("modules", "is_split", "series", "view_duration", "show_overv
 # A bound plot writes its setup this long after the last change, so a drop of several modules
 # or a quick run through the duration combo is one write.
 VIEW_SAVE_DELAY_MS = 300
+
+
+def _show_y_grid(plot_item: "pg.PlotItem") -> None:
+    """Horizontal grid lines, drawn by the left axis across the whole plot area. Without a
+    cache every curve redraw replays the axis' QPicture under it: ~3 ms per plot row, most of
+    a split plot's repaint. Cached, it re-renders only when the y range or size changes."""
+    plot_item.showGrid(x=False, y=True)
+    plot_item.getAxis("left").setCacheMode(QGraphicsItem.CacheMode.DeviceCoordinateCache)
 
 
 def plot_view_title(name: str) -> str:
@@ -1108,7 +1117,7 @@ class TelemetryPlotter(QWidget):
                 row=current_row, col=0, axisItems={"bottom": pg.DateAxisItem(orientation="bottom")}
             )
 
-            shared_plot.showGrid(x=False, y=True)
+            _show_y_grid(shared_plot)
             shared_plot.enableAutoRange(axis="y", enable=False)
             shared_plot.getAxis("left").setWidth(LEFT_AXIS_WIDTH)
 
@@ -1135,7 +1144,7 @@ class TelemetryPlotter(QWidget):
                 )
                 p.setTitle(title_text)
                 p.enableAutoRange(axis="y", enable=False)
-                p.showGrid(x=False, y=True)
+                _show_y_grid(p)
                 p.getAxis("left").setWidth(LEFT_AXIS_WIDTH)
                 # p.getAxis("bottom").setStyle(showValues=False)
                 # p.setAutoVisible(y=True)
