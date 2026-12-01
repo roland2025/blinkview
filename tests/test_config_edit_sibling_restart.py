@@ -97,3 +97,23 @@ def test_stored_logging_block_matches_the_profile(registry, restarts, path, fiel
 
     for item in [*registry.sources.sources.values(), *registry.pipelines.pipelines.values()]:
         assert item.logging == LOGGING
+
+
+@pytest.mark.parametrize("path, field, values, edited", EDITS, ids=["source", "pipeline"])
+def test_edit_applies_only_the_edited_item(registry, monkeypatch, path, field, values, edited):
+    """An unchanged sibling's apply_config is not run at all: for some types it is not free (a
+    CAN parser reloads its DBC file, a key/value parser rebuilds its rules)."""
+    applied = []
+    items = {**registry.sources.sources, **registry.pipelines.pipelines}
+    for item_id, item in items.items():
+
+        def apply_config(config, original=item.apply_config, item_id=item_id):
+            applied.append(item_id)
+            return original(config)
+
+        monkeypatch.setattr(item, "apply_config", apply_config)
+
+    for value in values:
+        applied.clear()
+        registry.config.apply_patch(path, [{"op": "replace", "path": f"/{field}", "value": value}])
+        assert applied == [edited]

@@ -214,9 +214,35 @@ class TestApplyConfigUpdatesPipelines:
         manager.apply_config({"dev1": {"name": "dev1", "enabled": True, "sources_": []}})
         pipeline = manager.pipelines["dev1"]
 
+        manager.apply_config({"dev1": {"name": "dev1", "enabled": False, "sources_": []}})
+
+        assert pipeline.applied_configs[-1] == {"name": "dev1", "enabled": False, "sources_": []}
+
+    def test_unchanged_pipeline_is_not_reapplied(self):
+        manager, registry, factories = make_manager()
+        manager.apply_config({"dev1": {"name": "dev1", "enabled": True, "sources_": []}})
+        pipeline = manager.pipelines["dev1"]
+        applied_before = len(pipeline.applied_configs)
+
         manager.apply_config({"dev1": {"name": "dev1", "enabled": True, "sources_": []}})
 
-        assert pipeline.applied_configs[-1] == {"name": "dev1", "enabled": True, "sources_": []}
+        assert len(pipeline.applied_configs) == applied_before
+
+    def test_mutating_the_applied_dict_does_not_hide_the_next_change(self):
+        """The manager keeps its own copy: a caller or an item editing the dict it was handed
+        must not make a later, real change look like the one already applied."""
+        manager, registry, factories = make_manager()
+        manager.apply_config({"dev1": {"name": "dev1", "enabled": True, "sources_": []}})
+        pipeline = manager.pipelines["dev1"]
+        update = {"dev1": {"name": "dev1", "enabled": False, "sources_": []}}
+        manager.apply_config(update)
+        update["dev1"]["enabled"] = True
+        pipeline.applied_configs[-1]["enabled"] = True
+        applied_before = len(pipeline.applied_configs)
+
+        manager.apply_config({"dev1": {"name": "dev1", "enabled": True, "sources_": []}})
+
+        assert len(pipeline.applied_configs) == applied_before + 1
 
     def test_source_change_rewires_upstream_subscriptions(self):
         manager, registry, factories = make_manager()

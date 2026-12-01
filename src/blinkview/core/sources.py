@@ -4,6 +4,7 @@
 #
 # Copyright (c) 2026 Roland Uuesoo
 
+from copy import deepcopy
 from threading import Lock
 from types import SimpleNamespace
 
@@ -20,6 +21,9 @@ class SourcesManager:
         self.lock = Lock()
 
         self.sources = {}  # { source_id: source_instance }
+        # source_id -> the config last applied to it. Every edit under /sources hands this manager
+        # the whole block; re-applying an unchanged one is skipped (see PipelineManager).
+        self._applied_configs = {}
 
         self.needs_delayed_init = True  # Flag to indicate if delayed initialization is needed
 
@@ -41,6 +45,7 @@ class SourcesManager:
         for item_id in current_ids - new_ids:
             print(f"Removing deleted source: '{item_id}'")
             item = self.sources.pop(item_id)
+            self._applied_configs.pop(item_id, None)
             item.stop()
 
             # Clean up pub/sub connections
@@ -64,13 +69,17 @@ class SourcesManager:
                         push_log=registry.reorder.put if is_reorder_enabled else registry.central.put,
                         logging_id=item_id,
                     )
+                    applied = deepcopy(source_config)
                     item = factories.build(FactoryCategory.SOURCE, source_config, system_ctx, local_ctx)
                     item.reference_id = item_id
                     self.sources[item_id] = item
+                    self._applied_configs[item_id] = applied
                     # registry.config.subscribe(f"/sources/{item_id}", item)
 
                     if not self.needs_delayed_init and item.enabled:
                         self.apply_target(item_id, item)
+                elif not changed and source_config == self._applied_configs.get(item_id):
+                    continue
                 else:
                     # Update existing source and check if configuration actually changed
                     old_sources = self._get_link_set(item, "sources_") if item.enabled else set()
@@ -79,7 +88,9 @@ class SourcesManager:
                     # self.logger.debug(f"'{item_id}' old_sources: {old_sources}")
                     # self.logger.debug(f"'{item_id}' old_targets: {old_targets}")
 
+                    applied = deepcopy(source_config)
                     item_config_changed = item.apply_config(source_config)
+                    self._applied_configs[item_id] = applied
                     # self.logger.debug(f"'{item_id}' item_config_changed: {item_config_changed}")
 
                     if changed or item_config_changed:

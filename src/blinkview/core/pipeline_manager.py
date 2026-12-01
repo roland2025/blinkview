@@ -4,6 +4,7 @@
 #
 # Copyright (c) 2026 Roland Uuesoo
 
+from copy import deepcopy
 from threading import Lock
 from types import SimpleNamespace
 from typing import Dict
@@ -26,6 +27,10 @@ class PipelineManager:
 
         # Maps device_name -> DevicePipeline
         self.pipelines: Dict[str, BaseParser] = {}
+        # item_id -> the config last applied to it. Every edit under /pipelines hands this manager
+        # the whole block, and re-applying an unchanged one is not free (a CAN parser reloads its
+        # DBC file, a key/value parser rebuilds its rules), so those are skipped.
+        self._applied_configs: Dict[str, dict] = {}
 
         self.needs_delayed_init = True  # Flag to indicate if delayed initialization is needed
 
@@ -47,6 +52,7 @@ class PipelineManager:
         for item_id in current_ids - new_ids:
             self.logger.info("Removing deleted pipeline: '%s'", item_id)
             item = self.pipelines.pop(item_id)
+            self._applied_configs.pop(item_id, None)
 
             # Stop the thread and sever all pub/sub links
             item.stop()
@@ -69,8 +75,10 @@ class PipelineManager:
                         device_id=device_id,
                     )
 
+                    applied = deepcopy(item_config)
                     item = factories.build(FactoryCategory.PARSER, item_config, self.shared, local_ctx)
                     self.pipelines[item_id] = item
+                    self._applied_configs[item_id] = applied
                     item.reference_id = item_id
                     # No per-item "/pipelines/<id>" config subscription: this manager already
                     # applies each item's config below. A second subscriber applying it first
@@ -83,6 +91,8 @@ class PipelineManager:
                     self.subscribe(name, item)
 
                     dev_print(f"[PipelineManager] apply_config: {self.pipelines.keys()}")
+                elif item_config == self._applied_configs.get(item_id):
+                    continue
                 else:
                     # Update existing pipeline and check for changes.
                     # A disabled pipeline holds no links, so enable/disable rewires too.
@@ -90,7 +100,9 @@ class PipelineManager:
                     old_targets = self._get_link_set(item, "targets_") if item.enabled else set()
 
                     hydrate = getattr(item, "hydrate_config", None)
+                    applied = deepcopy(item_config)
                     config_changed = item.apply_config(hydrate(item_config) if hydrate else item_config)
+                    self._applied_configs[item_id] = applied
 
                     if config_changed:
                         new_sources = self._get_link_set(item, "sources_") if item.enabled else set()
