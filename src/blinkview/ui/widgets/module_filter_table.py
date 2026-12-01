@@ -437,17 +437,15 @@ class ModuleFilterTable(QTableView):
         self.setModel(self.fast_model)
 
         self.show_non_essential = show_hidden
+        self.search_text = ""
 
-        # 2. Trigger the initial sync to build the rows
-        f = self.log_filter.log_filter
-        self.fast_model.sync_registry(
-            allowed_device=f.allowed_device,
-            root_module=f.filtered_module,
-            include_children=f.filtered_module_children,
-            show_non_essential=self.show_non_essential,
-        )
+        self._resync()
 
         # View Styling
+        # Word wrap breaks "└── name" at the space and the name line doesn't fit the row
+        # height, so Qt elided the whole name to "…"; unwrapped, it elides only the tail.
+        self.setWordWrap(False)
+        self.setTextElideMode(Qt.ElideRight)
         self.setShowGrid(False)
         self.setFrameShape(QTableView.NoFrame)
         self.setSelectionMode(QTableView.NoSelection)
@@ -494,15 +492,18 @@ class ModuleFilterTable(QTableView):
 
         reg = self.gui_context.id_registry
         if reg.module_count() > self.fast_model.known_module_count:
-            f = self.log_filter.log_filter  # Access the underlying LogFilter
+            self._resync()
 
-            # Pass all constraints to the model so it can filter the row list
-            self.fast_model.sync_registry(
-                allowed_device=f.allowed_device,
-                root_module=f.filtered_module,
-                include_children=f.filtered_module_children,
-                show_non_essential=self.show_non_essential,
-            )
+    def _resync(self):
+        """Rebuild the row list from the tab's constraints and the sidebar's toggles."""
+        f = self.log_filter.log_filter
+        self.fast_model.sync_registry(
+            allowed_device=f.allowed_device,
+            root_module=f.filtered_module,
+            include_children=f.filtered_module_children,
+            show_non_essential=self.show_non_essential,
+            search=self.search_text,
+        )
 
     # --- Visibility Events: Start/Stop the Timer ---
     def showEvent(self, event):
@@ -592,12 +593,10 @@ class ModuleFilterTable(QTableView):
 
     def set_show_non_essential(self, show: bool):
         self.show_non_essential = show
+        self._resync()
 
-        # Force a rebuild of the list immediately
-        f = self.log_filter.log_filter
-        self.fast_model.sync_registry(
-            allowed_device=f.allowed_device,
-            root_module=f.filtered_module,
-            include_children=f.filtered_module_children,
-            show_non_essential=self.show_non_essential,
-        )
+    def set_search_text(self, text: str):
+        if text == self.search_text:
+            return
+        self.search_text = text
+        self._resync()

@@ -4,8 +4,8 @@
 #
 # Copyright (c) 2026 Roland Uuesoo
 
-from qtpy.QtCore import QSize
-from qtpy.QtWidgets import QLabel, QToolBar, QVBoxLayout, QWidget
+from qtpy.QtCore import QSize, Qt, QTimer
+from qtpy.QtWidgets import QLabel, QLineEdit, QSizePolicy, QToolBar, QVBoxLayout, QWidget
 
 from blinkview.ui.gui_context import GUIContext
 from blinkview.ui.widgets.module_filter_table import ModuleFilterTable, TempLogFilter
@@ -46,19 +46,37 @@ class ModuleFilterSidebar(QWidget):
         self.action_show_non_essential.setChecked(show_hidden)
         self.action_show_non_essential.toggled.connect(self._on_show_non_essential_toggled)
 
-        # Add Pause Indicator
-        self.pause_label = QLabel(" ⏸ Sync Paused ")
-        # self.pause_label.setStyleSheet("color: #888; font-style: italic; font-size: 10px;")
-        # self.pause_label.setVisible(True)ÄÖÖ
-        self.pause_action = self.toolbar.addWidget(self.pause_label)
-        self.pause_action.setVisible(False)
+        # Just the glyph in a fixed slot: the search box shares this row, and a full "Sync Paused"
+        # label appearing on hover would squeeze it or push it into the toolbar's overflow menu.
+        self.pause_label = QLabel("")
+        self.pause_label.setAlignment(Qt.AlignCenter)
+        self.pause_label.setFixedWidth(self.pause_label.fontMetrics().horizontalAdvance("⏸") + 8)
+        self.pause_label.setToolTip("Module list sync is paused while the pointer is over it")
+        self.toolbar.addWidget(self.pause_label)
+
+        self.search_edit = QLineEdit(self)
+        self.search_edit.setPlaceholderText("Search (space = or)")
+        self.search_edit.setClearButtonEnabled(True)
+        self.search_edit.setMinimumWidth(60)
+        self.search_edit.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+        self.toolbar.addWidget(self.search_edit)
+
+        # Each rebuild walks every module (thousands on Android), so wait for a typing pause.
+        self._search_timer = QTimer(self)
+        self._search_timer.setSingleShot(True)
+        self._search_timer.setInterval(150)
+        self._search_timer.timeout.connect(self._apply_search)
+        self.search_edit.textChanged.connect(self._search_timer.start)
 
         # Add the Table (The existing logic)
         self.table = ModuleFilterTable(gui_context, self.log_filter, show_hidden, self)
         self.table.setEnabled(self.action_enable.isChecked())
         self.layout.addWidget(self.table)
 
-        self.table.sync_paused.connect(self.pause_action.setVisible)
+        self.table.sync_paused.connect(self._set_sync_paused)
+
+    def _set_sync_paused(self, paused: bool):
+        self.pause_label.setText("⏸" if paused else "")
 
     def _on_enable_toggled(self, checked: bool):
         """Toggle whether this tab uses surgical filtering or pass-through."""
@@ -103,6 +121,9 @@ class ModuleFilterSidebar(QWidget):
         if checked:
             self.sync_modules()
             self.table.check_for_new_modules()
+
+    def _apply_search(self):
+        self.table.set_search_text(self.search_edit.text())
 
     def _on_show_non_essential_toggled(self, checked: bool):
         self.table.set_show_non_essential(checked)

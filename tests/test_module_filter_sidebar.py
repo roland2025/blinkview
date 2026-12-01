@@ -38,8 +38,8 @@ class TestConstruction:
         qtbot.addWidget(w)
         assert w.action_show_non_essential.isChecked() is True
 
-    def test_pause_indicator_starts_hidden(self, sidebar):
-        assert sidebar.pause_action.isVisible() is False
+    def test_pause_indicator_starts_blank(self, sidebar):
+        assert sidebar.pause_label.text() == ""
 
 
 class TestEnableToggle:
@@ -68,13 +68,34 @@ class TestShowNonEssentialToggle:
         assert sidebar.table.show_non_essential is False
 
 
+class TestSearchBox:
+    def test_typing_filters_the_table_after_the_debounce(self, sidebar, qtbot, id_registry):
+        a_b = id_registry.get_device("esp32").get_module("a.b")
+        other = id_registry.get_device("esp32").get_module("zzz")
+        sidebar.table.check_for_new_modules()
+
+        sidebar.search_edit.setText("b")
+        qtbot.waitUntil(lambda: sidebar.table.search_text == "b", timeout=2000)
+
+        ids = sidebar.table.fast_model.row_to_id.tolist()
+        assert a_b.id in ids
+        assert other.id not in ids
+
+    def test_names_elide_instead_of_wrapping(self, sidebar):
+        # Wrapped "└── name" rows got their whole name replaced by "…".
+        assert sidebar.table.wordWrap() is False
+
+
 class TestPauseIndicator:
-    def test_sync_paused_signal_toggles_pause_label_visibility(self, sidebar):
+    def test_sync_paused_signal_toggles_pause_glyph(self, sidebar):
+        width = sidebar.pause_label.width()
+
         sidebar.table.sync_paused.emit(True)
-        assert sidebar.pause_action.isVisible() is True
+        assert sidebar.pause_label.text() == "⏸"
 
         sidebar.table.sync_paused.emit(False)
-        assert sidebar.pause_action.isVisible() is False
+        assert sidebar.pause_label.text() == ""
+        assert sidebar.pause_label.width() == width  # fixed slot, so the search box doesn't jump
 
 
 class TestStateRoundtrip:

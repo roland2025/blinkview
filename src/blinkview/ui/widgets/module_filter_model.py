@@ -27,10 +27,19 @@ class FastModuleFilterModel(QAbstractTableModel):
 
         self.root_module_depth = 0
 
-    def sync_registry(self, allowed_device=None, root_module=None, include_children=False, show_non_essential=False):
+    def sync_registry(
+        self,
+        allowed_device=None,
+        root_module=None,
+        include_children=False,
+        show_non_essential=False,
+        search: str = "",
+    ):
         """
         Rebuilds the row map based on tab constraints.
         Filters out modules that are not part of the allowed scope.
+        `search` keeps modules whose device-qualified path contains any of its whitespace-separated
+        words (case-insensitive), plus their parents so each match still sits in its tree.
         """
         self.beginResetModel()
 
@@ -54,25 +63,34 @@ class FastModuleFilterModel(QAbstractTableModel):
                 modules = [m for m in modules if m.device == allowed_device]
 
         if not show_non_essential:
-            valid_modules = set()
+            modules = self._keep_with_ancestors(modules, lambda m: m.is_essential)
 
-            for m in modules:
-                # Check if this specific module passes the essential rule
-                if m.is_essential:
-                    # It passed! Now walk up the tree and approve all parents
-                    curr = m
-                    while curr is not None and curr.id not in valid_modules:
-                        valid_modules.add(curr.id)
-                        curr = curr.parent
+        terms = search.lower().split()
+        if terms:
 
-            # Filter the master list using our O(1) set to maintain sort order
-            modules = [m for m in modules if m.id in valid_modules]
+            def matches(m):
+                path = m.name_with_device().lower()
+                return any(t in path for t in terms)
+
+            modules = self._keep_with_ancestors(modules, matches)
 
         # Sort and map to IDs
         modules.sort(key=lambda m: (m.device.name, m.name))
         self.row_to_id = np.array([m.id for m in modules], dtype=np.uint32)
 
         self.endResetModel()
+
+    @staticmethod
+    def _keep_with_ancestors(modules, predicate):
+        """Modules passing `predicate` plus every parent of them, in the original order."""
+        valid_modules = set()
+        for m in modules:
+            if predicate(m):
+                curr = m
+                while curr is not None and curr.id not in valid_modules:
+                    valid_modules.add(curr.id)
+                    curr = curr.parent
+        return [m for m in modules if m.id in valid_modules]
 
     def rowCount(self, parent=QModelIndex()):
         return 0 if parent.isValid() else len(self.row_to_id)
@@ -109,6 +127,10 @@ class FastModuleFilterModel(QAbstractTableModel):
 
                 indent = "    " * (rel_depth - 1)
                 return f"{indent}└── {mod.short_name}"
+
+            if role == Qt.ToolTipRole:
+                # Long names are elided in the row; the tooltip carries the whole path.
+                return self.registry.module_from_int(mod_id).name_with_device()
 
         # --- Column 1: Log Level ---
         if col == 1:

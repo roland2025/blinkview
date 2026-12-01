@@ -103,6 +103,67 @@ class TestSyncRegistry:
         assert names == sorted(names)
 
 
+class TestSearch:
+    def _model(self, id_registry, log_filter):
+        dev = id_registry.get_device("esp32")
+        mods = {p: dev.get_module(p) for p in ("net", "net.wifi", "net.wifi.scan", "net.eth", "audio")}
+        tlf = TempLogFilter(_gui_context(id_registry), log_filter)
+        return FastModuleFilterModel(id_registry, tlf), dev, mods
+
+    def test_match_keeps_its_parents_and_drops_unrelated_modules(self, qapp, id_registry, log_filter):
+        model, _dev, mods = self._model(id_registry, log_filter)
+
+        model.sync_registry(search="scan")
+
+        ids = set(model.row_to_id.tolist())
+        assert {mods["net"].id, mods["net.wifi"].id, mods["net.wifi.scan"].id} <= ids
+        assert mods["net.eth"].id not in ids
+        assert mods["audio"].id not in ids
+
+    def test_matching_a_parent_segment_keeps_its_subtree(self, qapp, id_registry, log_filter):
+        model, _dev, mods = self._model(id_registry, log_filter)
+
+        model.sync_registry(search="WIFI")  # case-insensitive
+
+        ids = set(model.row_to_id.tolist())
+        assert mods["net.wifi.scan"].id in ids
+        assert mods["net.eth"].id not in ids
+
+    def test_several_words_match_any_of_them(self, qapp, id_registry, log_filter):
+        model, _dev, mods = self._model(id_registry, log_filter)
+
+        model.sync_registry(search="scan  audio")
+
+        ids = set(model.row_to_id.tolist())
+        assert mods["net.wifi.scan"].id in ids
+        assert mods["audio"].id in ids
+        assert mods["net.eth"].id not in ids
+
+    def test_blank_search_shows_everything(self, qapp, id_registry, log_filter):
+        model, _dev, mods = self._model(id_registry, log_filter)
+
+        model.sync_registry(search="  ")
+
+        assert {m.id for m in mods.values()} <= set(model.row_to_id.tolist())
+
+    def test_search_still_respects_hidden_modules(self, qapp, id_registry, log_filter):
+        model, _dev, mods = self._model(id_registry, log_filter)
+        mods["net.eth"].set_essential(False)
+
+        model.sync_registry(search="eth")
+        assert mods["net.eth"].id not in model.row_to_id.tolist()
+
+        model.sync_registry(search="eth", show_non_essential=True)
+        assert mods["net.eth"].id in model.row_to_id.tolist()
+
+    def test_tooltip_carries_the_full_path(self, qapp, id_registry, log_filter):
+        model, _dev, mods = self._model(id_registry, log_filter)
+        model.sync_registry()
+        row = model.row_to_id.tolist().index(mods["net.wifi.scan"].id)
+
+        assert model.data(model.index(row, 0), Qt.ToolTipRole) == mods["net.wifi.scan"].name_with_device()
+
+
 class TestRowColumnCounts:
     def test_row_count_matches_row_to_id_length(self, model_and_modules):
         model, _dev, _mods, _tlf = model_and_modules
