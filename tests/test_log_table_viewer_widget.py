@@ -580,6 +580,7 @@ class TestOnScrollValueChangedOrdinaryPaging:
 class TestPollHistoryTail:
     def _base_stub(self, calls, **overrides):
         defaults = dict(
+            _pause_held=False,
             prev_history_poll=0,
             model=SimpleNamespace(anchor_seq=10),
             view=SimpleNamespace(verticalScrollBar=lambda: SimpleNamespace(value=lambda: 100, maximum=lambda: 100)),
@@ -643,6 +644,17 @@ class TestPollHistoryTail:
         LogTableViewerWidget._poll_history_tail(stub)
 
         # latest_sequence() == 500 == _last_polled_backend_seq - should bail without reanchoring
+        assert calls == []
+
+    def test_noop_while_pause_button_held(self, monkeypatch):
+        import blinkview.ui.widgets.log_table_viewer as module
+
+        monkeypatch.setattr(module, "time_ns", lambda: 1_000_000_000)
+        calls = []
+        stub = self._base_stub(calls, _pause_held=True, _at_live_edge=lambda: True)
+
+        LogTableViewerWidget._poll_history_tail(stub)
+
         assert calls == []
 
     def test_goes_live_when_at_edge(self, monkeypatch):

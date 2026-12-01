@@ -12,6 +12,7 @@ would miss."""
 import pytest
 
 from blinkview.core.numpy_batch_manager import PooledLogBatch
+from blinkview.core.playback_follow import FollowEvent
 from blinkview.ui.widgets.log_view_mode import LogViewMode
 from blinkview.ui.widgets.log_viewer import LogViewerWidget
 from blinkview.utils.log_level import LogLevel
@@ -145,6 +146,59 @@ class TestPauseResume:
         viewer._toggle_pause(False)
 
         assert viewer.is_paused is False
+        assert viewer.view_mode == LogViewMode.LIVE
+
+    def test_pause_button_holds_while_new_rows_arrive(self, qtbot, viewer, registry):
+        # Pausing right after a live fetch leaves the frozen window ending at the newest row, so
+        # the view sits at the scrollbar's bottom - the tail poll must not page it forward and
+        # snap back to live when more rows come in. Shown: a hidden widget has no real viewport,
+        # so its scrollbar never reads as "at the bottom".
+        viewer.show()
+        qtbot.waitExposed(viewer)
+        viewer.apply_updates()
+        viewer._toggle_pause(True)
+        frozen_text = viewer.text_area.document().toPlainText()
+
+        device = registry.id_registry.get_device("logviewertest")
+        _push_messages(registry, device, device.get_module("mod1"), 5, text="later")
+        viewer.prev_history_poll = 0
+        viewer.apply_updates()
+
+        assert viewer.is_paused is True
+        assert viewer.view_mode == LogViewMode.HISTORY
+        assert viewer.text_area.document().toPlainText() == frozen_text
+
+    def test_auto_pause_holds_while_new_rows_arrive(self, qtbot, viewer, registry):
+        viewer.show()
+        qtbot.waitExposed(viewer)
+        viewer.apply_updates()
+        action = viewer._playback.handle(FollowEvent.ClogDetected(), viewer._clock_snapshot(viewer._clock()))
+        viewer._apply_freeze(action)
+        assert viewer.auto_paused is True
+        frozen_text = viewer.text_area.document().toPlainText()
+
+        device = registry.id_registry.get_device("logviewertest")
+        _push_messages(registry, device, device.get_module("mod1"), 5, text="later")
+        viewer.prev_history_poll = 0
+        viewer.apply_updates()
+
+        assert viewer.is_paused is True
+        assert viewer.view_mode == LogViewMode.HISTORY
+        assert viewer.text_area.document().toPlainText() == frozen_text
+
+    def test_scroll_away_freeze_at_bottom_still_catches_up(self, qtbot, viewer, registry):
+        viewer.show()
+        qtbot.waitExposed(viewer)
+        viewer.apply_updates()
+        action = viewer._playback.handle(FollowEvent.ScrolledAway(), viewer._clock_snapshot(viewer._clock()))
+        viewer._apply_freeze(action)
+        assert viewer.view_mode == LogViewMode.HISTORY
+
+        device = registry.id_registry.get_device("logviewertest")
+        _push_messages(registry, device, device.get_module("mod1"), 5, text="later")
+        viewer.prev_history_poll = 0
+        viewer.apply_updates()
+
         assert viewer.view_mode == LogViewMode.LIVE
 
     def _select_first_line(self, viewer):

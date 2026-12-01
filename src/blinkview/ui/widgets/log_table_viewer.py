@@ -1341,6 +1341,9 @@ QToolButton[filterEnabled="true"] {
         clear_button.customContextMenuRequested.connect(self._restore_cleared_logs)
 
         self.auto_paused = False
+        # See LogViewerWidget._pause_held: a Pause-button or clog auto-pause is left alone by the
+        # tail poll.
+        self._pause_held = False
         self._is_catching_up = True
 
         # Last clock.current_ts_ns this tab actually re-fetched under while following - lets
@@ -1539,6 +1542,8 @@ QToolButton[filterEnabled="true"] {
                 self._set_pause_ui(True, auto=action.auto)
         elif action.from_state is FollowState.FOLLOWING:
             self._set_pause_ui(True, auto=action.auto)
+        if action.kind is FollowActionKind.FREEZE and action.auto:
+            self._pause_held = True
 
     def _on_scrolled_away_from_live(self):
         """Wired to LogTableCanvas.on_wheel_up_while_live - LIVE mode has ScrollBarAlwaysOff, so
@@ -1640,6 +1645,9 @@ QToolButton[filterEnabled="true"] {
         range to "nothing to scroll" (min == max) - valueChanged then never fires again, so
         _on_scroll_value_changed's bottom-edge catch-up check never runs. Piggyback on the
         heartbeat instead so a stalled-at-the-bottom history view still notices new rows."""
+        if self._pause_held:
+            return
+
         now = time_ns()
         if now - self.prev_history_poll < 100_000_000:
             return
@@ -1872,6 +1880,7 @@ QToolButton[filterEnabled="true"] {
 
         if action.kind is FollowActionKind.FREEZE:
             self._apply_freeze(action)
+            self._pause_held = True
         elif action.kind is FollowActionKind.FETCH_LIVE:
             self._go_live()
         elif not checked and self._playback.state is FollowState.FOLLOWING:
@@ -1911,6 +1920,7 @@ QToolButton[filterEnabled="true"] {
         self.action_pause.setText(("▶ Resume (AUTO)" if self.auto_paused else "▶ Resume") if paused else "⏸ Pause")
 
         if not paused:
+            self._pause_held = False
             self.velocity_tracker.reset()
 
         button = self.toolbar.widgetForAction(self.action_pause)

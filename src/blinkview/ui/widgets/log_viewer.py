@@ -296,6 +296,10 @@ QToolButton[filterEnabled="true"] {
         clear_button.customContextMenuRequested.connect(self._restore_cleared_logs)
 
         self.auto_paused = False
+        # Paused with the Pause button or by clog protection: only Resume (or the user's own
+        # scroll to the live edge) ends it. A freeze from scrolling away or selecting text still lets the tail poll page a
+        # bottom-sitting window forward and catch up to live, which a held pause must not do.
+        self._pause_held = False
         self._is_catching_up = True
 
         # Velocity Tracking
@@ -714,6 +718,8 @@ QToolButton[filterEnabled="true"] {
                 self._set_pause_ui(True, auto=action.auto)
         elif action.from_state is FollowState.FOLLOWING:
             self._set_pause_ui(True, auto=action.auto)
+        if action.kind is FollowActionKind.FREEZE and action.auto:
+            self._pause_held = True
 
     def apply_updates(self):
         now_ns = self.gui_context.registry.now_ns
@@ -1143,7 +1149,7 @@ QToolButton[filterEnabled="true"] {
         catch-up check (Sec 9) never fires since valueChanged never fires. apply_updates keeps
         ticking even in history mode's early-return branch, so use it to periodically re-check
         for newly-arrived matching rows past the current window instead."""
-        if self.history_newest_seq is None:
+        if self.history_newest_seq is None or self._pause_held:
             return
 
         now_ns = self.gui_context.registry.now_ns
@@ -1267,6 +1273,7 @@ QToolButton[filterEnabled="true"] {
 
         if action.kind is FollowActionKind.FREEZE:
             self._apply_freeze(action)
+            self._pause_held = True
         elif action.kind is FollowActionKind.FETCH_LIVE:
             self._redraw_history()
         elif not checked and self._playback.state is FollowState.FOLLOWING:
@@ -1315,6 +1322,7 @@ QToolButton[filterEnabled="true"] {
         self.action_pause.setText(("▶ Resume (AUTO)" if self.auto_paused else "▶ Resume") if paused else "⏸ Pause")
 
         if not paused:
+            self._pause_held = False
             self.velocity_tracker.reset()
 
         # Update the Stylesheet Property
