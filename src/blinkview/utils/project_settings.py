@@ -220,6 +220,29 @@ def get_active_profile_name() -> str:
         return "default"
 
 
+def missing_profile_message(name: str) -> Optional[str]:
+    """None if profile `name` exists in this workspace, else what to tell the user.
+
+    `blink -p NAME` opens a profile; it does not create one. FileManager makes any missing profile
+    folder, so without this check a typo or the wrong project folder opened an empty GUI with no
+    sources or pipelines and left a junk profile behind. Creating one is `blink switch NAME --create`."""
+    from blinkview.utils.session_lister import _sanitize
+
+    # FileManager loads the sanitized name, so that is the folder that must exist.
+    clean = _sanitize(name)
+    profiles_path = get_workspace_dir() / "profiles"
+    if (profiles_path / clean).is_dir():
+        return None
+
+    project_root = get_project_root()
+    where = f"project '{project_root.name}'" if project_root else "the standalone workspace"
+    existing = sorted(p.name for p in profiles_path.iterdir() if p.is_dir()) if profiles_path.is_dir() else []
+    lines = [f"Profile '{clean}' not found in {where} ({profiles_path.resolve()})."]
+    lines.append(f"Profiles here: {', '.join(existing)}" if existing else "This workspace has no profiles yet.")
+    lines.append(f"To create it:  blink switch {clean} --create")
+    return "\n".join(lines)
+
+
 def duplicate_profile(source: str, new_name: str) -> Path:
     """Copies profile `source` to a new profile `new_name`. Profile files are named after their
     profile (`<name>.json`, `<name>.gui_state.json`, ...), so those prefixes are renamed too -

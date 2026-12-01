@@ -25,7 +25,22 @@ def run_init(args):
     ProjectSettings.init(args.path)
 
 
+def exit_if_profile_missing(args):
+    """An explicit -p must name an existing profile (see missing_profile_message)."""
+    if args.profile is None:
+        return
+
+    from blinkview.utils.project_settings import missing_profile_message
+
+    msg = missing_profile_message(args.profile)
+    if msg:
+        print(f"Error: {msg}", file=sys.stderr)
+        sys.exit(2)
+
+
 def run_gui(args):
+    exit_if_profile_missing(args)
+
     from .gui import main
 
     main(args)
@@ -120,6 +135,7 @@ def run_replay(args):
         sys.exit(1)
 
     apply_session_profile(args, session_info)
+    exit_if_profile_missing(args)
 
     from blinkview.ui.run import run as run_gui
 
