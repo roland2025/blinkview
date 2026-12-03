@@ -201,7 +201,8 @@ class TestProjectSyncedNs:
     def test_enabled_sync_uses_drift_projection(self):
         sync = create_default_sync(now_ns=1_000_000_000, start_enabled=True)
 
-        result = nb_project_synced_ns(raw_ns=1_000_000_000, rx_ns=0, sync=sync)
+        # Received 5 ms after it was logged; rows are never received before (see CLOCK_AHEAD_NS)
+        result = nb_project_synced_ns(raw_ns=1_000_000_000, rx_ns=1_005_000_000, sync=sync)
 
         # start_enabled anchors offset == ref_time == now_ns, identity drift -> raw echoes back.
         assert int(result) == 1_000_000_000
@@ -210,7 +211,7 @@ class TestProjectSyncedNs:
         sync = create_default_sync(now_ns=0, start_enabled=False)
         prime_sync_state(sync, phone_ns=1_000_000_000, pc_ns=9_000_000_000)
 
-        result = nb_project_synced_ns(raw_ns=1_000_000_000, rx_ns=0, sync=sync)
+        result = nb_project_synced_ns(raw_ns=1_000_000_000, rx_ns=9_005_000_000, sync=sync)
 
         assert int(result) == 9_000_000_000
 
@@ -247,6 +248,28 @@ class TestProjectAfterAClockRestart:
         result = nb_project_synced_ns(raw_ns=1495 * S, rx_ns=HOST + 1 * S, sync=sync)
 
         assert int(result) == HOST - 5 * S
+
+
+class TestProjectAfterAClockJumpAhead:
+    """A phone's clock set forward moves its `logcat -v epoch` rows ahead before the next pong does the model. The
+    model then stamped them that far in the future, and the reorder held the device's rows until then (57 years after
+    the emulator's clock went from 1970 to now)."""
+
+    def test_rows_the_model_puts_after_their_arrival_are_stamped_from_it(self):
+        sync = _synced_at(1500)
+
+        first = nb_project_synced_ns(raw_ns=1620 * S, rx_ns=HOST + 2 * S, sync=sync)
+        second = nb_project_synced_ns(raw_ns=1621 * S, rx_ns=HOST + 3 * S + 3_000_000, sync=sync)
+
+        assert int(first) == HOST + 2 * S
+        assert int(second) == HOST + 3 * S
+
+    def test_a_row_just_after_its_arrival_is_model_noise_and_keeps_the_model(self):
+        sync = _synced_at(1500)
+
+        result = nb_project_synced_ns(raw_ns=1502 * S, rx_ns=HOST + 2 * S - 20_000_000, sync=sync)
+
+        assert int(result) == HOST + 2 * S
 
 
 class TestParseUnifiedLogTsNs:

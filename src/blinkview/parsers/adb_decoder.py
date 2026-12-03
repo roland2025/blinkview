@@ -65,7 +65,8 @@ class AdbModuleName(ModuleNameParserBase):
 @FrameSectionParserFactory.register("timestamp_adb_long_frame")
 @frame_section_warmup("timestamp_adb_long_frame")
 class AdbLongTimestamp(TimestampParser):
-    """Reads the monotonic timestamp that opens an `adb logcat -v long` header, e.g. '[ 1726228.928'."""
+    """Reads the timestamp that opens an `adb logcat -v long` header: seconds since the epoch as AdbReader
+    asks for them, e.g. '[ 1796229311.319602316', or since boot with `-v monotonic`, e.g. '[ 1726228.928'."""
 
     def kernel(self, octx, fctx, n):
         nb_parse_adb_timestamp_monotonic_stage(octx, fctx, n, self.sync_state)

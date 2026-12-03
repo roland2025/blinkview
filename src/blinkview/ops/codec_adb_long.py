@@ -64,9 +64,10 @@ def nb_is_adb_long_header_iso(buffer, cursor, limit):
     return True
 
 
-# logcat right-aligns the monotonic seconds in a 5-wide field: "[     4.560113500  234:..." on a device
-# up for under 10 s, "[ 12345.678..." from 10000 s on. Spaces accepted after the first one:
-ADB_MONO_HEADER_MAX_PAD = 6
+# logcat right-aligns the seconds: monotonic in a 5-wide field ("[     4.560113500  234:..." on a device up
+# for under 10 s), epoch, which AdbReader asks for, in a 19-wide one ("[          1796230218.509966500").
+# Spaces accepted after the first one:
+ADB_MONO_HEADER_MAX_PAD = 18
 # nb_is_adb_long_header_monotonic(buf, cursor, limit) gives the same answer for every limit once
 # limit - cursor >= this: it reads at most buf[cursor + 2 + ADB_MONO_HEADER_MAX_PAD].
 ADB_MONO_HEADER_STABLE_LEN = ADB_MONO_HEADER_MAX_PAD + 3

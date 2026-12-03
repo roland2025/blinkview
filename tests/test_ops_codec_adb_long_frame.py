@@ -111,6 +111,11 @@ class TestIsAdbLongHeaderMonotonic:
         msg = "[     4.560113500  234:  234 I/lowmemorykiller ]"
         assert nb_is_adb_long_header_monotonic(_buf(msg), 0, len(msg)) is True
 
+    def test_epoch_seconds_are_a_header(self):
+        # `-v epoch` right-aligns them in a 19-wide field: this is what logcat sends AdbReader
+        msg = "[          1796230218.509966500   557:  557 E/adbd     ]"
+        assert nb_is_adb_long_header_monotonic(_buf(msg), 0, len(msg)) is True
+
     def test_padding_up_to_the_limit(self):
         msg = "[ " + " " * ADB_MONO_HEADER_MAX_PAD + "1.0]"
         assert nb_is_adb_long_header_monotonic(_buf(msg), 0, len(msg)) is True
@@ -168,6 +173,7 @@ class TestParseAdbTimestampMonotonic:
         """A device up for under 10000 s pads the seconds: "[     4.560113500  234:  234 I/Tag ]"."""
         msg = "[     4.560113500  234:  234 I/Tag ]"
         out_b = _out_bundle()
+        out_b.rx_timestamps[0] = 4_570_000_000  # received after it was logged, as every row is
         # enabled, anchored at 0 with a 1:1 drift: the projection is the parsed device time itself
         sync = create_default_sync(now_ns=0, start_enabled=True)
 

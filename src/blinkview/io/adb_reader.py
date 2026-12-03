@@ -48,9 +48,11 @@ RETRY_BACKOFF_MAX_S = 5.0
 NETWORK_SLOW_RETRY_AFTER_S = 60.0
 NETWORK_SLOW_RETRY_S = 30.0
 
-# The decode_adb_long_frame decoder and the time syncers expect this format; monotonic is the
-# device's crystal time.
-LOGCAT_ARGS = ["logcat", "-v", "long", "-v", "monotonic", "-v", "nsec", "-T", "1"]
+# The decode_adb_long_frame decoder and the time syncers expect this format. Epoch, not monotonic:
+# logd stamps entries with realtime and `-v monotonic` converts them with an offset a long-running logcat
+# never updates, so every suspend after it starts put all later rows that much later (+252 s after 5 h
+# on a phone). The time syncer maps realtime from the pong instead.
+LOGCAT_ARGS = ["logcat", "-v", "long", "-v", "epoch", "-v", "nsec", "-T", "1"]
 # The service `adb logcat` itself uses. Raw "exec:" needs no demuxing but adbd sends it at under half
 # the rate (a full `logcat -d` on the emulator: ~3 MB/s against ~6-7 MB/s), so it is only the fallback
 # for a device without the shell protocol (before Android 7).

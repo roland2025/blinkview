@@ -21,10 +21,15 @@ from blinkview.ops.desktop_timestamp import (
 )
 
 
+# Received "last", so that the identity model's stamp is never after the arrival (CLOCK_AHEAD_NS) and these tests
+# read the parsed time back. Room left for the margin: rx + CLOCK_AHEAD_NS must not overflow.
+RECEIVED_LAST_NS = 1 << 62
+
+
 def _out_bundle(capacity=1):
     return LogBundle(
         timestamps=np.zeros(capacity, dtype=dtypes.TS_TYPE),
-        rx_timestamps=np.zeros(capacity, dtype=dtypes.TS_TYPE),
+        rx_timestamps=np.full(capacity, RECEIVED_LAST_NS, dtype=dtypes.TS_TYPE),
         offsets=np.zeros(capacity, dtype=dtypes.OFFSET_TYPE),
         lengths=np.zeros(capacity, dtype=dtypes.LEN_TYPE),
         buffer=np.zeros(capacity * 32, dtype=dtypes.BYTE),

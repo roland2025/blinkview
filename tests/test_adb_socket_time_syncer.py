@@ -13,7 +13,12 @@ import pytest
 
 import blinkview.io.adb_socket_time_syncer as mod
 from blinkview.core.logger import PrintLogger
-from blinkview.io.adb_socket_time_syncer import MAX_TIMEOUTS_IN_A_ROW, AdbSocketTimeSyncerSubscriber, parse_pong
+from blinkview.io.adb_socket_time_syncer import (
+    MAX_TIMEOUTS_IN_A_ROW,
+    AdbSocketTimeSyncerSubscriber,
+    RealtimeEstimate,
+    parse_pong,
+)
 from blinkview.utils.adb import AdbServerError
 
 
@@ -23,18 +28,81 @@ class TestParsePong:
             7,
             1720444548800,
             1720444565400,
+            1795873827000000000,
         )
 
     @pytest.mark.parametrize(
         "line",
-        [b"", b"p 7", b"r m=1 b=2", b"r s=7 b=2", b"r s=7 m=x b=2", b"x s=7 m=1 b=2"],
+        [b"", b"p 7", b"r m=1 b=2 w=3", b"r s=7 b=2 w=3", b"r s=7 m=x b=2 w=3", b"r s=7 m=1 b=2", b"x s=7 m=1 b=2 w=3"],
     )
     def test_anything_else_is_not_a_pong(self, line):
         assert parse_pong(line) is None
 
 
+MS = 1_000_000
+
+
+def wall_of(realtime_ns):
+    """The pong's `w` for this realtime: currentTimeMillis in ns, floored to the ms."""
+    return realtime_ns // MS * MS
+
+
+class TestRealtimeEstimate:
+    OFFSET = 1_796_000_000_123_456_789  # realtime minus monotonic, deliberately not a whole ms
+
+    def test_converges_to_the_offset_below_the_wall_clocks_ms(self):
+        est = RealtimeEstimate()
+        # Pongs land at varied points of the millisecond, as 1 s pings over a jittery link do
+        for i in range(200):
+            mono = 5_000_000_000 + i * 1_000_000_000 + (i * 7919) % MS
+            realtime, moved = est.update(mono, wall_of(mono + self.OFFSET))
+            assert moved == 0
+            assert 0 <= (mono + self.OFFSET) - realtime < MS
+        assert (mono + self.OFFSET) - realtime < 10_000
+
+    def settled(self):
+        est = RealtimeEstimate()
+        for i in range(50):
+            mono = i * 1_000_000_000 + (i * 7919) % MS
+            est.update(mono, wall_of(mono + self.OFFSET))
+        return est, mono
+
+    @pytest.mark.parametrize("jump", [252_111_000_000, -30_000_000_000], ids=["suspend", "clock_set_back"])
+    def test_a_move_is_taken_once_the_next_pong_confirms_it(self, jump):
+        """A suspend grows the offset by the sleep (monotonic stops, realtime runs on); a clock set moves it
+        either way. The first pong after it gives no realtime, so the engine is not fed a half-known clock."""
+        est, mono = self.settled()
+
+        mono += 1_000_000_000
+        assert est.update(mono, wall_of(mono + self.OFFSET + jump)) == (None, 0)
+        mono += 1_000_000_000 + 333_333
+        realtime, moved = est.update(mono, wall_of(mono + self.OFFSET + jump))
+
+        assert abs(moved - jump) < MS
+        assert 0 <= (mono + self.OFFSET + jump) - realtime < MS
+
+    def test_one_late_wall_read_is_ignored(self):
+        """The app preempted between reading m and w: one sample 10 ms high, then back to normal."""
+        est, mono = self.settled()
+        before = est.offset_ns
+
+        mono += 1_000_000_000
+        assert est.update(mono, wall_of(mono + self.OFFSET + 10 * MS)) == (None, 0)
+        mono += 1_000_000_000
+        realtime, moved = est.update(mono, wall_of(mono + self.OFFSET))
+
+        assert moved == 0
+        assert est.offset_ns == before
+        assert 0 <= (mono + self.OFFSET) - realtime < MS
+
+    def test_the_ms_flooring_alone_never_counts_as_a_move(self):
+        est = RealtimeEstimate()
+        moves = [est.update(m, wall_of(m + self.OFFSET))[1] for m in range(0, 10 * MS, 333_333)]
+        assert moves == [0] * len(moves)
+
+
 def fake_app(conn: socket.socket, delay_s=0.0, extra_before=b""):
-    """The BlinkSync app's socket: answers each `p <seq>` with a pong whose m/b are 1000 + seq."""
+    """The BlinkSync app's socket: answers each `p <seq>` with a pong whose m/b/w are 1000/2000/3000 + seq."""
 
     def loop():
         buf = b""
@@ -48,7 +116,7 @@ def fake_app(conn: socket.socket, delay_s=0.0, extra_before=b""):
                     line, buf = buf.split(b"\n", 1)
                     seq = int(line.split()[1])
                     time.sleep(delay_s)
-                    reply = extra_before + b"r s=%d m=%d b=%d w=5\n" % (seq, 1000 + seq, 2000 + seq)
+                    reply = extra_before + b"r s=%d m=%d b=%d w=%d\n" % (seq, 1000 + seq, 2000 + seq, 3000 + seq)
                     conn.sendall(reply[:4])  # a pong split across reads
                     conn.sendall(reply[4:])
         except OSError:
@@ -73,9 +141,9 @@ class TestPing:
         syncer._sock = ours
         ours.settimeout(1.0)
 
-        pc_tx, mono, boot, pc_rx = syncer._ping(5)
+        pc_tx, mono, boot, wall, pc_rx = syncer._ping(5)
 
-        assert (mono, boot) == (1005, 2005)
+        assert (mono, boot, wall) == (1005, 2005, 3005)
         assert pc_rx - pc_tx >= 10_000_000
 
     def test_a_closed_app_socket_drops_the_connection(self, monkeypatch):
@@ -109,7 +177,7 @@ class TestPing:
 
         assert syncer._ping(1) is None
         ours.settimeout(1.0)
-        _, mono, boot, _ = syncer._ping(2)
+        _, mono, boot, _, _ = syncer._ping(2)
 
         assert (mono, boot) == (1002, 2002)
         assert syncer._timeouts_in_a_row == 0

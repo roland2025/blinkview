@@ -27,10 +27,14 @@ BLINKSYNC_ACTIVITY = "ee.incubator.blinksync/.MainActivity"
 # After `am start`, how long to keep trying the socket, and how often
 APP_START_TIMEOUT_S = 3.0
 APP_START_POLL_S = 0.1
+# The pong's `w` reads up to this much low: BlinkSync sends Instant.now(), µs on Android 15+ but built
+# from currentTimeMillis before (and older app builds send currentTimeMillis itself)
+WALL_RESOLUTION_NS = 1_000_000
+REALTIME_MOVE_INFO_NS = 100_000_000
 
 
-def parse_pong(line: bytes) -> tuple[int, int, int] | None:
-    """(seq, mono, boot) from the pong line `r s=<seq> m=<mono> b=<boot> w=<wall>`; None for
+def parse_pong(line: bytes) -> tuple[int, int, int, int] | None:
+    """(seq, mono, boot, wall) from the pong line `r s=<seq> m=<mono> b=<boot> w=<wall>`; None for
     anything else."""
     fields = line.split()
     if not fields or fields[0] != b"r":
@@ -40,9 +44,52 @@ def parse_pong(line: bytes) -> tuple[int, int, int] | None:
         key, sep, value = field.partition(b"=")
         if sep and value.isdigit():
             values[key] = int(value)
-    if b"s" not in values or b"m" not in values or b"b" not in values:
+    if b"s" not in values or b"m" not in values or b"b" not in values or b"w" not in values:
         return None
-    return values[b"s"], values[b"m"], values[b"b"]
+    return values[b"s"], values[b"m"], values[b"b"], values[b"w"]
+
+
+class RealtimeEstimate:
+    """The phone's realtime (what `logcat -v epoch` stamps rows with) at ns resolution, from a pong's `m`
+    (System.nanoTime, ns) and `w` (realtime, floored to the µs on Android 15+, to the ms before).
+
+    w - m is the realtime-minus-monotonic offset less the flooring (up to 1 ms), plus however long the app
+    took between reading m and w. So the largest sample within a millisecond of the estimate refines it: at
+    once with a µs `w`, to a few µs after a minute or two of 1 s pongs with a ms one. A sample further out is
+    either one late read of `w` (the app preempted between the reads: +10 ms and back on the next pong on
+    the emulator) or a real move: a suspend (realtime runs on, monotonic stops) or a clock set. A move is
+    taken only once the next pong confirms it."""
+
+    __slots__ = ("offset_ns", "pending_ns")
+
+    def __init__(self):
+        self.offset_ns: int | None = None
+        self.pending_ns: int | None = None
+
+    def update(self, mono: int, wall: int) -> tuple[int | None, int]:
+        """(realtime of this pong, or None while a move waits for the next pong; how far the offset moved,
+        0 unless it did)."""
+        sample = wall - mono
+        offset = self.offset_ns
+        if offset is None:
+            self.offset_ns = sample
+            return mono + sample, 0
+
+        if offset - WALL_RESOLUTION_NS <= sample <= offset + WALL_RESOLUTION_NS:
+            self.pending_ns = None
+            if sample > offset:
+                self.offset_ns = offset = sample
+            return mono + offset, 0
+
+        pending = self.pending_ns
+        if pending is None or (pending > offset) != (sample > offset):
+            self.pending_ns = sample
+            return None, 0
+
+        # The lower of the two: one may carry a late read, and the estimate only ever refines upwards
+        self.pending_ns = None
+        self.offset_ns = moved_to = min(pending, sample)
+        return mono + moved_to, moved_to - offset
 
 
 @TimeSyncerFactory.register("adb_socket_time_syncer")
@@ -50,8 +97,8 @@ def parse_pong(line: bytes) -> tuple[int, int, int] | None:
 # The socket's two directions take the same path through adb, so the app reads its clocks about
 # halfway through the round trip (emulator: 0.45-0.48, against 0.93 for the broadcast ping)
 @configuration_property("asymmetry_ratio", **{**ASYMMETRY_RATIO_PROPERTY, "default": 500_000})
-# False: the rows carry logcat's `-v monotonic` time, which is the pong's `m` (System.nanoTime). Anchoring on
-# `b` (elapsedRealtimeNanos) puts every row off by the time the phone has spent asleep (14 days on one test phone).
+# False: the rows carry logcat's `-v epoch` realtime, which run() feeds the engine in place of `m` (see
+# RealtimeEstimate). Anchoring on `b` (elapsedRealtimeNanos) puts every row off by the phone's boot time.
 @configuration_property("time_source_boot", type="boolean", default=False, hidden=True, required=True)
 class AdbSocketTimeSyncerSubscriber(BaseSubscriber):
     """Time sync for the ADB source: pings the BlinkSync app over `localabstract:blinksync`
@@ -68,6 +115,8 @@ class AdbSocketTimeSyncerSubscriber(BaseSubscriber):
         super().__init__()
         # Kept across restarts: run() warm-starts it, so a source restart keeps the drift model
         self._syncer_engine: TimeSyncEngine | None = None
+        # Kept across restarts too: the offset belongs to the phone, not to the socket
+        self._realtime = RealtimeEstimate()
         self.command_target = None
         self._sock: socket.socket | None = None
         self._rx = bytearray()
@@ -110,8 +159,8 @@ class AdbSocketTimeSyncerSubscriber(BaseSubscriber):
             except OSError:
                 pass
 
-    def _ping(self, seq: int) -> tuple[int, int, int, int] | None:
-        """Sends ping `seq` and waits for its pong: (pc_tx, mono, boot, pc_rx), or None when the
+    def _ping(self, seq: int) -> tuple[int, int, int, int, int] | None:
+        """Sends ping `seq` and waits for its pong: (pc_tx, mono, boot, wall, pc_rx), or None when the
         socket failed or timed out. Pongs of other seqs (late ones included) are skipped.
 
         A failed socket is closed; a timeout keeps it, unless it is the MAX_TIMEOUTS_IN_A_ROW-th."""
@@ -135,7 +184,7 @@ class AdbSocketTimeSyncerSubscriber(BaseSubscriber):
                 pong = parse_pong(line)
                 if pong is not None and pong[0] == seq:
                     self._timeouts_in_a_row = 0
-                    return pc_tx, pong[1], pong[2], pc_rx
+                    return pc_tx, pong[1], pong[2], pong[3], pc_rx
         except TimeoutError:
             # Not a disconnect, see MAX_TIMEOUTS_IN_A_ROW: over a Tailscale relay a pong sometimes
             # takes over a second, and the next ping on the same socket gets through
@@ -195,9 +244,15 @@ class AdbSocketTimeSyncerSubscriber(BaseSubscriber):
                         if result is None:
                             next_connect_ns = time_ns() + RECONNECT_COOLDOWN_NS
                         else:
-                            pc_tx, phone_mono, phone_boot, pc_rx = result
-                            if self._syncer_engine.feed(
-                                pc_tx=pc_tx, phone_mono=phone_mono, phone_boot=phone_boot, pc_rx=pc_rx
+                            pc_tx, phone_mono, phone_boot, phone_wall, pc_rx = result
+                            phone_realtime, moved_ns = self._realtime.update(phone_mono, phone_wall)
+                            if moved_ns:
+                                # A suspend or a clock set; the emulator also corrects its clock by a few ms
+                                log = logger.info if abs(moved_ns) >= REALTIME_MOVE_INFO_NS else logger.debug
+                                log("Phone realtime moved %+.3f s against its monotonic clock", moved_ns / 1e9)
+                            # The engine's "mono" is the clock the rows carry, realtime here
+                            if phone_realtime is not None and self._syncer_engine.feed(
+                                pc_tx=pc_tx, phone_mono=phone_realtime, phone_boot=phone_boot, pc_rx=pc_rx
                             ):
                                 accepted_pings += 1
                         # Warm up quickly, then idle back

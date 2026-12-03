@@ -459,7 +459,7 @@ class TestRun:
         )
         assert server.requests == [
             "host:transport:emulator-5554",
-            "shell,v2,raw:logcat -v long -v monotonic -v nsec -T 1 MyApp:D '*:S'",
+            "shell,v2,raw:logcat -v long -v epoch -v nsec -T 1 MyApp:D '*:S'",
         ]
 
     def test_a_network_serial_is_connected_before_the_transport(self, adb_server, make_reader):

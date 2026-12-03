@@ -387,6 +387,11 @@ def nb_auto_sync_fallback(raw_ns, rx_ns, sync: SyncState):
 # as the old uptime (hours, on the BlinkSync rig). Rows logged before the last pong and delivered late are a few
 # seconds old at most (a Zephyr log thread holds a line up to 1 s).
 CLOCK_RESTART_NS = 10_000_000_000
+# A row the model stamps this far after the PC received it is from a device clock that jumped ahead (a phone's
+# clock set forward, which `logcat -v epoch` rows follow), before the time syncer has published a model for it:
+# nothing is logged after it arrives. The reorder would hold that device's rows until the stamp came round
+# (57 years, after the emulator's clock was set from 1970 to now). Well above a model's error (ms).
+CLOCK_AHEAD_NS = 1_000_000_000
 
 
 @app_njit(inline="always")
@@ -400,5 +405,7 @@ def nb_project_synced_ns(raw_ns, rx_ns, sync: SyncState):
         # Restarted clock: stamp from the receive time until the time syncer publishes a model for it
         return nb_auto_sync_fallback(raw_ns, rx_ns, sync)
 
-    # Delegate to Formal Sync
-    return nb_apply_drift_projection(raw_ns, sync.ref_time[i], sync.offset[i], sync.drift_m[i], sync.drift_d[i])
+    projected = nb_apply_drift_projection(raw_ns, sync.ref_time[i], sync.offset[i], sync.drift_m[i], sync.drift_d[i])
+    if np.int64(projected) > np.int64(rx_ns) + CLOCK_AHEAD_NS:
+        return nb_auto_sync_fallback(raw_ns, rx_ns, sync)
+    return projected
