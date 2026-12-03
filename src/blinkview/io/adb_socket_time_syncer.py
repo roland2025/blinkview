@@ -6,8 +6,8 @@
 
 import socket
 
-from blinkview.core.configurable import configuration_property
-from blinkview.core.time_sync_engine import ASYMMETRY_RATIO_PROPERTY, TimeSyncEngine
+from blinkview.core.configurable import configuration_property, override_property
+from blinkview.core.time_sync_engine import ASYMMETRY_RATIO_PROPERTY, SYNC_ENABLED_OVERRIDE, TimeSyncEngine
 from blinkview.subscribers.subscriber import BaseSubscriber, TimeSyncerFactory
 from blinkview.utils.adb import open_adb_service
 
@@ -46,6 +46,7 @@ def parse_pong(line: bytes) -> tuple[int, int, int] | None:
 
 
 @TimeSyncerFactory.register("adb_socket_time_syncer")
+@override_property("enabled", **SYNC_ENABLED_OVERRIDE)
 # The socket's two directions take the same path through adb, so the app reads its clocks about
 # halfway through the round trip (emulator: 0.45-0.48, against 0.93 for the broadcast ping)
 @configuration_property("asymmetry_ratio", **{**ASYMMETRY_RATIO_PROPERTY, "default": 500_000})

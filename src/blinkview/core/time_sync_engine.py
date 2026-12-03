@@ -37,6 +37,16 @@ if TYPE_CHECKING:
 # The time syncers' `asymmetry_ratio` setting (configuration_property keyword arguments), read by
 # TimeSyncEngine.set_asymmetry. Millionths: 0 would mean "not set" to nb_sync_kernel (it takes 50% then),
 # hence the minimum of 1.
+# The syncer's own `enabled` sits in the pipeline editor right under the pipeline's `enabled`;
+# both read "Enabled" otherwise, and the pipeline's is the one users tick.
+SYNC_ENABLED_OVERRIDE = dict(
+    title="Sync clocks",
+    description=(
+        "Ping the device and map its clock onto this PC's, so its rows line up in time with the "
+        "other sources. The pipeline's own Enabled, above, does not turn this on."
+    ),
+)
+
 ASYMMETRY_RATIO_PROPERTY = dict(
     type="integer",
     title="Asymmetry ratio",

@@ -6,8 +6,8 @@
 
 
 from blinkview.core import dtypes
-from blinkview.core.configurable import configuration_property
-from blinkview.core.time_sync_engine import ASYMMETRY_RATIO_PROPERTY, TimeSyncEngine
+from blinkview.core.configurable import configuration_property, override_property
+from blinkview.core.time_sync_engine import ASYMMETRY_RATIO_PROPERTY, SYNC_ENABLED_OVERRIDE, TimeSyncEngine
 from blinkview.ops.blinksync import KEY_BOOT, KEY_MONO, KEY_SEQ, PONG_PREFIX, nb_find_and_parse_next_pong
 from blinkview.subscribers.subscriber import BaseSubscriber, TimeSyncerFactory
 
@@ -16,6 +16,7 @@ SEQ_WRAP = 1_000_000
 
 
 @TimeSyncerFactory.register("serial_time_syncer")
+@override_property("enabled", **SYNC_ENABLED_OVERRIDE)
 @configuration_property("time_source_boot", type="boolean", required=True, ui_order=40, default=False)
 @configuration_property("asymmetry_ratio", **ASYMMETRY_RATIO_PROPERTY)
 class SerialTimeSyncerSubscriber(BaseSubscriber):

@@ -65,6 +65,7 @@ TransformFunc = Callable[[Any], Any]
 )
 @configuration_property(
     "time_sync",
+    title="Time sync",
     type="object",
     hidden=True,
     required=False,
