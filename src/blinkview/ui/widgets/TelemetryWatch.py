@@ -1459,6 +1459,9 @@ class TelemetryWatch(QWidget):
 
         with snapshot_ctx as snap:
             sequences = memoryview(snap.bundle().sequence_ids)
+            # A module registered since the tracker's last tick has an id past the snapshot;
+            # it reads as no message yet until the next tick grows the snapshot.
+            module_count = snap.bundle().count
             try:
                 for entry in self.entries:
                     if not isinstance(entry, RowEntry) or not entry.value_label:
@@ -1473,7 +1476,7 @@ class TelemetryWatch(QWidget):
                         # 1. Update Sub-Labels and track flashes independently if expanded
                     if entry.is_expanded and entry.sub_labels and len(entry.sub_labels) == len(entry.modules):
                         for idx, m in enumerate(entry.modules):
-                            current_sub_seq = sequences[m.id]
+                            current_sub_seq = sequences[m.id] if m.id < module_count else dtypes.SEQ_NONE
                             sub_label = entry.sub_labels[idx]
 
                             # `!=` (not `>`) so a playback-clock scrub backward - which can
@@ -1497,7 +1500,7 @@ class TelemetryWatch(QWidget):
                     best_seq = dtypes.SEQ_NONE
                     winner_id = None
                     for m in entry.modules:
-                        current_seq = sequences[m.id]
+                        current_seq = sequences[m.id] if m.id < module_count else dtypes.SEQ_NONE
                         if current_seq > best_seq:
                             best_seq = current_seq
                             winner_id = m.id

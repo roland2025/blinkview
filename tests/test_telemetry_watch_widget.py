@@ -446,3 +446,61 @@ class TestEntryRowRect:
 
         rect = watch._calculate_entry_row_rect(entry)
         assert rect is not None
+
+
+class TestModulesPastTheTrackerSnapshot:
+    """The id registry grows on reader threads (and through resolve_module -> get_module when a
+    restored watch names a module not seen yet this session), while the value tracker's snapshot
+    arrays only grow on its next update(). A watch row can therefore hold a module whose id is
+    past the snapshot - the TelemetryTable crash fixed in 18cb733, in a sibling widget."""
+
+    @pytest.fixture
+    def tracked_watch(self, qapp, qtbot, tmp_path):
+        from blinkview.core.numpy_batch_manager import PooledLogBatch
+
+        registry = make_real_registry(tmp_path, "telemetry_watch_past_snapshot", with_value_tracker=True)
+        gui_context = make_real_gui_context(registry)
+        gui_context.set_gui_config_manager(ConfigNodeManager(gui_context))
+        gui_context.logger = registry.logger_creator("gui")()
+
+        device = registry.id_registry.get_device("pastsnapshot")
+        seen = device.get_module("seen")
+
+        src = registry.system_ctx.array_pool.create(
+            PooledLogBatch, 1, 4096, has_levels=True, has_modules=True, has_devices=True
+        )
+        with src:
+            ts = registry.now_ns()
+            src.insert_any(ts, ts, b"seen-value", level=0, module=seen.id, device=device.id)
+            registry.central.log_pool.batch_append(src)
+        tracker = registry.module_value_tracker
+        tracker.update()
+
+        with tracker.get_snapshot() as snap:
+            capacity = len(snap.bundle().sequence_ids)
+        late = None
+        while late is None or late.id < capacity:
+            late = device.get_module(f"late{0 if late is None else late.id}")
+
+        w = TelemetryWatch(gui_context)
+        qtbot.addWidget(w)
+        entry = RowEntry(label="Row", modules=[seen, late])
+        w.entries.append(entry)
+        w.rebuild_ui()
+        w.entry = entry
+        yield w
+        registry.stop()
+
+    def test_collapsed_row_skips_the_module_past_the_snapshot(self, tracked_watch):
+        tracked_watch.apply_updates(force=True)
+
+        assert tracked_watch.entry.value_label.text() == "seen-value"
+
+    def test_expanded_row_shows_no_value_for_the_module_past_the_snapshot(self, tracked_watch):
+        tracked_watch._toggle_row_expanded(tracked_watch.entry)
+
+        tracked_watch.apply_updates(force=True)
+
+        seen_label, late_label = tracked_watch.entry.sub_labels
+        assert seen_label.text() == "seen-value"
+        assert late_label.text() == "---"
