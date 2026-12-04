@@ -6,6 +6,7 @@
 
 import numpy as np
 
+from blinkview.core import dtypes
 from blinkview.core.numba_config import app_njit
 
 
@@ -105,7 +106,9 @@ def nb_update_visible_state(
     for i in range(n_visible):
         mod_id = visible_mod_ids[i]
         known = mod_id < n_known
-        c_seq = current_seqs[mod_id] if known else 0
+        # SEQ_TYPE, not a literal 0: int64 and uint64 unify to float64 in Numba, which rounds seqs
+        # above 2**53.
+        c_seq = current_seqs[mod_id] if known else dtypes.SEQ_TYPE(0)
         p_seq = painted_seqs[mod_id]
 
         if c_seq == 0 and p_seq == 0:

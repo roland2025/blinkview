@@ -360,3 +360,23 @@ def test_update_visible_state_clears_painted_row_beyond_snapshot():
     assert s["painted_levels"][2] == 0
     assert s["painted_lengths"][2] == 0
     assert s["change_times"][2] == 10.0
+
+
+def test_update_visible_state_keeps_sequences_above_float_precision():
+    """With SEQ_TYPE (uint64) sequences, c_seq must not unify to float64, which rounds 2**53 + 1."""
+    big = (1 << 53) + 1
+    s = _visible_state(1)
+    s["current_seqs"] = np.array([big], dtype=np.uint64)
+    s["painted_seqs"] = np.zeros(1, dtype=np.uint64)
+
+    nb_update_visible_state(
+        visible_mod_ids=np.array([0], dtype=np.int64),
+        now=1.0,
+        fade_dur=1.0,
+        stale_limit=5.0,
+        buffer_time=0.5,
+        max_msg_bytes=MAX_MSG_BYTES,
+        **s,
+    )
+
+    assert int(s["painted_seqs"][0]) == big
