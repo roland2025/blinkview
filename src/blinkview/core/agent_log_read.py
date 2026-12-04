@@ -429,7 +429,9 @@ def read_logs(registry, args: dict, stop_is_set: Callable[[], bool] = lambda: Fa
         )
         if page.after_count >= cap and page.newest_seq is not None:
             return _Step(page.text, page.after_count, int(page.newest_seq), True)
-        return _Step(page.text, page.after_count, int(tail.highest_seq_seen), False)
+        # Under the cap after all (rows evicted between the two scans): the page covered every
+        # row up to its own bound, which is newer than the tail's.
+        return _Step(page.text, page.after_count, int(page.scanned_up_to), False)
 
     chunks = []
     rows = 0
