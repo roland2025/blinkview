@@ -245,6 +245,16 @@ class _ModuleArrivesMidScanPool(FakeLogPool):
         return super().get_snapshot()
 
 
+def test_scan_tail_over_a_pool_without_rows_advances_to_its_latest_sequence(id_registry, log_filter):
+    # A cleared or fully evicted pool keeps its sequence; a watermark left behind it would make a
+    # caller rescan on every tick.
+    scanner = make_scanner(id_registry, FakeLogPool(latest_seq=5), log_filter)
+
+    result = scanner.scan_tail(start_seq=SEQ_NONE, max_rows=10, consume=RecordingConsumer())
+
+    assert result.highest_seq_seen == 5
+
+
 class TestModuleNewerThanMask:
     """A module registered after ensure_effective_mask has no slot in the mask. A scan stops at the
     newest row stored before the bake, so it neither reads past the mask's end nor hides rows a

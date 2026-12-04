@@ -616,22 +616,24 @@ class LogTableStore:
 
         if force or self._last_backend_seq is None or filter_changed:
             self.last_fetch_changed = True
-            self._fetch_live_full()
+            scanned_up_to = self._fetch_live_full()
         else:
-            self._fetch_live_incremental()
+            scanned_up_to = self._fetch_live_incremental()
 
-        self._last_backend_seq = current_backend_seq
+        # Not current_backend_seq: the scan reads its own, newer bound, and rows past the older
+        # one would be fetched again next tick.
+        self._last_backend_seq = scanned_up_to
         self._prev_fetch_mask = self._scanner.effective_mask
         self._prev_fetch_kv = kv
         self._prev_fetch_text = text
         self._prev_fetch_proc = proc
 
-    def _fetch_live_full(self):
+    def _fetch_live_full(self) -> int:
         """Full backward rescan across the entire backend, capped at viewport_rows matches -
         the only correct option when there's no valid "previous fetch" to carry forward from
         (first fetch, forced refetch, or the filter itself changed). Delegates segment iteration
         to LogSegmentScanner.scan_tail (start_seq=SEQ_NONE - unbounded, matching this method's
-        original "scan every segment, no watermark" loop)."""
+        original "scan every segment, no watermark" loop). Returns the newest sequence scanned."""
         inactive_idx = 1 - self._active
         inactive = self._batches[inactive_idx]
 
@@ -656,13 +658,15 @@ class LogTableStore:
         self._bind_active()
         self._message_cache = [None] * self.capacity
         self.last_fetch_new_rows = total_new
+        return result.highest_seq_seen
 
-    def _fetch_live_incremental(self):
+    def _fetch_live_incremental(self) -> int:
         """Backward-scans only rows newer than self._last_backend_seq (bounded via the same
         start_seq mechanism _fetch_history's "before" scan uses), then carries forward the
         currently-active buffer's own newest rows to fill out whatever's left of the viewport -
         bounds scan cost to genuinely new backend activity instead of total backend depth, so a
         filter that rarely matches (or a device that's gone quiet) costs almost nothing per tick.
+        Returns the newest sequence scanned.
 
         Scanning backward (not forward) is what makes this correct for a burst tick: if more than
         `limit` new rows match since the last fetch, we need the NEWEST `limit` of them (this is
@@ -696,7 +700,7 @@ class LogTableStore:
             # correct, so skip the flip entirely rather than doing a no-op buffer swap.
             # last_fetch_changed stays False - the widget won't bother repainting.
             self.logger_fetch.debug("live incr 0.000 ms | new=0 carried=0 (skipped)")
-            return
+            return result.highest_seq_seen
 
         self.last_fetch_changed = True
 
@@ -748,6 +752,7 @@ class LogTableStore:
         self._bind_active()
         self._message_cache = new_cache
         self.last_fetch_new_rows = total_new
+        return result.highest_seq_seen
 
     # --- HISTORY mode fetch -------------------------------------------------------------------
 

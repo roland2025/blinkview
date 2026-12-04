@@ -228,8 +228,9 @@ class LogSegmentScanner:
         genuinely new rows the same way.
 
         Returns LiveScanResult(total_new_rows, reached_live_edge, highest_seq_seen) -
-        highest_seq_seen is the newest sequence actually evaluated (not necessarily matched),
-        i.e. the next watermark a caller tracking one should advance to."""
+        highest_seq_seen is the newest sequence actually evaluated (not necessarily matched), or
+        the scan's bound once every segment was scanned, i.e. the next watermark a caller tracking
+        one should advance to."""
         log_pool = self.get_log_pool()
         end_seq = self._seq_bound_for_mask(log_pool)
         start_seq = max(start_seq, self.floor_seq)
@@ -283,6 +284,10 @@ class LogSegmentScanner:
                 if total_new_rows >= max_rows:
                     reached_live_edge = False
                     break
+            else:
+                # Every segment was scanned, so no stored row up to the bound is left unseen - also
+                # when none holds one any more (cleared or evicted).
+                highest_seq_seen = end_seq
 
         return LiveScanResult(total_new_rows, reached_live_edge, highest_seq_seen)
 

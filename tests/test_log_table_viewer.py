@@ -357,6 +357,39 @@ class TestLiveMode:
         assert model.row_count == 1
         assert model.get_cell(0, LogTableCol.MESSAGE) == "needle"
 
+    def test_rows_landing_during_a_fetch_are_not_fetched_twice(self, model, gui_context):
+        """apply_updates reads the pool's latest sequence before it scans, and the scan reads its
+        own bound later: rows stored in between are delivered by this fetch already."""
+        device, module = esp32_wifi(gui_context.id_registry)
+        bundle = make_bundle(
+            timestamps=[1, 2, 3, 4, 5],
+            rx_timestamps=[1, 2, 3, 4, 5],
+            devices=[device.id] * 5,
+            levels=[0] * 5,
+            modules=[module.id] * 5,
+            sequences=[1, 2, 3, 4, 5],
+            messages=["first", "second", "third", "fourth", "fifth"],
+        )
+
+        class RowsLandDuringFirstFetch(FakeLogPool):
+            reads = 0
+
+            def latest_sequence(self):
+                self.reads += 1
+                return 3 if self.reads == 1 else 5
+
+        gui_context.registry.central.log_pool = RowsLandDuringFirstFetch(segments=[FakeSegment(bundle)])
+
+        model.prev_apply = 0
+        model.apply_updates()
+        assert model.row_count == 5
+
+        model.prev_apply = 0
+        model.apply_updates()
+
+        assert model.row_count == 5
+        assert [int(s) for s in model.seq[model._valid_start : model._valid_start + model.row_count]] == [1, 2, 3, 4, 5]
+
     def test_fetch_live_incremental_carries_forward_previous_matches(self, model, gui_context):
         """An append-only tick (no filter change) should be served by the incremental path:
         previously-matched rows are carried forward rather than re-derived, and the newly
