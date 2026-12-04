@@ -289,6 +289,10 @@ class TestToxicMessageHandling:
 
                 b = second_seg.bundle
                 assert int(b.levels[0]) == LogLevel.ERROR.value
+                # The next sequence, not the previous row's: a watermark at 1 must still reach it.
+                assert int(first_seg.bundle.sequences[0]) == 1
+                assert int(b.sequences[0]) == 2
+                assert second_seg.first_sequence_id == second_seg.last_sequence_id == 2
                 off, length = int(b.offsets[0]), int(b.lengths[0])
                 # Well under the 512-byte truncation limit, so the message is preserved as-is.
                 assert bytes(b.buffer[off : off + length]) == big_msg

@@ -683,7 +683,8 @@ class CircularLogPool:
 
                         # Use the unified insert_truncated_error method
                         ts, raw_msg, _lvl, mod, dev, _seq, _e1, _e2, _e3 = batch[rows_written]
-                        insert_truncated_error(self.active_segment, ts, mod, dev, self.sequence, raw_msg)
+                        # The next sequence; it is published below, once the row is stored.
+                        insert_truncated_error(self.active_segment, ts, mod, dev, self.sequence + 1, raw_msg)
 
                         rows_written += 1
                         self.sequence += 1
