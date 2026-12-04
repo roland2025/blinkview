@@ -12,7 +12,7 @@ import pytest
 from blinkview.core.array_pool import NumpyArrayPool
 from blinkview.core.dtypes import LEVEL_TYPE, SEQ_NONE
 from blinkview.core.id_registry.registry import IDRegistry
-from blinkview.core.log_fetch import LogSegmentScanner, LogTextFetcher
+from blinkview.core.log_fetch import LogRowTextFetcher, LogSegmentScanner, LogTextFetcher
 from blinkview.core.types.formatting import FormattingConfig
 from blinkview.ui.widgets.module_filter_table import TempLogFilter
 from blinkview.utils.log_filter import LogFilter
@@ -395,6 +395,42 @@ class TestLogTextFetcher:
         assert "second" in lines[1]
         assert "third" in lines[2]
         assert fetcher.latest_seq_seen == 3
+
+    @pytest.mark.parametrize("fetcher_type", [LogTextFetcher, LogRowTextFetcher])
+    def test_a_module_registered_before_the_scan_bound_prints_its_name(
+        self, id_registry, array_pool, log_filter, fetcher_type
+    ):
+        """The fetcher is set up, then a module registers and its row is stored, then the scan
+        reads its bound: the row is in the scan, so its module must be in the name tables."""
+        device, module = esp32_wifi(id_registry)
+
+        class ModuleArrivesBeforeTheBound(FakeLogPool):
+            def latest_sequence(self):
+                if self._latest_seq == 1:
+                    late = device.get_module("late")
+                    bundle = make_bundle(
+                        timestamps=[1, 2],
+                        devices=[device.id] * 2,
+                        levels=[LogLevel.INFO.value] * 2,
+                        modules=[module.id, late.id],
+                        sequences=[1, 2],
+                        messages=["known", "late row"],
+                    )
+                    self._segments = [FakeSegment(bundle)]
+                    self._latest_seq = 2
+                return self._latest_seq
+
+        pool = ModuleArrivesBeforeTheBound(latest_seq=1)
+        fetcher = fetcher_type(make_scanner(id_registry, pool, log_filter), array_pool, id_registry.bundle)
+
+        result = fetcher.fetch_live_tail(
+            max_rows=10, format_cfg=FormattingConfig(True, True, True, True), tz_offset_sec=0
+        )
+
+        late_line = result.text.splitlines()[1]
+        assert "late row" in late_line
+        assert "late" in late_line.replace("late row", "")
+        assert "unknown" not in late_line
 
     def test_fetch_history_window_spans_before_after_boundary(self, id_registry, array_pool, log_filter):
         device, module = esp32_wifi(id_registry)

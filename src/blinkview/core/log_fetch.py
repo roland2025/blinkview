@@ -553,12 +553,27 @@ class LogTextFetcher:
     def ensure_effective_mask(self) -> int:
         return self._scanner.ensure_effective_mask()
 
+    def _tables_after_bound(self) -> Callable[[], object]:
+        """The name tables, read on a consumer's first call, i.e. after the scan read its sequence
+        bound: every module of a row up to it is in them then. Read when the consumer is made, a
+        module registered with its row stored before the bound would print as unknown."""
+        tables = None
+
+        def get_tables():
+            nonlocal tables
+            if tables is None:
+                tables = self._tables_provider()
+            return tables
+
+        return get_tables
+
     def _make_format_consumer(self, format_cfg: FormattingConfig, tz_offset_sec: int, out_batches, out_seqs):
         array_pool = self._array_pool
-        tables = self._tables_provider()
+        get_tables = self._tables_after_bound()
         procs = self._procs_provider() if format_cfg.show_proc else EMPTY_ID_HISTORY_TABLE
 
         def _consume(segment, indices_array, match_count):
+            tables = get_tables()
             req_bytes = nb_segment_estimate_out_size(
                 indices_array, match_count, segment.bundle, tables, format_cfg, procs
             )
@@ -691,9 +706,10 @@ class LogRowTextFetcher(LogTextFetcher):
 
     def _make_format_consumer(self, format_cfg: FormattingConfig, tz_offset_sec: int, out_batches, out_seqs):
         array_pool = self._array_pool
-        tables = self._tables_provider()
+        get_tables = self._tables_after_bound()
 
         def _consume(segment, indices_array, match_count):
+            tables = get_tables()
             req_bytes = nb_segment_estimate_log_rows_size(indices_array, match_count, segment.bundle, tables)
             with array_pool.get(req_bytes, dtype=dtypes.BYTE) as handle:
                 bytes_written = nb_segment_format_log_rows(
