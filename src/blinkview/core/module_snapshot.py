@@ -353,6 +353,10 @@ class LatestModuleValueTracker:
             # covers the only specialization.
             lks_kernel = dtypes.SEQ_TYPE(lks)
 
+            # Lowest seq of a row whose module was registered after current_count was read (0 if
+            # none) - the high-water mark must stay below it so the next tick revisits that row.
+            lowest_skipped_seq = 0
+
             # 4. Process logs into the newly acquired arrays. get_reversed_snapshot_since (not
             # get_reversed_snapshot) since this is an incremental "what's new since last tick"
             # query - already-consumed cold segments can never contribute a row newer than lks
@@ -374,7 +378,7 @@ class LatestModuleValueTracker:
                     seg_b = segment.bundle
 
                     # Kernel uses the localized baseline
-                    hit_boundary = nb_update_master_arrays_reverse(
+                    hit_boundary, seg_skipped_seq = nb_update_master_arrays_reverse(
                         seg_b,
                         new_b,
                         current_count,
@@ -383,14 +387,21 @@ class LatestModuleValueTracker:
                         self._first_seen_ts,
                         self._first_seen_seq,
                     )
+                    if seg_skipped_seq and (not lowest_skipped_seq or seg_skipped_seq < lowest_skipped_seq):
+                        lowest_skipped_seq = seg_skipped_seq
 
                     if hit_boundary:
                         break
 
             # 5. Finalize State
+            if lowest_skipped_seq:
+                new_high_water = min(new_high_water, lowest_skipped_seq - 1)
             new_snap.last_known_seq = new_high_water
             self._initialized = True
-            self._first_seen_coverage_ts = pool_newest_at_scan_start
+            # A skipped row has no first_seen entry yet, so coverage must not vouch for it -
+            # REPLAY would read the module as confirmed absent.
+            if not lowest_skipped_seq:
+                self._first_seen_coverage_ts = pool_newest_at_scan_start
 
             # 6. Atomic Swap
             self._current_snapshot = new_snap
@@ -470,7 +481,10 @@ class LatestModuleValueTracker:
             count = m_bundle.count
 
             cache = self._scrub_cache
-            if cache is not None and ts_ns == self._scrub_cache_ts_ns:
+            # A module registered after the cache was built was never scanned for it, so a cache
+            # with fewer modules can't answer from its own rows alone.
+            cache_complete = cache is not None and cache.bundle().count == count
+            if cache_complete and ts_ns == self._scrub_cache_ts_ns:
                 return cache.retain()
 
             snap = self._allocate_snapshot(max(1024, count), count, 0)
@@ -489,7 +503,8 @@ class LatestModuleValueTracker:
                     # must stay False for all of them - the kernel needs to actually look at that
                     # window and overwrite where it finds something newer. If it finds nothing,
                     # the copied-forward cached value (already in `b`) is correctly left as-is.
-                    min_ts_ns_exclusive = self._scrub_cache_ts_ns
+                    # A module the cache doesn't cover needs an unbounded scan.
+                    min_ts_ns_exclusive = self._scrub_cache_ts_ns if cache_complete else dtypes.TS_UNSPECIFIED
                 else:
                     # Backward: there is no "newer row in between" to look for - a resolved
                     # module's cached occurrence is by construction its latest at or before the

@@ -253,3 +253,99 @@ def test_update_replay_then_get_replay_snapshot_matches_build_snapshot_as_of(reg
     # rules rather than being some separate, disconnected piece of state.
     with tracker.build_snapshot_as_of(2000) as snap:
         assert snap.get_message(module.id) == "old"
+
+
+def _register_and_log_during_next_update(registry, tracker, device_name, module_path, ts, message):
+    """Registers a module and stores a row for it after update() has read the module count but
+    before its scan runs - get_time_bounds() is the call between the two. Returns a one-item
+    list that receives the module once the hook has fired."""
+    log_pool = tracker._log_pool
+    original = log_pool.get_time_bounds
+    registered = []
+
+    def hook():
+        log_pool.get_time_bounds = original  # fire once
+        registered.append(_insert(registry, device_name, module_path, ts, 1, message))
+        return original()
+
+    log_pool.get_time_bounds = hook
+    return registered
+
+
+def test_module_registered_mid_update_keeps_its_row(registry):
+    """A module that logs once (a boot banner) and is registered while update() runs must not
+    lose that row: the scan skips ids beyond the count it read, so the high-water mark must not
+    advance past the skipped row, or no later update() revisits it."""
+    tracker = registry.module_value_tracker
+    _insert(registry, "dev", "chatty", 1000, 1, "hello")
+    tracker.update()
+
+    registered = _register_and_log_during_next_update(registry, tracker, "dev", "banner", 2000, "boot v1.2")
+    tracker.update()
+    assert registered, "hook did not fire"
+    banner = registered[0]
+
+    tracker.update()  # no new rows: the next tick must pick the skipped row up
+
+    with tracker.get_snapshot() as snap:
+        assert snap.get_message(banner.id) == "boot v1.2"
+    assert tracker._first_seen_seq[banner.id] > 0
+
+
+def test_module_registered_mid_update_is_not_confirmed_absent_in_replay(registry):
+    """The first-occurrence coverage must not vouch for a row the scan skipped: REPLAY would read
+    first_seen_seq == 0 below coverage as "never logged" and show the module empty."""
+    tracker = registry.module_value_tracker
+    _insert(registry, "dev", "chatty", 1000, 1, "hello")
+    tracker.update()
+
+    registered = _register_and_log_during_next_update(registry, tracker, "dev", "banner", 2000, "boot v1.2")
+    tracker.update()
+    banner = registered[0]
+
+    with tracker.build_snapshot_as_of(2000) as snap:
+        assert snap.get_message(banner.id) == "boot v1.2"
+
+
+
+def _build_scrub_cache_while_a_module_registers(registry, tracker, ts_ns):
+    """Builds the scrub cache at ts_ns while a module registers and logs once at 2000, after
+    build_snapshot_as_of read the module count but before it scanned. The module then logs again
+    at 6000, past every anchor used here, so the live snapshot can't answer for it."""
+    _insert(registry, "dev", "chatty", 1000, 1, "hello")
+    tracker.update()
+
+    log_pool = tracker._log_pool
+    original = log_pool.get_reversed_snapshot
+    registered = []
+
+    def hook():
+        log_pool.get_reversed_snapshot = original  # fire once
+        registered.append(_insert(registry, "dev", "banner", 2000, 1, "boot v1.2"))
+        return original()
+
+    log_pool.get_reversed_snapshot = hook
+    tracker.build_snapshot_as_of(ts_ns).release()
+    banner = registered[0]
+
+    _insert(registry, "dev", "banner", 6000, 1, "running")
+    tracker.update()
+    return banner
+
+
+def test_scrub_cache_hit_rescans_a_module_registered_after_it_was_built(registry):
+    tracker = registry.module_value_tracker
+    banner = _build_scrub_cache_while_a_module_registers(registry, tracker, 5000)
+
+    with tracker.build_snapshot_as_of(5000) as snap:
+        assert snap.get_message(banner.id) == "boot v1.2"
+
+
+def test_scrub_cache_forward_step_rescans_a_module_registered_after_it_was_built(registry):
+    """The forward step only scans rows newer than the cached ts, which would skip the module's
+    only row below the anchor."""
+    tracker = registry.module_value_tracker
+    banner = _build_scrub_cache_while_a_module_registers(registry, tracker, 5000)
+
+    with tracker.build_snapshot_as_of(5500) as snap:
+        assert snap.get_message(banner.id) == "boot v1.2"

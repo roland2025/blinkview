@@ -101,7 +101,7 @@ def test_update_master_arrays_reverse_keeps_latest_sequence_per_module():
     snap = _make_snapshot(2)
     first_seen_ts, first_seen_seq = _make_first_seen(2)
 
-    hit_watermark = nb_update_master_arrays_reverse(
+    hit_watermark, lowest_skipped_seq = nb_update_master_arrays_reverse(
         bundle,
         snap,
         module_count=2,
@@ -112,6 +112,7 @@ def test_update_master_arrays_reverse_keeps_latest_sequence_per_module():
     )
 
     assert hit_watermark is False
+    assert lowest_skipped_seq == 0
     # Module 0's latest by sequence is row 1 ("second", seq=2), not row 0.
     assert snap.sequence_ids[0] == 2
     assert snap.timestamps[0] == 200
@@ -133,7 +134,7 @@ def test_update_master_arrays_reverse_stops_at_last_known_seq():
     snap = _make_snapshot(1)
     first_seen_ts, first_seen_seq = _make_first_seen(1)
 
-    hit_watermark = nb_update_master_arrays_reverse(
+    hit_watermark, _ = nb_update_master_arrays_reverse(
         bundle,
         snap,
         module_count=1,
@@ -161,7 +162,7 @@ def test_update_master_arrays_reverse_ignores_out_of_range_modules():
     snap = _make_snapshot(2)
     first_seen_ts, first_seen_seq = _make_first_seen(2)
 
-    nb_update_master_arrays_reverse(
+    _, lowest_skipped_seq = nb_update_master_arrays_reverse(
         bundle,
         snap,
         module_count=2,
@@ -172,6 +173,39 @@ def test_update_master_arrays_reverse_ignores_out_of_range_modules():
     )
 
     assert list(snap.sequence_ids) == [0, 0]
+    assert lowest_skipped_seq == 1
+
+
+def test_update_master_arrays_reverse_reports_lowest_skipped_seq():
+    """Rows of a module registered after module_count was read are skipped; the caller needs the
+    lowest such seq to keep its high-water mark below it."""
+    bundle = make_log_bundle(
+        timestamps=[100, 200, 300, 400],
+        devices=[0, 0, 0, 0],
+        levels=[1, 1, 1, 1],
+        modules=[0, 2, 0, 2],  # module 2 >= module_count
+        sequences=[5, 6, 7, 8],
+        messages=["a", "late", "b", "late2"],
+    )
+    snap = _make_snapshot(3)
+    first_seen_ts, first_seen_seq = _make_first_seen(3)
+
+    hit_watermark, lowest_skipped_seq = nb_update_master_arrays_reverse(
+        bundle,
+        snap,
+        module_count=2,
+        last_known_seq=4,
+        is_initialized=True,
+        first_seen_ts=first_seen_ts,
+        first_seen_seq=first_seen_seq,
+    )
+
+    assert hit_watermark is False
+    assert lowest_skipped_seq == 6
+    # A float64 here (int64/uint64 unification) would lose seqs above 2**53.
+    assert not isinstance(lowest_skipped_seq, float)
+    assert snap.sequence_ids[0] == 7
+    assert snap.sequence_ids[2] == 0
 
 
 def test_update_master_arrays_reverse_truncates_and_null_terminates_long_message():

@@ -8,6 +8,7 @@ from typing import NamedTuple, Tuple
 
 import numpy as np
 
+from blinkview.core import dtypes
 from blinkview.core.numba_config import app_njit
 from blinkview.core.types.log_batch import LogBundle
 
@@ -61,17 +62,23 @@ def nb_update_master_arrays_reverse(
     is_initialized: bool,
     first_seen_ts: np.ndarray,  # dtypes.TS_TYPE, len >= module_count, in/out
     first_seen_seq: np.ndarray,  # dtypes.SEQ_TYPE, len >= module_count, in/out - 0 = unconfirmed
-) -> bool:
+) -> Tuple[bool, int]:
     """
     Scans a segment from back-to-front.
-    Returns True if we hit the 'last_known_seq' (time to stop everything).
+    Returns (hit_boundary, lowest_skipped_seq): hit_boundary is True if we hit the
+    'last_known_seq' (time to stop everything); lowest_skipped_seq is the smallest seq of a row
+    skipped because its module id is >= module_count (0 if none). A module registered after the
+    caller read module_count can already have rows here; the caller must keep its high-water
+    mark below that seq so the next call revisits them.
 
     Also maintains first_seen_ts/first_seen_seq - each module's earliest-ever-observed
     occurrence, persistent across calls (see LatestModuleValueTracker's docstring on why this
     doubles as a "confirmed absent" table: this method's calls always cover a contiguous,
-    monotonically-advancing seq range with no gaps or re-visits, so unconditionally keeping the
+    monotonically-advancing seq range with no gaps, so unconditionally keeping the
     smallest seq seen so far per module - across this call and all previous ones - converges to
-    each module's true first-ever occurrence, without a separate prescan.
+    each module's true first-ever occurrence, without a separate prescan. Re-visiting rows after
+    a held-back high-water mark is harmless: both updates keep the extreme seq, so they are
+    idempotent.
     """
     row_count = seg_b.size[0]
     seg_b_modules = seg_b.modules
@@ -88,16 +95,20 @@ def nb_update_master_arrays_reverse(
     snap_b_lengths = snap_b.lengths
     snap_b_buffer = snap_b.buffer
 
+    # SEQ_TYPE, not a literal 0: int64 and uint64 unify to float64 in Numba.
+    lowest_skipped_seq = dtypes.SEQ_TYPE(0)
+
     for i in range(row_count - 1, -1, -1):
         seq = seg_b_sequences[i]
 
         if is_initialized and seq <= last_known_seq:
-            return True
+            return True, lowest_skipped_seq
 
         mod_id = seg_b_modules[i]
-        # Protect against out-of-bounds or newly registered modules
-        # not yet accounted for in this update cycle
+        # Newly registered modules not yet accounted for in this update cycle: the snapshot has
+        # no slot for them yet, so report the row instead of dropping it for good.
         if mod_id >= module_count:
+            lowest_skipped_seq = seq
             continue
 
         if seq > snap_b_sequence_ids[mod_id]:
@@ -124,7 +135,7 @@ def nb_update_master_arrays_reverse(
             first_seen_seq[mod_id] = seq
             first_seen_ts[mod_id] = seg_b_timestamps[i]
 
-    return False
+    return False, lowest_skipped_seq
 
 
 @app_njit()
