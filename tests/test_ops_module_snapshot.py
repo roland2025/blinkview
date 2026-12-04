@@ -7,6 +7,7 @@
 import numpy as np
 
 from blinkview.core import dtypes
+from blinkview.core.types.modules import MODULE_ID_FULL, MODULE_ID_UNKNOWN, MODULE_TEMP_ID_BASE
 from blinkview.ops.module_snapshot import (
     MAX_MSG_BYTES,
     ModuleSnapshotParams,
@@ -206,6 +207,34 @@ def test_update_master_arrays_reverse_reports_lowest_skipped_seq():
     assert not isinstance(lowest_skipped_seq, float)
     assert snap.sequence_ids[0] == 7
     assert snap.sequence_ids[2] == 0
+
+
+def test_update_master_arrays_reverse_does_not_report_sentinel_ids():
+    """A sentinel id never registers; reporting it would pin the caller's high-water mark there
+    for good."""
+    bundle = make_log_bundle(
+        timestamps=[100, 200, 300, 400],
+        devices=[0, 0, 0, 0],
+        levels=[1, 1, 1, 1],
+        modules=[MODULE_ID_FULL, MODULE_TEMP_ID_BASE, MODULE_ID_UNKNOWN, 0],
+        sequences=[5, 6, 7, 8],
+        messages=["full", "temp", "unknown", "a"],
+    )
+    snap = _make_snapshot(2)
+    first_seen_ts, first_seen_seq = _make_first_seen(2)
+
+    _, lowest_skipped_seq = nb_update_master_arrays_reverse(
+        bundle,
+        snap,
+        module_count=2,
+        last_known_seq=4,
+        is_initialized=True,
+        first_seen_ts=first_seen_ts,
+        first_seen_seq=first_seen_seq,
+    )
+
+    assert lowest_skipped_seq == 0
+    assert snap.sequence_ids[0] == 8
 
 
 def test_update_master_arrays_reverse_truncates_and_null_terminates_long_message():

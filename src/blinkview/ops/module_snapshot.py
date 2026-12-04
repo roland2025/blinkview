@@ -11,6 +11,7 @@ import numpy as np
 from blinkview.core import dtypes
 from blinkview.core.numba_config import app_njit
 from blinkview.core.types.log_batch import LogBundle
+from blinkview.core.types.modules import MODULE_TEMP_ID_BASE
 
 # Constant defining the maximum payload allocation per module in bytes
 MAX_MSG_BYTES = 512
@@ -67,9 +68,10 @@ def nb_update_master_arrays_reverse(
     Scans a segment from back-to-front.
     Returns (hit_boundary, lowest_skipped_seq): hit_boundary is True if we hit the
     'last_known_seq' (time to stop everything); lowest_skipped_seq is the smallest seq of a row
-    skipped because its module id is >= module_count (0 if none). A module registered after the
-    caller read module_count can already have rows here; the caller must keep its high-water
-    mark below that seq so the next call revisits them.
+    skipped because its module id is >= module_count but still a real id, below
+    MODULE_TEMP_ID_BASE (0 if none). A module registered after the caller read module_count can
+    already have rows here; the caller must keep its high-water mark below that seq so the next
+    call revisits them. Sentinel ids are skipped without being reported.
 
     Also maintains first_seen_ts/first_seen_seq - each module's earliest-ever-observed
     occurrence, persistent across calls (see LatestModuleValueTracker's docstring on why this
@@ -106,9 +108,12 @@ def nb_update_master_arrays_reverse(
 
         mod_id = seg_b_modules[i]
         # Newly registered modules not yet accounted for in this update cycle: the snapshot has
-        # no slot for them yet, so report the row instead of dropping it for good.
+        # no slot for them yet, so report the row instead of dropping it for good. A sentinel
+        # (temp id, MODULE_ID_FULL, MODULE_ID_UNKNOWN) never registers, so holding the mark for
+        # it would pin it there and rescan everything after it on every tick.
         if mod_id >= module_count:
-            lowest_skipped_seq = seq
+            if mod_id < MODULE_TEMP_ID_BASE:
+                lowest_skipped_seq = seq
             continue
 
         if seq > snap_b_sequence_ids[mod_id]:
