@@ -96,14 +96,16 @@ def nb_update_visible_state(
     n_visible = len(visible_mod_ids)
     needs_update = np.zeros(n_visible, dtype=np.bool_)
 
-    # A visible row can belong to a module registered after the snapshot was built.
+    # A visible row can belong to a module registered after the snapshot was built, or a cached
+    # REPLAY snapshot can be smaller than the live one that painted it. Such a row has no message
+    # as of this snapshot: clear it like a scrub back past its first message, so it never keeps
+    # showing a live, forward-in-time value.
     n_known = min(len(current_seqs), len(current_buffers) // max_msg_bytes)
 
     for i in range(n_visible):
         mod_id = visible_mod_ids[i]
-        if mod_id >= n_known:
-            continue
-        c_seq = current_seqs[mod_id]
+        known = mod_id < n_known
+        c_seq = current_seqs[mod_id] if known else 0
         p_seq = painted_seqs[mod_id]
 
         if c_seq == 0 and p_seq == 0:
@@ -115,7 +117,7 @@ def nb_update_visible_state(
             # --- MOVED FROM PYTHON: Direct state updates ---
             arrival_times[mod_id] = now
             painted_seqs[mod_id] = c_seq
-            painted_levels[mod_id] = current_levels[mod_id]
+            painted_levels[mod_id] = current_levels[mod_id] if known else 0
 
             if c_seq == 0:
                 # Scrubbed back to before this module's first message - clear the painted

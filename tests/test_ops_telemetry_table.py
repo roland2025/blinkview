@@ -331,3 +331,32 @@ def test_update_visible_state_skips_rows_beyond_snapshot():
 
     assert list(needs_update) == [True, False]
     assert list(s["painted_seqs"]) == [3, 0, 0]
+
+
+def test_update_visible_state_clears_painted_row_beyond_snapshot():
+    """A cached REPLAY snapshot can be smaller than the live one that painted a row; that row
+    must clear to '---' rather than keep its live value and flash state."""
+    s = _visible_state(1)
+    for key in ("painted_seqs", "painted_levels", "arrival_times", "change_times", "painted_lengths"):
+        s[key] = np.zeros(3, dtype=s[key].dtype)
+    s["painted_buffers"] = _buffer(3, {2: "live"})
+    s["painted_seqs"][2] = 9
+    s["painted_levels"][2] = 4
+    s["painted_lengths"][2] = 4
+    s["change_times"][2] = 9.5  # mid-flash
+
+    needs_update = nb_update_visible_state(
+        visible_mod_ids=np.array([2], dtype=np.int64),
+        now=10.0,
+        fade_dur=1.0,
+        stale_limit=5.0,
+        buffer_time=0.5,
+        max_msg_bytes=MAX_MSG_BYTES,
+        **s,
+    )
+
+    assert list(needs_update) == [True]
+    assert s["painted_seqs"][2] == 0
+    assert s["painted_levels"][2] == 0
+    assert s["painted_lengths"][2] == 0
+    assert s["change_times"][2] == 10.0
