@@ -670,6 +670,16 @@ class PooledLogBatch:
         b = self.bundle
         if b is None:
             return
+        if not b.has_sequences:
+            # A batch with no sequence column (a reader's chunks): cache seq 0, as insert() does
+            # with its default seq. b.sequences is an empty placeholder here.
+            size = self._size_mv[0]
+            self._cached_last_seq = 0
+            self._cached_last_ts = int(b.timestamps[size - 1])
+            if self._cached_first_seq is None:
+                self._cached_first_seq = 0
+                self._cached_first_ts = int(b.timestamps[size - new_row_count])
+            return
         seq_mv = self._seq_mv
         if seq_mv is None:
             # First append on this batch: build the views now, not in _allocate(). Hot segments

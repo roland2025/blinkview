@@ -18,6 +18,10 @@ CHAR_LOWER_A = 97
 CHAR_LOWER_Z = 122
 CHAR_ZERO = 48
 CHAR_NINE = 57
+CHAR_UPPER_F = 70  # last hex digit letter
+CHAR_LOWER_F = 102
+CHAR_UPPER_X = 88  # the x of a 0x prefix
+CHAR_LOWER_X = 120
 
 CHAR_TILDE = 126  # Upper bound for standard printable ASCII
 

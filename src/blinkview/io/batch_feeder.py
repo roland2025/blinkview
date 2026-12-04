@@ -110,6 +110,11 @@ class BatchFeeder:
         self.batch = new = self._acquire()
         return new
 
+    def make_room(self, row_bytes: int) -> PooledLogBatch:
+        """Hands the batch on and starts one that fits a row of row_bytes: for a reader whose own
+        kernel writes rows into `batch` and found it full. Returns the new batch."""
+        return self._replace(row_bytes)
+
     def maybe_flush(self, now: int):
         """The timed flush: flushes once the batch's first row is delay_ns old. Never fires on
         an empty batch, whose start_ts is max int64."""

@@ -16,6 +16,7 @@ from . import benchmark as benchmark
 from . import binary_file_reader as binary_file_reader
 from . import can_bus as can_bus
 from . import file_tail_reader as file_tail_reader
+from . import module_stream as module_stream
 from . import rtt as rtt
 from . import serial_time_syncer as serial_time_syncer
 from . import tcp_client as tcp_client
@@ -31,6 +32,7 @@ __all__ = [
     "binary_file_reader",
     "can_bus",
     "file_tail_reader",
+    "module_stream",
     "rtt",
     "serial_time_syncer",
     "tcp_client",
