@@ -37,8 +37,11 @@ def nb_initialize_new_modules(
     backward past its first message, then scrubbed forward again, would get silently
     repainted here with no accompanying signal - leaving the view showing a stale "---".
     """
+    # The id registry grows on reader threads, the tracker's snapshot only on its next tick, so
+    # n_mods can run ahead of the snapshot arrays; an unchecked read past them crashed the UI.
+    n_known = min(n_mods, len(sequences), len(current_buffers) // max_msg_bytes)
     count = 0
-    for mod_id in range(n_mods):
+    for mod_id in range(n_known):
         if is_visible[mod_id]:
             continue
 
@@ -93,8 +96,13 @@ def nb_update_visible_state(
     n_visible = len(visible_mod_ids)
     needs_update = np.zeros(n_visible, dtype=np.bool_)
 
+    # A visible row can belong to a module registered after the snapshot was built.
+    n_known = min(len(current_seqs), len(current_buffers) // max_msg_bytes)
+
     for i in range(n_visible):
         mod_id = visible_mod_ids[i]
+        if mod_id >= n_known:
+            continue
         c_seq = current_seqs[mod_id]
         p_seq = painted_seqs[mod_id]
 

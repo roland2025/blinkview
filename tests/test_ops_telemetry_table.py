@@ -148,6 +148,47 @@ def test_initialize_new_modules_skips_already_visible_modules():
     assert painted_seqs[0] == 0  # untouched
 
 
+def test_initialize_new_modules_stops_at_snapshot_size():
+    """The id registry can hold more modules than the tracker's snapshot until its next tick
+    (ADB logcat registers tags continuously); the kernel must not read past the snapshot."""
+    n_ui = 4
+    n_snap = 2
+    sequences = np.array([5, 6], dtype=np.int64)
+    painted_seqs = np.zeros(n_ui, dtype=np.int64)
+    arrival_times = np.zeros(n_ui)
+    change_times = np.zeros(n_ui)
+    current_levels = np.zeros(n_snap, dtype=np.uint8)
+    painted_levels = np.zeros(n_ui, dtype=np.uint8)
+    current_lengths = np.array([1, 1], dtype=np.int64)
+    painted_lengths = np.zeros(n_ui, dtype=np.int64)
+    current_buffers = _buffer(n_snap, {0: "a", 1: "b"})
+    painted_buffers = _buffer(n_ui)
+    newly_active_ids = np.zeros(n_ui, dtype=np.int64)
+    is_visible = np.zeros(n_ui, dtype=np.bool_)
+
+    count = nb_initialize_new_modules(
+        n_ui,
+        sequences,
+        painted_seqs,
+        arrival_times,
+        change_times,
+        current_levels,
+        painted_levels,
+        current_lengths,
+        painted_lengths,
+        current_buffers,
+        painted_buffers,
+        now=1.0,
+        max_msg_bytes=MAX_MSG_BYTES,
+        newly_active_ids=newly_active_ids,
+        is_visible=is_visible,
+    )
+
+    assert count == 2
+    assert list(newly_active_ids[:2]) == [0, 1]
+    assert list(painted_seqs) == [5, 6, 0, 0]
+
+
 # ---------------------------------------------------------------------------
 # nb_update_visible_state
 # ---------------------------------------------------------------------------
@@ -266,3 +307,27 @@ def test_update_visible_state_same_sequence_settles_after_fade_and_before_stale(
     )
 
     assert not needs_update[0]  # long past fade, not yet near stale_limit
+
+
+def test_update_visible_state_skips_rows_beyond_snapshot():
+    """A visible row can belong to a module registered after the snapshot was built."""
+    s = _visible_state(1)
+    s["current_seqs"][0] = 3
+    s["current_lengths"][0] = 1
+    s["current_buffers"] = _buffer(1, {0: "x"})
+    for key in ("painted_seqs", "painted_levels", "arrival_times", "change_times", "painted_lengths"):
+        s[key] = np.zeros(3, dtype=s[key].dtype)
+    s["painted_buffers"] = _buffer(3)
+
+    needs_update = nb_update_visible_state(
+        visible_mod_ids=np.array([0, 2], dtype=np.int64),
+        now=10.0,
+        fade_dur=1.0,
+        stale_limit=5.0,
+        buffer_time=0.5,
+        max_msg_bytes=MAX_MSG_BYTES,
+        **s,
+    )
+
+    assert list(needs_update) == [True, False]
+    assert list(s["painted_seqs"]) == [3, 0, 0]
