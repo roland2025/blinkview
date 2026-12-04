@@ -117,13 +117,17 @@ class LogFilter:
         """Flattens text_filter_text into the flat arrays/masks the Numba filter kernels expect,
         caching the result until the text changes or the device/module registries grow (a newly
         registered device/module needs a chance to be re-checked against the current query)."""
-        cache_key = (self.text_filter_text, len(self.registry.devices), len(self.registry.modules))
+        # From the registry's lists, not its dicts: this runs on the UI thread while a pipeline
+        # thread registers modules, and iterating a growing dict raises (seen on a live phone). The
+        # key counts the same lists: the dicts are filled first, so a key counting them could mark
+        # a module as baked that the list didn't hold yet, and the cache would keep missing it.
+        device_list = self.registry.get_all_devices()
+        module_list = self.registry.get_all_modules()
+        cache_key = (self.text_filter_text, len(device_list), len(module_list))
         if self._text_baked_key != cache_key or self._text_baked_arrays is None:
             self._text_baked_key = cache_key
-            # From the registry's lists, not its dicts: this runs on the UI thread while a pipeline
-            # thread registers modules, and iterating a growing dict raises (seen on a live phone)
-            devices = {device.id: device for device in self.registry.get_all_devices()}
-            modules = {module.id: module for module in self.registry.get_all_modules()}
+            devices = {device.id: device for device in device_list}
+            modules = {module.id: module for module in module_list}
             self._text_baked_arrays = build_text_search_arrays(self.text_filter_text, devices, modules)
         return self._text_baked_arrays
 

@@ -162,3 +162,21 @@ def test_bake_text_search_does_not_iterate_the_registry_dicts(log_filter):
 )
 def test_is_kv_query_ready(text, expected):
     assert LogFilter.is_kv_query_ready(text) is expected
+
+
+def test_bake_text_search_picks_up_a_module_still_being_listed(log_filter):
+    """register_new_modules fills registry.modules before appending to module_list. A bake in
+    between must not cache a key that already counts the module, or the module never matches."""
+    registry = log_filter.registry
+    log_filter.set_text_filter("banner")
+    device = registry.get_device("esp32")
+    banner = device.get_module("banner")
+
+    registry.module_list.remove(banner)  # in the dict, not yet in the list
+    try:
+        log_filter.bake_text_search()
+    finally:
+        registry.module_list.append(banner)
+
+    baked = log_filter.bake_text_search()
+    assert banner.id < len(baked.mod_mask) and baked.mod_mask[banner.id]
