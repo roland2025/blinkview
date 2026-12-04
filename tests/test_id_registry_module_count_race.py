@@ -199,3 +199,23 @@ def test_rename_device_warns_outside_the_registry_lock(monkeypatch):
 
     assert lock_free_while_warning == [True]
     assert reg.device_lookup["first"] is first
+
+
+def test_set_module_essential_waits_for_a_registration(full_registry):
+    """A registration growing the arrays copies _essential_array and swaps in the copy; a flag written
+    to the old array in between would be lost."""
+    reg, dev = full_registry
+    module = dev.get_module("m1")
+    written = threading.Event()
+
+    def set_not_essential():
+        reg.set_module_essential(module.id, False)
+        written.set()
+
+    with reg._lock:
+        writer = threading.Thread(target=set_not_essential, daemon=True)
+        writer.start()
+        assert not written.wait(0.2)
+
+    assert written.wait(HOLD_TIMEOUT_S)
+    assert not reg._essential_array[module.id]

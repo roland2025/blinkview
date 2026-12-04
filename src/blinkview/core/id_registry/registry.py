@@ -379,7 +379,10 @@ class IDRegistry:
                 dev.logger = recreate(dev.logger)
 
     def set_module_essential(self, mod_id: int, is_essential: bool):
-        self._essential_array[mod_id] = is_essential
+        # Under the lock: register_new_modules copies the array into a bigger one and swaps it in, and
+        # a write to the old array in between is lost.
+        with self._lock:
+            self._essential_array[mod_id] = is_essential
 
     def dump_discovery_log(self) -> List[list]:
         """JSON-serializable form of discovery_log - see its own docstring in __init__. Each
