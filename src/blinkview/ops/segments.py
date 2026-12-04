@@ -213,9 +213,13 @@ def nb_segment_filter_reversed(
 
     match_count = 0
 
-    # 2. Scan BACKWARDS from the newest valid log
+    # A module registered after the mask was baked has no slot: hide its rows until the next
+    # scan rebakes the mask, rather than read past the mask's end.
+    mask_len = len(effective_mask)
+
+    # Scan BACKWARDS from the newest valid log
     for i in range(loop_end - 1, loop_start - 1, -1):
-        level_ok = levels[i] >= effective_mask[modules[i]]
+        level_ok = modules[i] < mask_len and levels[i] >= effective_mask[modules[i]]
         kv_ok = kv.num_conditions == 0 or nb_row_matches_kv_conditions(
             segment.buffer,
             segment.offsets[i],
@@ -407,11 +411,13 @@ def nb_filter_segment(
     if loop_start >= loop_end:
         return 0
 
+    # A module newer than the mask is hidden, as in nb_segment_filter_reversed.
+    mask_len = len(effective_mask)
+
     match_count = 0
     for i in range(loop_start, loop_end):
-        # The ultimate O(1) check:
         # Is the log level >= the threshold baked for this module?
-        level_ok = levels[i] >= effective_mask[modules[i]]
+        level_ok = modules[i] < mask_len and levels[i] >= effective_mask[modules[i]]
         kv_ok = kv.num_conditions == 0 or nb_row_matches_kv_conditions(
             segment.buffer,
             segment.offsets[i],

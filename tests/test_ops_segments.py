@@ -29,6 +29,7 @@ from blinkview.ops.segments import (
     segment_filter_reversed,
 )
 from blinkview.ops.text_filter import EMPTY_TEXT_SEARCH, build_text_search_arrays
+from blinkview.utils.log_level import LogLevel
 from tests.fakes.log_bundle import make_log_bundle
 
 
@@ -680,6 +681,100 @@ def test_nb_copy_batch_to_segment_assigns_sequential_ids_after_start_seq():
     nb_copy_batch_to_segment(segment, batch, 0, start_seq_id=100)
 
     assert list(segment.sequences[:3]) == [101, 102, 103]
+
+
+# ---------------------------------------------------------------------------
+# nb_segment_filter_reversed / nb_filter_segment: a module newer than the effective mask
+# ---------------------------------------------------------------------------
+
+
+def _mask_shorter_than_its_backing():
+    """A 2-module mask (INFO threshold) viewed out of a wider array whose slot past the end
+    allows everything, so an unchecked effective_mask[modules[i]] reads a known value instead of
+    heap garbage and lets the row through."""
+    backing = np.zeros(8, dtype=dtypes.LEVEL_TYPE)
+    backing[:2] = LogLevel.INFO.value
+    return backing[:2]
+
+
+def _bundle_with_module_newer_than_mask():
+    # Module 2 was registered after the 2-entry mask was baked.
+    return make_bundle(
+        timestamps=[1, 2, 3],
+        rx_timestamps=[1, 2, 3],
+        devices=[0] * 3,
+        levels=[LogLevel.INFO.value, LogLevel.DEBUG.value, LogLevel.INFO.value],
+        modules=[0, 2, 1],
+        sequences=[1, 2, 3],
+        messages=["known a", "new module", "known b"],
+    )
+
+
+def test_segment_filter_reversed_hides_module_past_effective_mask():
+    effective_mask = _mask_shorter_than_its_backing()
+    indices = np.zeros(3, dtype=np.int64)
+
+    match_count = nb_segment_filter_reversed(
+        _bundle_with_module_newer_than_mask(),
+        effective_mask=effective_mask,
+        out_indices=indices,
+        max_matches=3,
+        start_seq=dtypes.SEQ_NONE,
+        end_seq=dtypes.SEQ_NONE,
+        start_ts=dtypes.TS_UNSPECIFIED,
+        end_ts=dtypes.TS_UNSPECIFIED,
+        kv=EMPTY_KV_CONDITIONS,
+        kv_field_delim=CHAR_SPACE,
+        kv_kv_delim=CHAR_EQUALS,
+        text=EMPTY_TEXT_SEARCH,
+        proc=EMPTY_PROC_FILTER,
+    )
+
+    assert list(indices[:match_count]) == [0, 2]
+
+
+def test_filter_segment_hides_module_past_effective_mask():
+    effective_mask = _mask_shorter_than_its_backing()
+    indices = np.zeros(3, dtype=np.int64)
+
+    match_count = nb_filter_segment(
+        _bundle_with_module_newer_than_mask(),
+        effective_mask=effective_mask,
+        out_indices=indices,
+        max_matches=3,
+        start_seq=dtypes.SEQ_NONE,
+        start_ts=dtypes.TS_UNSPECIFIED,
+        end_ts=dtypes.TS_UNSPECIFIED,
+        kv=EMPTY_KV_CONDITIONS,
+        kv_field_delim=CHAR_SPACE,
+        kv_kv_delim=CHAR_EQUALS,
+        text=EMPTY_TEXT_SEARCH,
+        proc=EMPTY_PROC_FILTER,
+    )
+
+    assert list(indices[:match_count]) == [0, 2]
+
+
+def test_segment_filter_hides_module_past_empty_mask():
+    """A mask baked before any module was registered (mod_count 0) indexes nothing at all."""
+    effective_mask = np.zeros(0, dtype=dtypes.LEVEL_TYPE)
+    indices = np.zeros(3, dtype=np.int64)
+
+    match_count = segment_filter(
+        _bundle_with_module_newer_than_mask(),
+        effective_mask=effective_mask,
+        out_indices=indices,
+        max_matches=3,
+    )
+    assert match_count == 0
+
+    match_count = segment_filter_reversed(
+        _bundle_with_module_newer_than_mask(),
+        effective_mask=effective_mask,
+        out_indices=indices,
+        max_matches=3,
+    )
+    assert match_count == 0
 
 
 # ---------------------------------------------------------------------------

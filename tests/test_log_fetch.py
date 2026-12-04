@@ -183,6 +183,85 @@ class TestScanTail:
         assert consumer.all_seqs == [2]
 
 
+class _ModuleArrivesMidScanPool(FakeLogPool):
+    """Registers a new module and lands its rows in the newest segment when the scan takes its
+    snapshot, i.e. after the scanner baked its effective mask: what a concurrent ingest does when
+    a scan runs longer than the reorder delay."""
+
+    def __init__(self, id_registry, device, known_module):
+        super().__init__(latest_seq=0)
+        self.id_registry = id_registry
+        self.device = device
+        self.known_module = known_module
+        self.new_module = None
+
+    def _land_new_module(self):
+        if self.new_module is not None:
+            return
+        # Enough new modules that the newest id lands well past the baked mask's end.
+        for i in range(64):
+            self.new_module = self.device.get_module(f"late{i}")
+        bundle = make_bundle(
+            timestamps=[1, 2, 3],
+            devices=[self.device.id] * 3,
+            levels=[LogLevel.INFO.value] * 3,
+            modules=[self.known_module.id, self.new_module.id, self.known_module.id],
+            sequences=[1, 2, 3],
+            messages=["known a", "late module", "known b"],
+        )
+        self._segments = [FakeSegment(bundle)]
+        self._latest_seq = 3
+
+    def get_reversed_snapshot_since(self, last_known_seq):
+        self._land_new_module()
+        return super().get_reversed_snapshot_since(last_known_seq)
+
+    def get_reversed_snapshot(self):
+        self._land_new_module()
+        return super().get_reversed_snapshot()
+
+    def get_snapshot(self):
+        self._land_new_module()
+        return super().get_snapshot()
+
+
+class TestModuleNewerThanMask:
+    """A module registered after ensure_effective_mask has no slot in the mask. Its rows must be
+    hidden (the next scan rebakes the mask and shows them), not read past the mask's end."""
+
+    def _setup(self, id_registry, log_filter):
+        device, module = esp32_wifi(id_registry)
+        pool = _ModuleArrivesMidScanPool(id_registry, device, module)
+        scanner = make_scanner(id_registry, pool, log_filter)
+        return scanner, pool
+
+    def test_scan_tail_hides_then_next_scan_shows(self, id_registry, log_filter):
+        scanner, pool = self._setup(id_registry, log_filter)
+
+        consumer = RecordingConsumer()
+        scanner.scan_tail(start_seq=SEQ_NONE, max_rows=10, consume=consumer)
+        assert pool.new_module.id >= len(scanner.effective_mask)
+        assert consumer.all_seqs == [1, 3]
+
+        consumer = RecordingConsumer()
+        scanner.scan_tail(start_seq=SEQ_NONE, max_rows=10, consume=consumer)
+        assert consumer.all_seqs == [1, 2, 3]
+
+    def test_scan_history_window_hides_module_past_mask(self, id_registry, log_filter):
+        scanner, pool = self._setup(id_registry, log_filter)
+
+        before = RecordingConsumer()
+        after = RecordingConsumer()
+        result = scanner.scan_history_window(
+            anchor_seq=3, before_cap=10, after_cap=10, consume_before=before, consume_after=after
+        )
+
+        assert pool.new_module.id >= len(scanner.effective_mask)
+        assert result.before_count == 1
+        assert before.all_seqs == [1]
+        assert after.all_seqs == [3]
+
+
 class TestScanHistoryWindow:
     def _make_scanner(self, id_registry, log_filter, count=20):
         device, module = esp32_wifi(id_registry)
