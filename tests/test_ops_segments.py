@@ -424,6 +424,7 @@ def test_filter_segment_forward_ascending_matches_from_start_seq():
         out_indices=indices,
         max_matches=5,
         start_seq=2,
+        end_seq=dtypes.SEQ_NONE,
         start_ts=dtypes.TS_UNSPECIFIED,
         end_ts=dtypes.TS_UNSPECIFIED,
         kv=EMPTY_KV_CONDITIONS,
@@ -435,6 +436,24 @@ def test_filter_segment_forward_ascending_matches_from_start_seq():
 
     assert match_count == 3
     assert list(indices[:match_count]) == [2, 3, 4]
+
+
+def test_filter_segment_end_seq_is_inclusive_upper_bound():
+    bundle = make_bundle(
+        timestamps=[1, 2, 3, 4, 5],
+        rx_timestamps=[1, 2, 3, 4, 5],
+        devices=[0] * 5,
+        levels=[0] * 5,
+        modules=[0] * 5,
+        sequences=[1, 2, 3, 4, 5],
+        messages=["a", "b", "c", "d", "e"],
+    )
+    effective_mask = np.zeros(1, dtype=dtypes.LEVEL_TYPE)
+    indices = np.zeros(5, dtype=np.int64)
+
+    match_count = segment_filter(bundle, effective_mask, indices, max_matches=5, start_seq=1, end_seq=4)
+
+    assert list(indices[:match_count]) == [1, 2, 3]
 
 
 def test_nb_segment_filter_reversed_end_ts_is_inclusive_upper_bound():
@@ -500,6 +519,7 @@ def test_filter_segment_forward_start_ts_is_inclusive_lower_bound():
         out_indices=indices,
         max_matches=5,
         start_seq=dtypes.SEQ_NONE,
+        end_seq=dtypes.SEQ_NONE,
         start_ts=30,
         end_ts=dtypes.TS_UNSPECIFIED,
         kv=EMPTY_KV_CONDITIONS,
@@ -743,6 +763,7 @@ def test_filter_segment_hides_module_past_effective_mask():
         out_indices=indices,
         max_matches=3,
         start_seq=dtypes.SEQ_NONE,
+        end_seq=dtypes.SEQ_NONE,
         start_ts=dtypes.TS_UNSPECIFIED,
         end_ts=dtypes.TS_UNSPECIFIED,
         kv=EMPTY_KV_CONDITIONS,
@@ -903,6 +924,7 @@ def test_filter_segment_forward_end_ts_bounds_upper_range():
         out_indices=indices,
         max_matches=5,
         start_seq=dtypes.SEQ_NONE,
+        end_seq=dtypes.SEQ_NONE,
         start_ts=dtypes.TS_UNSPECIFIED,
         end_ts=30,
         kv=EMPTY_KV_CONDITIONS,
@@ -935,6 +957,7 @@ def test_filter_segment_forward_empty_range_returns_zero():
         out_indices=indices,
         max_matches=3,
         start_seq=dtypes.SEQ_NONE,
+        end_seq=dtypes.SEQ_NONE,
         start_ts=100,  # excludes every row
         end_ts=dtypes.TS_UNSPECIFIED,
         kv=EMPTY_KV_CONDITIONS,
@@ -966,6 +989,7 @@ def test_filter_segment_forward_respects_max_matches_cutoff():
         out_indices=indices,
         max_matches=2,
         start_seq=dtypes.SEQ_NONE,
+        end_seq=dtypes.SEQ_NONE,
         start_ts=dtypes.TS_UNSPECIFIED,
         end_ts=dtypes.TS_UNSPECIFIED,
         kv=EMPTY_KV_CONDITIONS,
@@ -1045,6 +1069,7 @@ def test_filter_segment_respects_kv_conditions():
         out_indices=indices,
         max_matches=2,
         start_seq=dtypes.SEQ_NONE,
+        end_seq=dtypes.SEQ_NONE,
         start_ts=dtypes.TS_UNSPECIFIED,
         end_ts=dtypes.TS_UNSPECIFIED,
         kv=kv,
@@ -1078,6 +1103,7 @@ def test_filter_segment_respects_text_needle_in_message_body():
         out_indices=indices,
         max_matches=2,
         start_seq=dtypes.SEQ_NONE,
+        end_seq=dtypes.SEQ_NONE,
         start_ts=dtypes.TS_UNSPECIFIED,
         end_ts=dtypes.TS_UNSPECIFIED,
         kv=EMPTY_KV_CONDITIONS,
@@ -1124,6 +1150,7 @@ def test_filter_segment_text_matches_via_module_name_mask_even_without_body_hit(
         out_indices=indices,
         max_matches=2,
         start_seq=dtypes.SEQ_NONE,
+        end_seq=dtypes.SEQ_NONE,
         start_ts=dtypes.TS_UNSPECIFIED,
         end_ts=dtypes.TS_UNSPECIFIED,
         kv=EMPTY_KV_CONDITIONS,

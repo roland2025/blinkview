@@ -343,6 +343,7 @@ def segment_filter(
     out_indices,
     max_matches,
     start_seq=SEQ_NONE,
+    end_seq=SEQ_NONE,
     start_ts=TS_UNSPECIFIED,
     end_ts=TS_UNSPECIFIED,
     kv=EMPTY_KV_CONDITIONS,  # KvConditionArrays
@@ -357,6 +358,7 @@ def segment_filter(
         out_indices,
         max_matches,
         SEQ_TYPE(start_seq),
+        SEQ_TYPE(end_seq),
         TS_TYPE(start_ts),
         TS_TYPE(end_ts),
         kv,
@@ -374,6 +376,7 @@ def nb_filter_segment(
     out_indices,
     max_matches,
     start_seq,
+    end_seq,
     start_ts,
     end_ts,
     kv,
@@ -397,6 +400,13 @@ def nb_filter_segment(
         idx = nb_fast_find_first_gt(seqs, count, start_seq)
         if idx > loop_start:
             loop_start = idx
+
+    # Inclusive upper bound, as in nb_segment_filter_reversed: a scan bounded by the sequence its
+    # mask was baked for must not evaluate newer rows.
+    if end_seq != SEQ_NONE:
+        idx = nb_fast_find_first_gt(seqs, count, end_seq)
+        if idx < loop_end:
+            loop_end = idx
 
     if start_ts != TS_UNSPECIFIED:
         idx = nb_fast_find_first_ge(timestamps, count, start_ts)

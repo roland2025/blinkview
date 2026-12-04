@@ -188,12 +188,15 @@ class _ModuleArrivesMidScanPool(FakeLogPool):
     baked its effective mask, a new module registers and two more rows land: what a concurrent
     ingest does when a scan runs longer than the reorder delay."""
 
-    def __init__(self, id_registry, device, known_module):
+    def __init__(self, id_registry, device, known_module, mid_append=False):
         super().__init__(latest_seq=1, segments=[FakeSegment(self._bundle(device, [known_module.id]))])
         self.id_registry = id_registry
         self.device = device
         self.known_module = known_module
         self.new_module = None
+        # Caught mid-append: the rows are in the segment, but its cached last sequence and the
+        # pool's latest sequence still describe the one-row segment.
+        self.mid_append = mid_append
 
     @staticmethod
     def _bundle(device, modules):
@@ -214,7 +217,16 @@ class _ModuleArrivesMidScanPool(FakeLogPool):
         for i in range(64):
             self.new_module = self.device.get_module(f"late{i}")
         modules = [self.known_module.id, self.new_module.id, self.known_module.id]
-        self._segments = [FakeSegment(self._bundle(self.device, modules))]
+        segment = FakeSegment(self._bundle(self.device, modules))
+        if self.mid_append:
+            segment.last_sequence_id = 1
+        else:
+            self._latest_seq = 3
+        self._segments = [segment]
+
+    def finish_append(self):
+        for segment in self._segments:
+            segment.last_sequence_id = int(segment.bundle.sequences[segment.size - 1])
         self._latest_seq = 3
 
     def get_reversed_snapshot_since(self, last_known_seq):
@@ -235,9 +247,9 @@ class TestModuleNewerThanMask:
     newest row stored before the bake, so it neither reads past the mask's end nor hides rows a
     caller's watermark then moves past for good."""
 
-    def _setup(self, id_registry, log_filter):
+    def _setup(self, id_registry, log_filter, mid_append=False):
         device, module = esp32_wifi(id_registry)
-        pool = _ModuleArrivesMidScanPool(id_registry, device, module)
+        pool = _ModuleArrivesMidScanPool(id_registry, device, module, mid_append)
         scanner = make_scanner(id_registry, pool, log_filter)
         return scanner, pool
 
@@ -254,8 +266,9 @@ class TestModuleNewerThanMask:
         scanner.scan_tail(start_seq=result.highest_seq_seen, max_rows=10, consume=second)
         assert second.all_seqs == [2, 3]
 
-    def test_history_paging_forward_delivers_every_row_once(self, id_registry, log_filter):
-        scanner, pool = self._setup(id_registry, log_filter)
+    @pytest.mark.parametrize("mid_append", [False, True], ids=["appended", "mid_append"])
+    def test_history_paging_forward_delivers_every_row_once(self, id_registry, log_filter, mid_append):
+        scanner, pool = self._setup(id_registry, log_filter, mid_append)
 
         after = RecordingConsumer()
         result = scanner.scan_history_window(
@@ -264,6 +277,8 @@ class TestModuleNewerThanMask:
         assert pool.new_module.id >= len(scanner.effective_mask)
         assert after.all_seqs == [1]
         assert result.newest_seq == 1
+
+        pool.finish_append()
 
         after = RecordingConsumer()
         scanner.scan_history_window(

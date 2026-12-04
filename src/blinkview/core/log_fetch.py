@@ -378,12 +378,12 @@ class LogSegmentScanner:
 
         if has_seq_anchor:
             # start_seq is an exclusive lower bound
-            after_kwargs = {"start_seq": max(anchor_seq - 1, floor_seq)}
+            after_kwargs = {"start_seq": max(anchor_seq - 1, floor_seq), "end_seq": end_seq}
         elif has_ts_anchor:
             # start_ts is an inclusive lower bound - no -1
-            after_kwargs = {"start_ts": anchor_ts, "start_seq": floor_seq}
+            after_kwargs = {"start_ts": anchor_ts, "start_seq": floor_seq, "end_seq": end_seq}
         else:
-            after_kwargs = {"start_seq": floor_seq}
+            after_kwargs = {"start_seq": floor_seq, "end_seq": end_seq}
 
         with log_pool.get_snapshot() as segments, log_pool.acquire_indices_buffer() as indices:
             for segment in segments:
@@ -401,7 +401,9 @@ class LogSegmentScanner:
                     continue
                 if has_ts_anchor and segment.end_ts < anchor_ts:
                     continue
-                # Oldest-to-newest: past the bound, so is every later segment.
+                # Oldest-to-newest: past the bound, so is every later segment. A segment's cached
+                # first sequence can lag its rows (SEQ_NONE right after a rotation); the kernel's
+                # end_seq still bounds it.
                 if segment.first_sequence_id > end_seq:
                     break
 
@@ -415,12 +417,6 @@ class LogSegmentScanner:
                     proc=proc,
                     **after_kwargs,
                 )
-                # segment_filter has no end_seq: drop matches past the bound here. Only the
-                # segment holding the newest rows can have any.
-                if match_count > 0 and segment.last_sequence_id > end_seq:
-                    matched_seqs = segment.bundle.sequences[indices.array[:match_count]]
-                    match_count = int(np.searchsorted(matched_seqs, end_seq, side="right"))
-
                 if match_count > 0:
                     consume_after(segment, indices.array, match_count)
                     newest_seq = int(segment.bundle.sequences[indices.array[match_count - 1]])
