@@ -453,3 +453,52 @@ def test_warmup_smoke():
     helper = FakeWarmupHelper()
     LogSegmentScanner.warmup(helper)
     LogTextFetcher.warmup(helper)
+
+
+class TestEffectiveMaskRegistrationRace:
+    """ensure_effective_mask sizes the mask from module_count() and then reads id lists and the
+    sidebar mask, which can already cover a module registered in between."""
+
+    def test_device_tab_skips_a_module_registered_while_its_ids_are_read(self, id_registry, monkeypatch):
+        device, module = esp32_wifi(id_registry)
+        log_filter = LogFilter(id_registry, allowed_device=device, log_level=LogLevel.ALL.name_conf)
+        scanner = make_scanner(id_registry, FakeLogPool(), log_filter)
+        original = type(device).get_all_module_ids
+        late = []
+
+        def register_first(self):
+            # The device registers in its own table before the registry publishes the count.
+            if not late:
+                late.append(self.get_module("late"))
+            return original(self)
+
+        monkeypatch.setattr(type(device), "get_all_module_ids", register_first)
+        count = scanner.ensure_effective_mask()
+
+        assert late[0].id >= count
+        assert len(scanner.effective_mask) == count
+        assert scanner.effective_mask[module.id] == LogLevel.ALL.value
+
+    def test_sidebar_mask_shorter_than_the_module_count_is_padded(self, id_registry):
+        device, module = esp32_wifi(id_registry)
+        hidden = device.get_module("hidden")
+        hidden.set_essential(False)
+        synced = module.id + 1  # the sidebar has synced up to and including `module`
+        sidebar = np.full(synced, LogLevel.ALL.value, dtype=np.uint8)
+        sidebar[module.id] = LogLevel.WARN.value
+        log_filter = LogFilter(id_registry, allowed_device=device, log_level=LogLevel.ALL.name_conf)
+        scanner = LogSegmentScanner(
+            id_registry,
+            lambda: FakeLogPool(),
+            log_filter,
+            get_sidebar_filter=lambda: (True, sidebar),
+            get_show_hidden=lambda: False,
+        )
+
+        count = scanner.ensure_effective_mask()
+
+        assert hidden.id >= synced
+        assert len(scanner.effective_mask) == count
+        assert scanner.effective_mask[module.id] == LogLevel.WARN.value
+        # Not in the sidebar yet: what the tab shows without one (non-essential, Show Hidden off).
+        assert scanner.effective_mask[hidden.id] == LogLevel.OFF.value

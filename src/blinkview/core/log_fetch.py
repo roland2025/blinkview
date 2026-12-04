@@ -146,6 +146,11 @@ class LogSegmentScanner:
                 # Global 'All Logs' view
                 t_list = None
 
+            if t_list is not None:
+                # Both lists can already hold a module registered after mod_count was read (a device
+                # registers in its own table before the registry publishes the count); the mask has
+                # no slot for it until the next bake.
+                t_list = t_list[t_list < mod_count]
             self._filter_cache = t_list
 
         # --- Bake Effective Mask (ONLY IF INVALID) ---
@@ -155,7 +160,13 @@ class LogSegmentScanner:
 
             if filter_enabled:
                 # Path 1: Surgical Mode
-                mask_to_use = sidebar_mask[:mod_count] if len(sidebar_mask) >= mod_count else sidebar_mask
+                if len(sidebar_mask) >= mod_count:
+                    mask_to_use = sidebar_mask[:mod_count]
+                else:
+                    # The sidebar hasn't synced the newest modules yet: they get what this tab shows
+                    # without a sidebar until it does.
+                    mask_to_use = self._tab_fallback_mask(mod_count, global_threshold)
+                    mask_to_use[: len(sidebar_mask)] = sidebar_mask
                 raw_effective = np.maximum(mask_to_use, global_threshold)
                 if self._filter_cache is not None:
                     self._effective_mask = np.full(mod_count, LogLevel.OFF.value, dtype=dtypes.LEVEL_TYPE)
@@ -164,17 +175,7 @@ class LogSegmentScanner:
                     self._effective_mask = raw_effective
             else:
                 # Path 2: Tab Fallback Mode
-                show_hidden = self.get_show_hidden()
-
-                if show_hidden:
-                    # Show everything up to the global threshold
-                    self._effective_mask = np.full(mod_count, global_threshold, dtype=dtypes.LEVEL_TYPE)
-                else:
-                    essential_mask = reg._essential_array[:mod_count]
-                    # Apply threshold only to essential modules
-                    self._effective_mask = np.where(essential_mask, global_threshold, LogLevel.OFF.value).astype(
-                        dtypes.LEVEL_TYPE
-                    )
+                self._effective_mask = self._tab_fallback_mask(mod_count, global_threshold)
 
                 if self._filter_cache is not None:
                     # Constrain to the tab's allowed cache
@@ -183,6 +184,14 @@ class LogSegmentScanner:
                     self._effective_mask = mask
 
         return mod_count
+
+    def _tab_fallback_mask(self, mod_count: int, global_threshold) -> np.ndarray:
+        """Per-module thresholds without a filter sidebar: the global level for every module with
+        Show Hidden, otherwise for essential modules only."""
+        if self.get_show_hidden():
+            return np.full(mod_count, global_threshold, dtype=dtypes.LEVEL_TYPE)
+        essential_mask = self.id_registry._essential_array[:mod_count]
+        return np.where(essential_mask, global_threshold, LogLevel.OFF.value).astype(dtypes.LEVEL_TYPE)
 
     def _seq_bound_for_mask(self, log_pool) -> int:
         """Bakes the effective mask and returns the newest sequence a scan may evaluate with it.
