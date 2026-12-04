@@ -4,10 +4,14 @@
 #
 # Copyright (c) 2026 Roland Uuesoo
 
+import threading
+import time
+
 import numpy as np
 import pytest
 
 from blinkview.core import dtypes
+import blinkview.core.id_registry.tables as tables_mod
 from blinkview.core.id_registry.tables import IndexedStringTable
 
 
@@ -127,6 +131,29 @@ class TestBundle:
         off1, len1 = int(bundle.offsets[1]), int(bundle.lens[1])
         assert bundle.buffer[off0 : off0 + len0].tobytes() == b"a"
         assert bundle.buffer[off1 : off1 + len1].tobytes() == b"bb"
+
+    def test_a_name_registered_while_the_bundle_is_built_is_not_cached_away(self, monkeypatch):
+        """A registration landing between bundle()'s argument reads and its cache store would
+        leave a cached bundle with the old count until the next registration."""
+        table = IndexedStringTable(initial_capacity=4, use_hashes=False)
+        table.register_name(0, "a")
+        real_params = tables_mod.StringTableParams
+
+        def params_while_another_thread_registers(*args):
+            registrar = threading.Thread(target=table.register_name, args=(1, "b"))
+            registrar.start()
+            registrar.join(timeout=0.2)
+            return real_params(*args)
+
+        monkeypatch.setattr(tables_mod, "StringTableParams", params_while_another_thread_registers)
+        table.bundle()
+        monkeypatch.setattr(tables_mod, "StringTableParams", real_params)
+
+        deadline = time.monotonic() + 5
+        while table.count < 2 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert table.count == 2
+        assert table.bundle().count == 2
 
     def test_use_hashes_false_yields_empty_hash_index(self):
         table = IndexedStringTable(initial_capacity=4, use_hashes=False)

@@ -399,7 +399,7 @@ class LatestModuleValueTracker:
             # A row exists only after its module registered, so a skipped id still past the count
             # re-read now never registered here (a replayed session mounted without its
             # id_registry.json); holding the mark for it would rescan from that row every tick.
-            if lowest_skipped_seq and min_skipped_id >= self._module_table.bundle().count:
+            if lowest_skipped_seq and min_skipped_id >= self._module_table.count:
                 lowest_skipped_seq = 0
 
             # 5. Finalize State

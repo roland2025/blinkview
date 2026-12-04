@@ -4,6 +4,7 @@
 #
 # Copyright (c) 2026 Roland Uuesoo
 
+from threading import Lock
 from typing import TYPE_CHECKING, Any, Optional
 
 import numpy as np
@@ -33,6 +34,7 @@ class IndexedStringTable:
         "count",
         "_bundle",
         "use_hashes",
+        "_lock",
     )
 
     def __init__(
@@ -69,6 +71,9 @@ class IndexedStringTable:
         self.cursor = 0
         self.count = 0
         self._bundle = None
+        # Held by register_name and a bundle() rebuild: a bundle built while a name registers would
+        # be cached with the old count and arrays until the next registration.
+        self._lock = Lock()
 
     def _rebuild_index(self):
         """Called when capacity grows to maintain O(1) lookups."""
@@ -92,77 +97,80 @@ class IndexedStringTable:
         total_space = n_len + 1
         name_array = np.frombuffer(name_bytes, dtype=dtypes.BYTE)
 
-        # 1. Grow Metadata Capacity
-        current_cap = len(self._offsets)
-        if identity_id >= current_cap:
-            new_cap = max(identity_id + 1, current_cap * 2)
-            self._offsets = np.resize(self._offsets, new_cap)
-            self._lens = np.resize(self._lens, new_cap)
-            self._hashes = np.resize(self._hashes, new_cap)
+        with self._lock:
+            # Grow Metadata Capacity
+            current_cap = len(self._offsets)
+            if identity_id >= current_cap:
+                new_cap = max(identity_id + 1, current_cap * 2)
+                self._offsets = np.resize(self._offsets, new_cap)
+                self._lens = np.resize(self._lens, new_cap)
+                self._hashes = np.resize(self._hashes, new_cap)
 
-            self._in_use = np.resize(self._in_use, new_cap)
+                self._in_use = np.resize(self._in_use, new_cap)
 
-            self._in_use[current_cap:] = False
+                self._in_use[current_cap:] = False
 
-            if self._values is not None:
-                self._values = np.resize(self._values, new_cap)
+                if self._values is not None:
+                    self._values = np.resize(self._values, new_cap)
 
-            self._rebuild_index()
+                self._rebuild_index()
+                self._bundle = None
+
+            # Grow Byte Buffer
+            if self.cursor + total_space > len(self._buffer):
+                new_buf_size = max(len(self._buffer) * 2, self.cursor + total_space)
+                self._buffer = np.resize(self._buffer, new_buf_size)
+                self._bundle = None
+
+            if self.use_hashes:
+                self.cursor, self.count = nb_insert_item(
+                    name_array,
+                    identity_id,
+                    self._buffer,
+                    self._offsets,
+                    self._lens,
+                    self._hashes,
+                    self._hash_index,
+                    self.cursor,
+                    self.count,
+                )
+            else:
+                self.cursor, self.count = nb_insert_item_no_index(
+                    name_array,
+                    identity_id,
+                    self._buffer,
+                    self._offsets,
+                    self._lens,
+                    self._hashes,
+                    self.cursor,
+                    self.count,
+                )
+
+            if (v := self._values) is not None and value is not None:
+                v[identity_id] = value
+
+            # Mark this specific ID as active
+            self._in_use[identity_id] = True
+
+            # Reset bundle since data was written
             self._bundle = None
-
-        # 2. Grow Byte Buffer
-        if self.cursor + total_space > len(self._buffer):
-            new_buf_size = max(len(self._buffer) * 2, self.cursor + total_space)
-            self._buffer = np.resize(self._buffer, new_buf_size)
-            self._bundle = None
-
-        if self.use_hashes:
-            self.cursor, self.count = nb_insert_item(
-                name_array,
-                identity_id,
-                self._buffer,
-                self._offsets,
-                self._lens,
-                self._hashes,
-                self._hash_index,
-                self.cursor,
-                self.count,
-            )
-        else:
-            self.cursor, self.count = nb_insert_item_no_index(
-                name_array,
-                identity_id,
-                self._buffer,
-                self._offsets,
-                self._lens,
-                self._hashes,
-                self.cursor,
-                self.count,
-            )
-
-        if (v := self._values) is not None and value is not None:
-            v[identity_id] = value
-
-        # Mark this specific ID as active
-        self._in_use[identity_id] = True
-
-        # Reset bundle since data was written
-        self._bundle = None
 
     def bundle(self) -> StringTableParams:
         if (b := self._bundle) is not None:
             return b
 
-        self._bundle = StringTableParams(
-            self._buffer,
-            self._offsets,
-            self._lens,
-            self._hashes,
-            v if (v := self._values) is not None else EMPTY_ID,
-            self.count,
-            self._hash_index if self.use_hashes else EMPTY_INDEX,
-        )
-        return self._bundle
+        with self._lock:
+            if (b := self._bundle) is None:
+                b = self._bundle = StringTableParams(
+                    self._buffer,
+                    self._offsets,
+                    self._lens,
+                    self._hashes,
+                    v if (v := self._values) is not None else EMPTY_ID,
+                    self.count,
+                    self._hash_index if self.use_hashes else EMPTY_INDEX,
+                )
+            return b
 
     def release(self):
         """Clears references to allow GC to reclaim memory."""
