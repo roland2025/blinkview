@@ -7,6 +7,7 @@
 import numpy as np
 
 from blinkview.core.numba_config import app_njit
+from blinkview.core.types.modules import MODULE_ID_FULL
 from blinkview.core.types.parsing import STATE_COMPLETE, STATE_INCOMPLETE
 from blinkview.ops.buffers import nb_copy_buf, nb_find_byte, nb_find_unprintable
 from blinkview.ops.constants import (
@@ -396,7 +397,7 @@ def nb_parse_adb_tag(buffer, start_cursor, end_cursor, out_b, out_idx, tracker, 
         if squashed_len > 0:
             t_bytes[write_pos + squashed_len] = 0
             mod_id = nb_resolve_module_id_hashed(t_bytes, write_pos, squashed_len, h, s_table, tracker)
-            if mod_id == -1:
+            if mod_id == MODULE_ID_FULL:
                 return -1
             out_b.modules[out_idx] = mod_id
         else:

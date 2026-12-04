@@ -304,6 +304,19 @@ class TestParseAdbTag:
 
         assert out_b.modules[0] == 0
 
+    def test_full_tracker_rejects_frame_instead_of_storing_sentinel(self):
+        msg = "Bluetooth ]"
+        out_b = _out_bundle()
+        tracker = _tracker(capacity=1)
+        table = IndexedStringTable(initial_capacity=4, use_hashes=True).bundle()
+        nb_parse_adb_tag(_buf("Wifi ]"), 0, 6, out_b, 0, tracker, table)
+        out_b.modules[0] = 0
+
+        result = nb_parse_adb_tag(_buf(msg), 0, len(msg), out_b, 0, tracker, table)
+
+        assert result == -1
+        assert out_b.modules[0] == 0
+
     def test_colon_metadata_tag_with_content_after(self):
         msg = "Wifi:5 ]"
         out_b = _out_bundle()
