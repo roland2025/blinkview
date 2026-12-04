@@ -44,7 +44,7 @@ class FakeFilterSidebar:
         def isChecked():
             return True
 
-    def sync_modules(self):
+    def sync_modules(self, module_count=None):
         pass
 
 

@@ -264,9 +264,10 @@ class TempLogFilter(QObject):
         # Emit once after all restorations and inheritances are complete
         self.filter_changed.emit()
 
-    def sync_modules(self):
-        """Instantly aligns the internal NumPy arrays with the global registry count."""
-        self.ensure_capacity(self.registry.module_count())
+    def sync_modules(self, module_count: int | None = None):
+        """Instantly aligns the internal NumPy arrays with the global registry count, or with
+        `module_count` when a caller has already read it."""
+        self.ensure_capacity(self.registry.module_count() if module_count is None else module_count)
 
     def get_filter(self):
         return self.enabled, self.filter_mask

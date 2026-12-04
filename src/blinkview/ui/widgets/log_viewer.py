@@ -361,6 +361,7 @@ QToolButton[filterEnabled="true"] {
             lambda: self.gui_context.registry.central.log_pool,
             self.log_filter,
             get_sidebar_filter=self.filter_sidebar.get_filter,
+            sync_sidebar=self.filter_sidebar.sync_modules,
             get_show_hidden=self.filter_sidebar.action_show_non_essential.isChecked,
             get_pid_history=self._pid_history,
         )

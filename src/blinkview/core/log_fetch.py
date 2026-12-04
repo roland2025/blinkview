@@ -82,8 +82,13 @@ class LogSegmentScanner:
         get_sidebar_filter: Callable[[], tuple],
         get_show_hidden: Callable[[], bool],
         get_pid_history: Optional[Callable[[], object]] = None,
+        sync_sidebar: Optional[Callable[[int], None]] = None,
     ):
         self.id_registry = id_registry
+        # Brings the sidebar up to the module count a bake read before its mask is read. Synced on
+        # its own schedule, the sidebar can lag that count, and the bake is not redone until the
+        # count changes again.
+        self.sync_sidebar = sync_sidebar
         # The registry's IdHistory, for process-name filtering (`process=` and the free-text
         # search, see LogFilter.bake_process_filter). Without it a `process=` condition matches
         # nothing and the search ignores process names.
@@ -155,6 +160,8 @@ class LogSegmentScanner:
 
         # --- Bake Effective Mask (ONLY IF INVALID) ---
         if self._effective_mask is None or len(self._effective_mask) < mod_count:
+            if self.sync_sidebar is not None:
+                self.sync_sidebar(mod_count)
             filter_enabled, sidebar_mask = self.get_sidebar_filter()
             global_threshold = dtypes.LEVEL_TYPE(f.log_level.value)
 
@@ -163,8 +170,8 @@ class LogSegmentScanner:
                 if len(sidebar_mask) >= mod_count:
                     mask_to_use = sidebar_mask[:mod_count]
                 else:
-                    # The sidebar hasn't synced the newest modules yet: they get what this tab shows
-                    # without a sidebar until it does.
+                    # A sidebar without sync_sidebar that hasn't seen the newest modules yet: they
+                    # get what this tab shows without a sidebar until the next bake.
                     mask_to_use = self._tab_fallback_mask(mod_count, global_threshold)
                     mask_to_use[: len(sidebar_mask)] = sidebar_mask
                 raw_effective = np.maximum(mask_to_use, global_threshold)

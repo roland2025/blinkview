@@ -4,6 +4,8 @@
 #
 # Copyright (c) 2026 Roland Uuesoo
 
+from types import SimpleNamespace
+
 import numpy as np
 import pytest
 
@@ -12,6 +14,7 @@ from blinkview.core.dtypes import LEVEL_TYPE, SEQ_NONE
 from blinkview.core.id_registry.registry import IDRegistry
 from blinkview.core.log_fetch import LogSegmentScanner, LogTextFetcher
 from blinkview.core.types.formatting import FormattingConfig
+from blinkview.ui.widgets.module_filter_table import TempLogFilter
 from blinkview.utils.log_filter import LogFilter
 from blinkview.utils.log_level import LogLevel
 from tests.fakes.devices import esp32_wifi
@@ -517,3 +520,28 @@ class TestEffectiveMaskRegistrationRace:
         assert scanner.effective_mask[module.id] == LogLevel.WARN.value
         # Not in the sidebar yet: what the tab shows without one (non-essential, Show Hidden off).
         assert scanner.effective_mask[hidden.id] == LogLevel.OFF.value
+
+    def test_a_module_registered_after_the_sidebar_synced_inherits_its_disabled_device(self, id_registry):
+        device, module = esp32_wifi(id_registry)
+        log_filter = LogFilter(id_registry, log_level=LogLevel.ALL.name_conf)
+        sidebar = TempLogFilter(SimpleNamespace(id_registry=id_registry), log_filter)
+        sidebar.enabled = True
+        sidebar.set_show_hidden(True)
+        sidebar.sync_modules()
+        sidebar.set_subtree_enabled(device.root.id, False)
+        scanner = LogSegmentScanner(
+            id_registry,
+            lambda: FakeLogPool(),
+            log_filter,
+            get_sidebar_filter=sidebar.get_filter,
+            get_show_hidden=lambda: True,
+            sync_sidebar=sidebar.sync_modules,
+        )
+
+        late = device.get_module("late")  # after the sidebar's own sync, before the scan
+        scanner.ensure_effective_mask()
+        sidebar.sync_modules()  # the sidebar's next sync: same count, so no re-bake follows
+        scanner.ensure_effective_mask()
+
+        assert scanner.effective_mask[module.id] == LogLevel.OFF.value
+        assert scanner.effective_mask[late.id] == LogLevel.OFF.value

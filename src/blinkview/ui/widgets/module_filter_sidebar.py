@@ -109,9 +109,9 @@ class ModuleFilterSidebar(QWidget):
 
         self.log_filter.restore_state(state.get("module_filters", {}))
 
-    def sync_modules(self):
-        """Ensures the underlying Numba masks are sized for all known modules."""
-        self.log_filter.sync_modules()
+    def sync_modules(self, module_count: int | None = None):
+        """Ensures the underlying Numba masks are sized for all known modules (or `module_count`)."""
+        self.log_filter.sync_modules(module_count)
 
     def get_filter(self):
         return self.log_filter.get_filter()
