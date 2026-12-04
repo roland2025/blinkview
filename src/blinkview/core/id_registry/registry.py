@@ -423,9 +423,10 @@ class IDRegistry:
             elif kind == "module":
                 device_name, path = event[1], event[2]
                 device = self.get_device(device_name, essential=device_name != "system")
-                module = device.get_module(path) if path else device.root
-                if len(event) > 3:
-                    module.set_essential(bool(event[3]))
+                essential = bool(event[3]) if len(event) > 3 else None
+                module = device.get_module(path, essential=essential) if path else device.root
+                if essential is not None:
+                    module.set_essential(essential)  # an existing module's, or the root's
 
 
 def create_mock_modules(iterations=1_000):

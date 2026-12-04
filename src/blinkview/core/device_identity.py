@@ -143,7 +143,11 @@ class DeviceIdentity:
 
         self.id_registry.register_new_modules([(self.root, NO_PARENT)])
 
-    def get_module(self, path: str) -> ModuleIdentity:
+    def get_module(self, path: str, essential: bool | None = None) -> ModuleIdentity:
+        """The module at `path`, registered with its missing parents if new. `essential` is a new
+        module's flag (the device's default when None); an existing module keeps its own. Set
+        before the module is published: a filter mask baked between registration and a later
+        set_essential() keeps the old flag until the next module registers."""
         path = path.lower()
 
         if (m := self.path_lookup.get(path)) is not None:
@@ -161,6 +165,7 @@ class DeviceIdentity:
         traversed_parts = []
 
         new_registrations = []  # Collect (Module, ParentID)
+        last_part = len(parts) - 1
 
         with self._lock:
             if (m := self.path_lookup.get(path)) is not None:
@@ -169,7 +174,7 @@ class DeviceIdentity:
             # Reserve and register under the registry lock: IDRegistry.module_count() may only count ids that
             # are registered, so no other device may register a later id while these are still reserved.
             with self.id_registry._lock:
-                for part in parts:
+                for part_index, part in enumerate(parts):
                     traversed_parts.append(part)
                     current_full_path = ".".join(traversed_parts)
 
@@ -182,7 +187,11 @@ class DeviceIdentity:
                             full_path=current_full_path,
                             depth=parent_node.depth + 1,
                             device_identity=self,
-                            is_essential=self.default_essential,
+                            is_essential=(
+                                essential
+                                if essential is not None and part_index == last_part
+                                else self.default_essential
+                            ),
                         )
 
                         # Register in the local INGEST table for Numba

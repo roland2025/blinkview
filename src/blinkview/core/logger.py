@@ -128,8 +128,8 @@ class SystemLogger(BaseLogger):
         registry = self.registry
 
         # Resolve IDs and resources just-in-time
-        module = registry.system_device.get_module(self.module_path)
-        module.set_essential(self.is_essential)
+        module = registry.system_device.get_module(self.module_path, essential=self.is_essential)
+        module.set_essential(self.is_essential)  # an existing module's flag
         mod_id = module.id
         system_log_append = registry.log_append
         time_ns = registry.now_ns

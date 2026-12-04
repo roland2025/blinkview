@@ -203,3 +203,43 @@ class TestGetAllModuleIds:
 
         ids = set(device.get_all_module_ids().tolist())
         assert other_module.id not in ids
+
+
+class TestEssentialAtRegistration:
+    """A module's essential flag must be in the registry before register_new_modules publishes the
+    module count: a filter mask baked right after keeps what it read until the next module
+    registers."""
+
+    def _flags_at_publication(self, registry, monkeypatch):
+        seen = {}
+        original = IDRegistry.register_new_modules
+
+        def recording(self, data):
+            original(self, data)
+            for module, _parent in data:
+                seen[module.name] = bool(self._essential_array[module.id])
+
+        monkeypatch.setattr(IDRegistry, "register_new_modules", recording)
+        return seen
+
+    def test_new_module_takes_the_given_flag_and_parents_the_default(self, registry, monkeypatch):
+        device = registry.get_device("system", essential=False)
+        seen = self._flags_at_publication(registry, monkeypatch)
+
+        device.get_module("reader.uart", essential=True)
+
+        assert seen == {"reader": False, "reader.uart": True}
+
+    def test_system_logger_module_is_essential_when_published(self, registry, monkeypatch):
+        from types import SimpleNamespace
+
+        from blinkview.core.logger import SystemLogger
+        from blinkview.utils.log_level import LogLevel
+
+        system = registry.get_device("system", essential=False)
+        host = SimpleNamespace(system_device=system, log_append=lambda *args: None, now_ns=lambda: 0)
+        seen = self._flags_at_publication(registry, monkeypatch)
+
+        SystemLogger("reader", "uart", host, essential=True).log(LogLevel.INFO, "port opened")
+
+        assert seen["reader.uart"] is True
