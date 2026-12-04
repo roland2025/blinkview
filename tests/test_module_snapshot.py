@@ -308,6 +308,38 @@ def test_module_registered_mid_update_is_not_confirmed_absent_in_replay(registry
 
 
 
+def _insert_foreign_module_row(registry, module_id, ts, message):
+    """Stores a row whose module id this registry never handed out, as a replayed session's cold
+    segments carry when they are mounted without the session's id_registry.json (a crash)."""
+    device = registry.id_registry.get_device("dev")
+    array_pool = registry.system_ctx.array_pool
+    batch = array_pool.create(PooledLogBatch, 1, 512, has_levels=True, has_modules=True, has_devices=True)
+    with batch:
+        batch.insert_any(ts, ts, message.encode("utf-8"), level=1, module=module_id, device=device.id)
+        registry.central.log_pool.batch_append(batch)
+
+
+def test_never_registered_module_id_does_not_hold_the_mark(registry):
+    """Only a module that registered during the scan gets its rows revisited. An id the registry
+    never handed out would otherwise pin the mark below its row and rescan everything after it on
+    every tick, with first-occurrence coverage frozen."""
+    tracker = registry.module_value_tracker
+    _insert(registry, "dev", "chatty", 1000, 1, "hello")
+    tracker.update()
+    foreign_id = registry.id_registry.module_count() + 5000
+    _insert_foreign_module_row(registry, foreign_id, 2000, "from another session")
+    _insert(registry, "dev", "chatty", 3000, 1, "still here")
+
+    tracker.update()
+
+    chatty = registry.id_registry.get_device("dev").get_module("chatty")
+    with tracker.get_snapshot() as snap:
+        assert snap.get_message(chatty.id) == "still here"
+        newest_seq = snap.get_sequence(chatty.id)
+    assert tracker.last_known_seq >= newest_seq
+    assert tracker._first_seen_coverage_ts >= 3000
+
+
 def _build_scrub_cache_while_a_module_registers(registry, tracker, ts_ns):
     """Builds the scrub cache at ts_ns while a module registers and logs once at 2000, after
     build_snapshot_as_of read the module count but before it scanned. The module then logs again

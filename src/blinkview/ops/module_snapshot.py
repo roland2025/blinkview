@@ -63,15 +63,17 @@ def nb_update_master_arrays_reverse(
     is_initialized: bool,
     first_seen_ts: np.ndarray,  # dtypes.TS_TYPE, len >= module_count, in/out
     first_seen_seq: np.ndarray,  # dtypes.SEQ_TYPE, len >= module_count, in/out - 0 = unconfirmed
-) -> Tuple[bool, int]:
+) -> Tuple[bool, int, int]:
     """
     Scans a segment from back-to-front.
-    Returns (hit_boundary, lowest_skipped_seq): hit_boundary is True if we hit the
+    Returns (hit_boundary, lowest_skipped_seq, min_skipped_id): hit_boundary is True if we hit the
     'last_known_seq' (time to stop everything); lowest_skipped_seq is the smallest seq of a row
     skipped because its module id is >= module_count but still a real id, below
-    MODULE_TEMP_ID_BASE (0 if none). A module registered after the caller read module_count can
-    already have rows here; the caller must keep its high-water mark below that seq so the next
-    call revisits them. Sentinel ids are skipped without being reported.
+    MODULE_TEMP_ID_BASE (0 if none), and min_skipped_id the smallest such id (MODULE_TEMP_ID_BASE
+    if none). A module registered after the caller read module_count can already have rows here;
+    the caller must keep its high-water mark below that seq so the next call revisits them - but
+    only if the id has registered by then: a replayed session mounted without its id dump carries
+    ids this registry never hands out. Sentinel ids are skipped without being reported.
 
     Also maintains first_seen_ts/first_seen_seq - each module's earliest-ever-observed
     occurrence, persistent across calls (see LatestModuleValueTracker's docstring on why this
@@ -99,12 +101,13 @@ def nb_update_master_arrays_reverse(
 
     # SEQ_TYPE, not a literal 0: int64 and uint64 unify to float64 in Numba.
     lowest_skipped_seq = dtypes.SEQ_TYPE(0)
+    min_skipped_id = dtypes.ID_TYPE(MODULE_TEMP_ID_BASE)
 
     for i in range(row_count - 1, -1, -1):
         seq = seg_b_sequences[i]
 
         if is_initialized and seq <= last_known_seq:
-            return True, lowest_skipped_seq
+            return True, lowest_skipped_seq, min_skipped_id
 
         mod_id = seg_b_modules[i]
         # Newly registered modules not yet accounted for in this update cycle: the snapshot has
@@ -114,6 +117,8 @@ def nb_update_master_arrays_reverse(
         if mod_id >= module_count:
             if mod_id < MODULE_TEMP_ID_BASE:
                 lowest_skipped_seq = seq
+                if mod_id < min_skipped_id:
+                    min_skipped_id = mod_id
             continue
 
         if seq > snap_b_sequence_ids[mod_id]:
@@ -140,7 +145,7 @@ def nb_update_master_arrays_reverse(
             first_seen_seq[mod_id] = seq
             first_seen_ts[mod_id] = seg_b_timestamps[i]
 
-    return False, lowest_skipped_seq
+    return False, lowest_skipped_seq, min_skipped_id
 
 
 @app_njit()

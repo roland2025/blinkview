@@ -102,7 +102,7 @@ def test_update_master_arrays_reverse_keeps_latest_sequence_per_module():
     snap = _make_snapshot(2)
     first_seen_ts, first_seen_seq = _make_first_seen(2)
 
-    hit_watermark, lowest_skipped_seq = nb_update_master_arrays_reverse(
+    hit_watermark, lowest_skipped_seq, _ = nb_update_master_arrays_reverse(
         bundle,
         snap,
         module_count=2,
@@ -135,7 +135,7 @@ def test_update_master_arrays_reverse_stops_at_last_known_seq():
     snap = _make_snapshot(1)
     first_seen_ts, first_seen_seq = _make_first_seen(1)
 
-    hit_watermark, _ = nb_update_master_arrays_reverse(
+    hit_watermark, _, _ = nb_update_master_arrays_reverse(
         bundle,
         snap,
         module_count=1,
@@ -163,7 +163,7 @@ def test_update_master_arrays_reverse_ignores_out_of_range_modules():
     snap = _make_snapshot(2)
     first_seen_ts, first_seen_seq = _make_first_seen(2)
 
-    _, lowest_skipped_seq = nb_update_master_arrays_reverse(
+    _, lowest_skipped_seq, _ = nb_update_master_arrays_reverse(
         bundle,
         snap,
         module_count=2,
@@ -191,7 +191,7 @@ def test_update_master_arrays_reverse_reports_lowest_skipped_seq():
     snap = _make_snapshot(3)
     first_seen_ts, first_seen_seq = _make_first_seen(3)
 
-    hit_watermark, lowest_skipped_seq = nb_update_master_arrays_reverse(
+    hit_watermark, lowest_skipped_seq, min_skipped_id = nb_update_master_arrays_reverse(
         bundle,
         snap,
         module_count=2,
@@ -203,6 +203,7 @@ def test_update_master_arrays_reverse_reports_lowest_skipped_seq():
 
     assert hit_watermark is False
     assert lowest_skipped_seq == 6
+    assert min_skipped_id == 2
     # A float64 here (int64/uint64 unification) would lose seqs above 2**53.
     assert not isinstance(lowest_skipped_seq, float)
     assert snap.sequence_ids[0] == 7
@@ -223,7 +224,7 @@ def test_update_master_arrays_reverse_does_not_report_sentinel_ids():
     snap = _make_snapshot(2)
     first_seen_ts, first_seen_seq = _make_first_seen(2)
 
-    _, lowest_skipped_seq = nb_update_master_arrays_reverse(
+    _, lowest_skipped_seq, min_skipped_id = nb_update_master_arrays_reverse(
         bundle,
         snap,
         module_count=2,
@@ -234,6 +235,7 @@ def test_update_master_arrays_reverse_does_not_report_sentinel_ids():
     )
 
     assert lowest_skipped_seq == 0
+    assert min_skipped_id == MODULE_TEMP_ID_BASE
     assert snap.sequence_ids[0] == 8
 
 

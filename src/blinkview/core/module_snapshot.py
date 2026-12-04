@@ -11,6 +11,7 @@ import numpy as np
 
 from blinkview.core import dtypes
 from blinkview.core.array_pool import NumpyArrayPool
+from blinkview.core.types.modules import MODULE_TEMP_ID_BASE
 from blinkview.core.warmup_registry import register_warmup
 from blinkview.ops.module_snapshot import (
     MAX_MSG_BYTES,
@@ -356,6 +357,7 @@ class LatestModuleValueTracker:
             # Lowest seq of a row whose module was registered after current_count was read (0 if
             # none) - the high-water mark must stay below it so the next tick revisits that row.
             lowest_skipped_seq = 0
+            min_skipped_id = MODULE_TEMP_ID_BASE
 
             # 4. Process logs into the newly acquired arrays. get_reversed_snapshot_since (not
             # get_reversed_snapshot) since this is an incremental "what's new since last tick"
@@ -378,7 +380,7 @@ class LatestModuleValueTracker:
                     seg_b = segment.bundle
 
                     # Kernel uses the localized baseline
-                    hit_boundary, seg_skipped_seq = nb_update_master_arrays_reverse(
+                    hit_boundary, seg_skipped_seq, seg_skipped_id = nb_update_master_arrays_reverse(
                         seg_b,
                         new_b,
                         current_count,
@@ -389,9 +391,16 @@ class LatestModuleValueTracker:
                     )
                     if seg_skipped_seq and (not lowest_skipped_seq or seg_skipped_seq < lowest_skipped_seq):
                         lowest_skipped_seq = seg_skipped_seq
+                    min_skipped_id = min(min_skipped_id, int(seg_skipped_id))
 
                     if hit_boundary:
                         break
+
+            # A row exists only after its module registered, so a skipped id still past the count
+            # re-read now never registered here (a replayed session mounted without its
+            # id_registry.json); holding the mark for it would rescan from that row every tick.
+            if lowest_skipped_seq and min_skipped_id >= self._module_table.bundle().count:
+                lowest_skipped_seq = 0
 
             # 5. Finalize State
             if lowest_skipped_seq:
