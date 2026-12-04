@@ -348,6 +348,11 @@ class LatestModuleValueTracker:
             # only under-report coverage, never over-report it - see LatestModuleValueTracker's
             # docstring on why an over-reported coverage watermark would be unsafe.
             pool_newest_at_scan_start = self._log_pool.get_time_bounds()[1]
+            # The scan's bound. Every row up to it has a refreshed segment cache; newer ones can
+            # sit in a segment whose cache (and so the high-water mark) doesn't cover them yet, and
+            # the mark would end below sequences the snapshot already holds. Read after the bounds
+            # above (taken under the pool lock): every row they cover is within it.
+            end_seq = dtypes.SEQ_TYPE(self._log_pool.latest_sequence())
 
             # lks is a SEQ_TYPE on the first tick but a plain int (segment.last_sequence_id's
             # cache) afterwards - pin the kernel arg to one type so warmup's single update()
@@ -375,7 +380,7 @@ class LatestModuleValueTracker:
                         break
 
                     if seg_last_seq > new_high_water:
-                        new_high_water = seg_last_seq
+                        new_high_water = min(seg_last_seq, int(end_seq))
 
                     seg_b = segment.bundle
 
@@ -385,6 +390,7 @@ class LatestModuleValueTracker:
                         new_b,
                         current_count,
                         lks_kernel,
+                        end_seq,
                         initialized,
                         self._first_seen_ts,
                         self._first_seen_seq,

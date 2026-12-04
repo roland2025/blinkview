@@ -307,6 +307,33 @@ def test_module_registered_mid_update_is_not_confirmed_absent_in_replay(registry
         assert snap.get_message(banner.id) == "boot v1.2"
 
 
+def test_mark_covers_every_row_in_the_snapshot_when_update_lands_mid_append(registry, monkeypatch):
+    """batch_append raises a segment's size before it refreshes the segment's cached last sequence
+    and bumps the pool's: the mark (telemetry_latest's next_seq) must not end below a sequence the
+    snapshot already holds, or a changed_after_seq call reports that value again."""
+    tracker = registry.module_value_tracker
+    _insert(registry, "dev", "chatty", 1000, 1, "first")
+    tracker.update()
+    _insert(registry, "dev", "chatty", 2000, 1, "second")
+
+    real_note = PooledLogBatch.note_appended_rows
+    monkeypatch.setattr(PooledLogBatch, "note_appended_rows", lambda self, n: None)
+    chatty = _insert(registry, "dev", "chatty", 3000, 1, "third")
+    monkeypatch.setattr(PooledLogBatch, "note_appended_rows", real_note)
+    log_pool = registry.central.log_pool
+    log_pool.sequence -= 1  # caught mid-append: row stored, cache and sequence not yet
+
+    tracker.update()
+    with tracker.get_snapshot() as snap:
+        assert snap.get_sequence(chatty.id) <= tracker.last_known_seq
+
+    log_pool.active_segment.note_appended_rows(1)
+    log_pool.sequence += 1
+    tracker.update()
+    with tracker.get_snapshot() as snap:
+        assert snap.get_message(chatty.id) == "third"
+        assert snap.get_sequence(chatty.id) == tracker.last_known_seq
+
 
 def _insert_foreign_module_row(registry, module_id, ts, message):
     """Stores a row whose module id this registry never handed out, as a replayed session's cold

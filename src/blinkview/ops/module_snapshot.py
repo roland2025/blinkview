@@ -60,6 +60,7 @@ def nb_update_master_arrays_reverse(
     snap_b: ModuleSnapshotParams,
     module_count: int,
     last_known_seq: int,
+    end_seq: int,  # inclusive; newer rows are left for the next call
     is_initialized: bool,
     first_seen_ts: np.ndarray,  # dtypes.TS_TYPE, len >= module_count, in/out
     first_seen_seq: np.ndarray,  # dtypes.SEQ_TYPE, len >= module_count, in/out - 0 = unconfirmed
@@ -108,6 +109,11 @@ def nb_update_master_arrays_reverse(
 
         if is_initialized and seq <= last_known_seq:
             return True, lowest_skipped_seq, min_skipped_id
+
+        # Past the caller's bound: a row the segment holds before its cached last sequence (the
+        # caller's high-water mark) covers it.
+        if seq > end_seq:
+            continue
 
         mod_id = seg_b_modules[i]
         # Newly registered modules not yet accounted for in this update cycle: the snapshot has
