@@ -174,3 +174,28 @@ def test_dump_during_registration_finds_every_logged_module(monkeypatch):
 
     assert "error" not in result, result.get("error")
     assert any(e[0] == "module" and e[2] == "late" for e in result["log"])
+
+
+def test_rename_device_warns_outside_the_registry_lock(monkeypatch):
+    """A logger's first log registers its module, taking the system device's lock; under the registry
+    lock that is the reverse of get_module's device-then-registry order."""
+    reg = IDRegistry(NumpyArrayPool())
+    first, second = reg.get_device("first"), reg.get_device("second")
+    lock_free_while_warning = []
+
+    def lock_is_free():
+        acquired = reg._lock.acquire(timeout=1.0)
+        if acquired:
+            reg._lock.release()
+        lock_free_while_warning.append(acquired)
+
+    def warning(*_args, **_kwargs):
+        probe = threading.Thread(target=lock_is_free)
+        probe.start()
+        probe.join(HOLD_TIMEOUT_S)
+
+    monkeypatch.setattr(reg, "logger", SimpleNamespace(warning=warning))
+    reg.rename_device(second, "first")
+
+    assert lock_free_while_warning == [True]
+    assert reg.device_lookup["first"] is first

@@ -247,10 +247,12 @@ class IDRegistry:
             owner = self.device_lookup.get(alias)
             if owner is None:
                 self.device_lookup[alias] = device
-            elif owner is not device:
-                self.logger.warning(
-                    "Device '%s' renamed to '%s', which is already another device's name", device.key, new_name
-                )
+        # Outside the lock, as in get_device: a logger's first log registers its module, taking the
+        # system device's lock, the reverse of get_module's device-then-registry order.
+        if owner is not None and owner is not device:
+            self.logger.warning(
+                "Device '%s' renamed to '%s', which is already another device's name", device.key, new_name
+            )
 
     def get_all_devices(self) -> List["DeviceIdentity"]:
         """Lock-free access to all registered hardware devices."""
