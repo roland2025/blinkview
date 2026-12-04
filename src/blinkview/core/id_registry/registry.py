@@ -31,6 +31,7 @@ class IDRegistry:
         "_lock",
         "_device_id_counter",
         "_module_id_counter",
+        "_registered_module_count",
         "devices",
         "device_list",
         "device_lookup",
@@ -56,6 +57,9 @@ class IDRegistry:
 
         self._device_id_counter = 0
         self._module_id_counter = 0
+        # Ids below this are registered and the arrays cover them; _module_id_counter is bumped as ids
+        # are reserved, before register_new_modules grows the arrays, so readers must not size by it.
+        self._registered_module_count = 0
 
         # Pre-allocate the parent array
         self._parent_capacity = 1024
@@ -128,8 +132,10 @@ class IDRegistry:
         except (OSError, ValueError) as e:
             self.logger.warning("Failed to rehydrate id_registry from %s: %s", dump_path, e)
 
-    def module_count(self):
-        return self._module_id_counter
+    def module_count(self) -> int:
+        """Number of registered modules. _parent_array, _essential_array and `modules` cover every id below
+        it, provided the caller reads the count before the array."""
+        return self._registered_module_count
 
     def get_all_modules(self):
         return self.module_list
@@ -186,6 +192,10 @@ class IDRegistry:
                 # 4. Capture the essential flag set at construction time
                 self._essential_array[module.id] = module.is_essential
 
+            # Published last, so a lock-free reader never sees a count beyond the grown arrays.
+            # DeviceIdentity reserves and registers under this lock, so every id below it is registered.
+            self._registered_module_count = self._module_id_counter
+
     def get_device(self, name: str, essential: bool = True) -> "DeviceIdentity":
         """Retrieve or create a DeviceIdentity by name."""
         from blinkview.core.device_identity import DeviceIdentity
@@ -219,11 +229,13 @@ class IDRegistry:
 
             self.devices_table.register_name(new_id, name)
 
-            end_time = perf_counter_ns()
+        end_time = perf_counter_ns()
 
-            self.logger_device.info("id=%s tm_ms=%.4f name=%s", new_id, (end_time - start_time) / 1_000_000, name)
+        # Outside the lock: a SystemLogger's first log registers its module on the system device, which takes
+        # that device's lock, and DeviceIdentity.get_module takes the two locks in the other order.
+        self.logger_device.info("id=%s tm_ms=%.4f name=%s", new_id, (end_time - start_time) / 1_000_000, name)
 
-            return new_device
+        return new_device
 
     def rename_device(self, device: "DeviceIdentity", new_name: str) -> None:
         """Changes a device's display name. Its key (the lowercased creation name) stays in
@@ -305,8 +317,9 @@ class IDRegistry:
         Fast-path lookup for descendant IDs.
         Delegates directly to the Numba topology kernel.
         """
-        # Pass our cached array and current counter straight to Numba
-        return nb_get_descendants(target_id, self._parent_array, self._module_id_counter)
+        # Count before array: the array only grows and is swapped in before the count is published.
+        count = self._registered_module_count
+        return nb_get_descendants(target_id, self._parent_array, count)
 
     @staticmethod
     @register_warmup
@@ -320,13 +333,10 @@ class IDRegistry:
 
     def get_descendant_modules(self, target_id: int) -> "list[ModuleIdentity]":
         """Python path: Returns actual objects for UI or high-level logic."""
-        # 1. Get the IDs from the Numba-optimized path
-        ids = nb_get_descendants(target_id, self._parent_array, self._module_id_counter)
+        ids = self.get_descendant_ids(target_id)
 
         modules = self.modules
 
-        # 2. Map to objects (CPython dict lookups are very fast)
-        # We use 'self.modules' directly here
         return [modules[mid] for mid in ids]
 
     def get_parent(self, mod_id: int) -> "ModuleIdentity | None":

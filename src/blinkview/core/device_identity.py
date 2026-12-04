@@ -166,42 +166,48 @@ class DeviceIdentity:
             if (m := self.path_lookup.get(path)) is not None:
                 return m
 
-            for part in parts:
-                traversed_parts.append(part)
-                current_full_path = ".".join(traversed_parts)
+            # Reserve and register under the registry lock: IDRegistry.module_count() may only count ids that
+            # are registered, so no other device may register a later id while these are still reserved.
+            with self.id_registry._lock:
+                for part in parts:
+                    traversed_parts.append(part)
+                    current_full_path = ".".join(traversed_parts)
 
-                if (target_node := parent_node.submodules.get(part)) is None:
-                    global_id = self.id_registry.generate_module_id()
+                    if (target_node := parent_node.submodules.get(part)) is None:
+                        global_id = self.id_registry.generate_module_id()
 
-                    target_node = ModuleIdentity(
-                        module_id=global_id,
-                        name=part,
-                        full_path=current_full_path,
-                        depth=parent_node.depth + 1,
-                        device_identity=self,
-                        is_essential=self.default_essential,
-                    )
+                        target_node = ModuleIdentity(
+                            module_id=global_id,
+                            name=part,
+                            full_path=current_full_path,
+                            depth=parent_node.depth + 1,
+                            device_identity=self,
+                            is_essential=self.default_essential,
+                        )
 
-                    self.path_lookup[current_full_path] = target_node
-                    parent_node.submodules[part] = target_node
-                    parent_node.submodule_list.append(target_node)
+                        # Register in the local INGEST table for Numba
+                        self.modules_table.register_name(global_id, current_full_path)
 
-                    # 3. Register in the local INGEST table for Numba
-                    self.modules_table.register_name(global_id, current_full_path)
+                        new_registrations.append((target_node, parent_node))
 
-                    new_registrations.append((target_node, parent_node.id))
+                    parent_node = target_node
 
-                parent_node = target_node
+                if new_registrations:
+                    self.id_registry.register_new_modules([(node, parent.id) for node, parent in new_registrations])
 
-            # Hand off the batch with parent context
+            # Published only now: path_lookup is read without the lock, and a module found there before
+            # registration would carry an id beyond module_count().
+            for node, parent in new_registrations:
+                self.path_lookup[node.name] = node
+                parent.submodules[node.short_name] = node
+                parent.submodule_list.append(node)
+
             if new_registrations:
-                self.id_registry.register_new_modules(new_registrations)
-
                 end_time = perf_counter_ns()
-                for _node, _id in new_registrations:
+                for _node, _parent in new_registrations:
                     self.logger.info(
                         "id=%s tm_ms=%.4f len=%s name=%s",
-                        _id,
+                        _node.id,
                         (end_time - start_time) / 1_000_000,
                         len(new_registrations),
                         _node.name,
