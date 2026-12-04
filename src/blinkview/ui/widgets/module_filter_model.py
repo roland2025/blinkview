@@ -74,6 +74,11 @@ class FastModuleFilterModel(QAbstractTableModel):
 
             modules = self._keep_with_ancestors(modules, matches)
 
+        # A module registered after the count was read has no initialized masks (its id may be past
+        # them), and the registry only vouches for the parent/essential arrays below the count.
+        # The sidebar's poll sees the higher count and resyncs, which adds it then.
+        modules = [m for m in modules if m.id < self.known_module_count]
+
         # Sort and map to IDs
         modules.sort(key=lambda m: (m.device.name, m.name))
         self.row_to_id = np.array([m.id for m in modules], dtype=np.uint32)

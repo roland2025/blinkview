@@ -9,6 +9,7 @@ from types import SimpleNamespace
 import pytest
 from qtpy.QtCore import Qt
 
+from blinkview.core.id_registry.registry import IDRegistry
 from blinkview.ui.widgets.module_filter_model import FastModuleFilterModel
 from blinkview.ui.widgets.module_filter_table import TempLogFilter
 from blinkview.utils.log_level import LogLevel
@@ -162,6 +163,99 @@ class TestSearch:
         row = model.row_to_id.tolist().index(mods["net.wifi.scan"].id)
 
         assert model.data(model.index(row, 0), Qt.ToolTipRole) == mods["net.wifi.scan"].name_with_device()
+
+
+def _register_after_next_count_read(monkeypatch, register):
+    """Calls `register()` once, right after the next module_count() returns - the window between
+    sync_registry reading the count and listing the modules. Returns a list that receives the
+    registered module. IDRegistry has __slots__, so the hook goes on the class."""
+    original = IDRegistry.module_count
+    registered = []
+
+    def hook(self):
+        count = original(self)
+        if not registered:
+            registered.append(register())
+        return count
+
+    monkeypatch.setattr(IDRegistry, "module_count", hook)
+    return registered
+
+
+class TestModuleRegisteredMidSync:
+    """A source (logcat bursting new tags) can register modules while the sidebar resyncs. Every
+    row the model shows must have filter masks sized and inherited for it; a module registered
+    after the count was read waits for the next resync, which the sidebar's poll triggers."""
+
+    @staticmethod
+    def _read_every_row(model):
+        for row in range(model.rowCount()):
+            model.data(model.index(row, 0), Qt.CheckStateRole)
+            model.data(model.index(row, 1), Qt.DisplayRole)
+
+    def test_module_beyond_mask_capacity_is_not_shown_until_next_sync(self, qapp, id_registry, log_filter, monkeypatch):
+        # The model gets "system" on construction; registering it now keeps that from growing
+        # anything between the fill and the sync.
+        id_registry.get_device("system")
+        dev = id_registry.get_device("esp32")
+        dev.get_module("a")
+        # Fill the registry up to its capacity: the filter's masks then have no spare slot and
+        # ensure_capacity(module_count()) doesn't grow them either.
+        i = 0
+        while id_registry.module_count() < id_registry._parent_capacity:
+            dev.get_module(f"fill{i}")
+            i += 1
+        tlf = TempLogFilter(_gui_context(id_registry), log_filter)
+        model = FastModuleFilterModel(id_registry, tlf)
+
+        registered = _register_after_next_count_read(monkeypatch, lambda: dev.get_module("late"))
+        model.sync_registry()
+        late = registered[0]
+        assert late.id >= len(tlf.enabled_mask)  # the scenario needs an id past the sized masks
+
+        self._read_every_row(model)  # IndexError on enabled_mask before the fix
+        assert late.id not in model.row_to_id.tolist()
+        assert id_registry.module_count() > model.known_module_count  # the poll resyncs
+
+        model.sync_registry()
+        row = model.row_to_id.tolist().index(late.id)
+        assert model.data(model.index(row, 0), Qt.CheckStateRole) == Qt.Checked
+        assert model.data(model.index(row, 1), Qt.DisplayRole) == LogLevel.ALL.name_conf
+        assert model.setData(model.index(row, 0), Qt.Unchecked, Qt.CheckStateRole) is True
+
+    def test_module_registered_mid_sync_inherits_its_parents_state_when_shown(
+        self, qapp, id_registry, log_filter, monkeypatch
+    ):
+        dev = id_registry.get_device("esp32")
+        a = dev.get_module("a")
+        tlf = TempLogFilter(_gui_context(id_registry), log_filter)
+        tlf.ensure_capacity(id_registry.module_count())
+        tlf.set_module_enabled(a.id, False)
+        tlf.set_module_level(a.id, LogLevel.WARN)
+        model = FastModuleFilterModel(id_registry, tlf)
+
+        registered = _register_after_next_count_read(monkeypatch, lambda: dev.get_module("a.late"))
+        model.sync_registry()
+        late = registered[0]
+        # Shown now, it would read the default masks nb_inherit_states never computed: checked.
+        assert late.id not in model.row_to_id.tolist()
+
+        model.sync_registry()
+        row = model.row_to_id.tolist().index(late.id)
+        assert model.data(model.index(row, 0), Qt.CheckStateRole) == Qt.Unchecked
+        assert model.data(model.index(row, 1), Qt.DisplayRole) == LogLevel.WARN.name_conf
+
+    def test_subtree_view_skips_a_descendant_registered_mid_sync(self, qapp, id_registry, log_filter, monkeypatch):
+        dev = id_registry.get_device("esp32")
+        a = dev.get_module("a")
+        tlf = TempLogFilter(_gui_context(id_registry), log_filter)
+        model = FastModuleFilterModel(id_registry, tlf)
+
+        registered = _register_after_next_count_read(monkeypatch, lambda: dev.get_module("a.late"))
+        model.sync_registry(root_module=a, include_children=True)
+
+        assert registered[0].id not in model.row_to_id.tolist()
+        assert a.id in model.row_to_id.tolist()
 
 
 class TestRowColumnCounts:
