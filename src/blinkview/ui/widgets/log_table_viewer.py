@@ -203,14 +203,13 @@ class LogTableStore:
         self._tz_offset_ns = get_local_utc_offset_seconds() * 1_000_000_000
         self.ts_precision = 3  # 0=seconds, 3=milliseconds, 6=microseconds, 9=nanoseconds
 
-        # Flat id -> name caches for the DEVICE/MODULE columns, used instead of a dict .get() +
-        # attribute lookup through gui_context.id_registry on every single cell paint. Relies on
-        # IDRegistry assigning ids sequentially from 0 (see registry.py's _device_id_counter/
-        # _module_id_counter) so a plain list indexed by id is valid and append-only growable -
-        # same assumption IDRegistry._essential_array already relies on. Names are immutable once
-        # registered (registry.py only ever adds new devices/modules, never renames), so entries
-        # never need invalidating, only appending to.
-        self._device_name_cache = []
+        # Flat id-indexed caches for the DEVICE/MODULE columns, read on every cell paint instead of
+        # a dict lookup through gui_context.id_registry. Ids are sequential from 0, so a list is
+        # append-only; filling stops at the first id not yet registered, since a '?' appended
+        # there would stay for the life of the view. Devices are cached as identities, not names,
+        # because IDRegistry.rename_device() changes a device's name in place; module names never
+        # change.
+        self._device_cache = []
         self._module_name_cache = []
 
         # Sentinel forces a rebuild on the very first live tick regardless of the backend's sequence.
@@ -432,21 +431,26 @@ class LogTableStore:
         return text
 
     def _device_name(self, dev_id: int) -> str:
-        cache = self._device_name_cache
+        cache = self._device_cache
         if dev_id >= len(cache):
             devices = self.gui_context.id_registry.devices
             for i in range(len(cache), len(devices)):
                 identity = devices.get(i)
-                cache.append(identity.name if identity else "?")
-        return cache[dev_id] if dev_id < len(cache) else "?"
+                if identity is None:
+                    break
+                cache.append(identity)
+        return cache[dev_id].name if dev_id < len(cache) else "?"
 
     def _module_name(self, mod_id: int) -> str:
         cache = self._module_name_cache
         if mod_id >= len(cache):
-            modules = self.gui_context.id_registry.modules
-            for i in range(len(cache), len(modules)):
+            id_registry = self.gui_context.id_registry
+            modules = id_registry.modules
+            for i in range(len(cache), id_registry.module_count()):
                 identity = modules.get(i)
-                cache.append(identity.name if identity else "?")
+                if identity is None:
+                    break
+                cache.append(identity.name)
         return cache[mod_id] if mod_id < len(cache) else "?"
 
     # --- Mode management ------------------------------------------------------------------
