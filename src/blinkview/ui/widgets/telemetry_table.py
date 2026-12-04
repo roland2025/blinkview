@@ -378,11 +378,14 @@ class TelemetryTableModel(QAbstractTableModel):
     def _sync_registry(self, current_modules):
         """Ensures backend modules have UI state tracked in parallel arrays."""
         old_capacity = len(self.modules)
+        # A copy: reader threads append to module_list in place, and a module appended while this walks the live
+        # list would have an id past the list sized here. The next tick's length check picks it up.
+        current_modules = list(current_modules)
         n_mods = len(current_modules)
 
         # Build by real module.id, not by list position — module_list's
         # append order is not guaranteed to match id order.
-        modules_by_id = [None] * len(current_modules)
+        modules_by_id = [None] * n_mods
         for module in current_modules:
             modules_by_id[module.id] = module
         self.modules = modules_by_id

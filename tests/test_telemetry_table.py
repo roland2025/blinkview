@@ -152,6 +152,45 @@ class TestModelFilters:
         assert names == sorted(names)
 
 
+class _AppendsDuringIteration(list):
+    """A module_list whose first iteration step lets a 'reader thread' register a module, the interleaving
+    a two-thread run hits when get_module appends while the UI thread walks the live list."""
+
+    def __init__(self, items, on_first_step):
+        super().__init__(items)
+        self._on_first_step = on_first_step
+
+    def __iter__(self):
+        it = super().__iter__()
+        yield next(it)
+        if self._on_first_step is not None:
+            hook, self._on_first_step = self._on_first_step, None
+            hook()
+        yield from it
+
+
+class TestSyncRegistryConcurrentAppend:
+    def test_module_registered_mid_sync_does_not_raise(self, qapp, registry):
+        """Regression: _sync_registry sized its id list from len() and then iterated the live module_list, so a
+        module appended in between had id == len and raised IndexError in the 10 Hz apply_updates tick."""
+        gui_context = make_real_gui_context(registry)
+        model = TelemetryTableModel(gui_context)
+        id_reg = registry.id_registry
+        dev = id_reg.get_device("racer")
+        dev.get_module("before")
+        late = []
+        id_reg.module_list = _AppendsDuringIteration(id_reg.module_list, lambda: late.append(dev.get_module("late")))
+
+        model._sync_registry(id_reg.module_list)
+
+        assert late, "the hook never registered a module"
+        assert all(m is not None for m in model.modules)
+        assert all(model.modules[i].id == i for i in range(len(model.modules)))
+        # The late module is picked up by the next tick's length check.
+        model._sync_registry(id_reg.module_list)
+        assert model.modules[late[0].id] is late[0]
+
+
 class TestModelHeaderAndData:
     def test_header_data_labels(self, qapp, registry):
         gui_context = make_real_gui_context(registry)
