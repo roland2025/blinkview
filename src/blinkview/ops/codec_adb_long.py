@@ -400,10 +400,8 @@ def nb_parse_adb_tag(buffer, start_cursor, end_cursor, out_b, out_idx, tracker, 
             if mod_id == MODULE_ID_FULL:
                 return -1
             out_b.modules[out_idx] = mod_id
-        else:
-            out_b.modules[out_idx] = 0
-    else:
-        out_b.modules[out_idx] = 0
+    # No tag: the row keeps the module the decode loop gave it (the device's "log" module). Module 0
+    # is the system device's root, which a device-restricted tab doesn't show.
 
     # --- 4. Final Cursor Routing ---
     if meta_type == 1:

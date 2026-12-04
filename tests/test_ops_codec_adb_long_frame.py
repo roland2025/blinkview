@@ -11,6 +11,7 @@ issue under BLINKVIEW_DISABLE_NUMBA=1). nb_parse_adb_pid_tid's own digit accumul
 failing test - so it isn't extended further here."""
 
 import numpy as np
+import pytest
 
 from blinkview.core import dtypes
 from blinkview.core.id_registry.tables import IndexedStringTable
@@ -295,14 +296,17 @@ class TestParseAdbTag:
 
         assert result == -1
 
-    def test_empty_tag_before_bracket_defaults_to_zero_module(self):
-        msg = " ]"
+    @pytest.mark.parametrize("msg", [" ]", "... ]"], ids=["empty", "normalizes_to_nothing"])
+    def test_tagless_line_keeps_the_rows_default_module(self, msg):
+        """The decode loop fills each row with the device's "log" module; module 0 is the system
+        device's root, so a tag-less line written there vanished from a device-restricted tab."""
         out_b = _out_bundle()
+        out_b.modules[0] = 7  # the device's "log" module, as nb_decode_loop sets it
         tracker = _tracker()
         table = IndexedStringTable(initial_capacity=4, use_hashes=True).bundle()
         nb_parse_adb_tag(_buf(msg), 0, len(msg), out_b, 0, tracker, table)
 
-        assert out_b.modules[0] == 0
+        assert out_b.modules[0] == 7
 
     def test_full_tracker_rejects_frame_instead_of_storing_sentinel(self):
         msg = "Bluetooth ]"
