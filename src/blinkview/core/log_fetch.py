@@ -184,6 +184,16 @@ class LogSegmentScanner:
 
         return mod_count
 
+    def _seq_bound_for_mask(self, log_pool) -> int:
+        """Bakes the effective mask and returns the newest sequence a scan may evaluate with it.
+        The pool's latest sequence is read before the mask's module count: a row is stored only
+        after its module registered, so every row up to it has a slot in the mask. A module
+        registered after the bake has no slot and its rows would be hidden, and a caller's
+        watermark would move past them for good; rows past the bound wait for the next scan."""
+        end_seq = int(log_pool.latest_sequence())
+        self.ensure_effective_mask()
+        return end_seq
+
     def bake_process_filter(self) -> ProcessFilter:
         """The current ProcessFilter (see LogFilter.bake_process_filter) - also read by
         LogTableStore to tell a filter change (full rescan) from new rows (incremental)."""
@@ -204,11 +214,14 @@ class LogSegmentScanner:
         Returns LiveScanResult(total_new_rows, reached_live_edge, highest_seq_seen) -
         highest_seq_seen is the newest sequence actually evaluated (not necessarily matched),
         i.e. the next watermark a caller tracking one should advance to."""
-        self.ensure_effective_mask()
+        log_pool = self.get_log_pool()
+        end_seq = self._seq_bound_for_mask(log_pool)
+        start_seq = max(start_seq, self.floor_seq)
+        if end_seq <= start_seq:
+            return LiveScanResult(0, True, start_seq)
         kv = self.log_filter.bake_kv_arrays()
         text = self.log_filter.bake_text_search()
         proc = self.bake_process_filter()
-        start_seq = max(start_seq, self.floor_seq)
 
         total_new_rows = 0
         reached_live_edge = True
@@ -221,7 +234,6 @@ class LogSegmentScanner:
         # start_seq again, so skip retaining them at all (see
         # CircularLogPool.get_reversed_snapshot_since's docstring). start_seq=SEQ_NONE (full
         # rescan) degenerates to "skip nothing", matching this method's own documented behavior.
-        log_pool = self.get_log_pool()
         with log_pool.get_reversed_snapshot_since(start_seq) as segments, log_pool.acquire_indices_buffer() as indices:
             for segment in segments:
                 segment_last_sequence_id = segment.last_sequence_id
@@ -232,7 +244,7 @@ class LogSegmentScanner:
                     break
 
                 if first_segment:
-                    highest_seq_seen = segment_last_sequence_id
+                    highest_seq_seen = min(int(segment_last_sequence_id), end_seq)
                     first_segment = False
 
                 allowed_matches = max_rows - total_new_rows
@@ -242,6 +254,7 @@ class LogSegmentScanner:
                     out_indices=indices.array,
                     max_matches=allowed_matches,
                     start_seq=start_seq,
+                    end_seq=end_seq,
                     kv=kv,
                     text=text,
                     proc=proc,
@@ -279,7 +292,8 @@ class LogSegmentScanner:
         bound (unlike start_seq, which is exclusive) - hence the asymmetric `anchor_ts` vs
         `anchor_ts - 1` between the two scans below.
         """
-        self.ensure_effective_mask()
+        log_pool = self.get_log_pool()
+        end_seq = self._seq_bound_for_mask(log_pool)
         kv = self.log_filter.bake_kv_arrays()
         text = self.log_filter.bake_text_search()
         proc = self.bake_process_filter()
@@ -291,11 +305,16 @@ class LogSegmentScanner:
         # --- "Before" set: matches strictly before the anchor, scanning newest-to-oldest ---
         before_count = 0
         oldest_seq = anchor_seq if has_seq_anchor else None
-
-        log_pool = self.get_log_pool()
+        newest_seq = anchor_seq if has_seq_anchor else None
+        if end_seq == dtypes.SEQ_NONE:
+            # Nothing was stored when the mask was baked; SEQ_NONE as end_seq would mean unbounded.
+            return HistoryScanResult(0, 0, oldest_seq, newest_seq, True)
 
         if has_seq_anchor or has_ts_anchor:
-            before_kwargs = {"end_seq": anchor_seq - 1} if has_seq_anchor else {"end_ts": anchor_ts - 1}
+            if has_seq_anchor:
+                before_kwargs = {"end_seq": min(anchor_seq - 1, end_seq)}
+            else:
+                before_kwargs = {"end_ts": anchor_ts - 1, "end_seq": end_seq}
             with log_pool.get_reversed_snapshot() as segments, log_pool.acquire_indices_buffer() as indices:
                 for segment in segments:
                     if segment.size == 0:
@@ -347,7 +366,6 @@ class LogSegmentScanner:
 
         # --- "After" set: matches at/after the anchor, scanning oldest-to-newest ---
         after_count = 0
-        newest_seq = anchor_seq if has_seq_anchor else None
 
         if has_seq_anchor:
             # start_seq is an exclusive lower bound
@@ -374,6 +392,9 @@ class LogSegmentScanner:
                     continue
                 if has_ts_anchor and segment.end_ts < anchor_ts:
                     continue
+                # Oldest-to-newest: past the bound, so is every later segment.
+                if segment.first_sequence_id > end_seq:
+                    break
 
                 match_count = segment_filter(
                     segment.bundle,
@@ -385,6 +406,11 @@ class LogSegmentScanner:
                     proc=proc,
                     **after_kwargs,
                 )
+                # segment_filter has no end_seq: drop matches past the bound here. Only the
+                # segment holding the newest rows can have any.
+                if match_count > 0 and segment.last_sequence_id > end_seq:
+                    matched_seqs = segment.bundle.sequences[indices.array[:match_count]]
+                    match_count = int(np.searchsorted(matched_seqs, end_seq, side="right"))
 
                 if match_count > 0:
                     consume_after(segment, indices.array, match_count)

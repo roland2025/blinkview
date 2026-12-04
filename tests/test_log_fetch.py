@@ -184,16 +184,28 @@ class TestScanTail:
 
 
 class _ModuleArrivesMidScanPool(FakeLogPool):
-    """Registers a new module and lands its rows in the newest segment when the scan takes its
-    snapshot, i.e. after the scanner baked its effective mask: what a concurrent ingest does when
-    a scan runs longer than the reorder delay."""
+    """Holds one row of a known module. When the scan takes its snapshot, i.e. after the scanner
+    baked its effective mask, a new module registers and two more rows land: what a concurrent
+    ingest does when a scan runs longer than the reorder delay."""
 
     def __init__(self, id_registry, device, known_module):
-        super().__init__(latest_seq=0)
+        super().__init__(latest_seq=1, segments=[FakeSegment(self._bundle(device, [known_module.id]))])
         self.id_registry = id_registry
         self.device = device
         self.known_module = known_module
         self.new_module = None
+
+    @staticmethod
+    def _bundle(device, modules):
+        n = len(modules)
+        return make_bundle(
+            timestamps=list(range(1, n + 1)),
+            devices=[device.id] * n,
+            levels=[LogLevel.INFO.value] * n,
+            modules=modules,
+            sequences=list(range(1, n + 1)),
+            messages=["known a", "late module", "known b"][:n],
+        )
 
     def _land_new_module(self):
         if self.new_module is not None:
@@ -201,15 +213,8 @@ class _ModuleArrivesMidScanPool(FakeLogPool):
         # Enough new modules that the newest id lands well past the baked mask's end.
         for i in range(64):
             self.new_module = self.device.get_module(f"late{i}")
-        bundle = make_bundle(
-            timestamps=[1, 2, 3],
-            devices=[self.device.id] * 3,
-            levels=[LogLevel.INFO.value] * 3,
-            modules=[self.known_module.id, self.new_module.id, self.known_module.id],
-            sequences=[1, 2, 3],
-            messages=["known a", "late module", "known b"],
-        )
-        self._segments = [FakeSegment(bundle)]
+        modules = [self.known_module.id, self.new_module.id, self.known_module.id]
+        self._segments = [FakeSegment(self._bundle(self.device, modules))]
         self._latest_seq = 3
 
     def get_reversed_snapshot_since(self, last_known_seq):
@@ -226,8 +231,9 @@ class _ModuleArrivesMidScanPool(FakeLogPool):
 
 
 class TestModuleNewerThanMask:
-    """A module registered after ensure_effective_mask has no slot in the mask. Its rows must be
-    hidden (the next scan rebakes the mask and shows them), not read past the mask's end."""
+    """A module registered after ensure_effective_mask has no slot in the mask. A scan stops at the
+    newest row stored before the bake, so it neither reads past the mask's end nor hides rows a
+    caller's watermark then moves past for good."""
 
     def _setup(self, id_registry, log_filter):
         device, module = esp32_wifi(id_registry)
@@ -235,31 +241,39 @@ class TestModuleNewerThanMask:
         scanner = make_scanner(id_registry, pool, log_filter)
         return scanner, pool
 
-    def test_scan_tail_hides_then_next_scan_shows(self, id_registry, log_filter):
+    def test_incremental_scan_tail_delivers_every_row_once(self, id_registry, log_filter):
         scanner, pool = self._setup(id_registry, log_filter)
 
-        consumer = RecordingConsumer()
-        scanner.scan_tail(start_seq=SEQ_NONE, max_rows=10, consume=consumer)
+        first = RecordingConsumer()
+        result = scanner.scan_tail(start_seq=SEQ_NONE, max_rows=10, consume=first)
         assert pool.new_module.id >= len(scanner.effective_mask)
-        assert consumer.all_seqs == [1, 3]
+        assert first.all_seqs == [1]
+        assert result.highest_seq_seen == 1
 
-        consumer = RecordingConsumer()
-        scanner.scan_tail(start_seq=SEQ_NONE, max_rows=10, consume=consumer)
-        assert consumer.all_seqs == [1, 2, 3]
+        second = RecordingConsumer()
+        scanner.scan_tail(start_seq=result.highest_seq_seen, max_rows=10, consume=second)
+        assert second.all_seqs == [2, 3]
 
-    def test_scan_history_window_hides_module_past_mask(self, id_registry, log_filter):
+    def test_history_paging_forward_delivers_every_row_once(self, id_registry, log_filter):
         scanner, pool = self._setup(id_registry, log_filter)
 
-        before = RecordingConsumer()
         after = RecordingConsumer()
         result = scanner.scan_history_window(
-            anchor_seq=3, before_cap=10, after_cap=10, consume_before=before, consume_after=after
+            before_cap=10, after_cap=10, consume_before=RecordingConsumer(), consume_after=after
         )
-
         assert pool.new_module.id >= len(scanner.effective_mask)
-        assert result.before_count == 1
-        assert before.all_seqs == [1]
-        assert after.all_seqs == [3]
+        assert after.all_seqs == [1]
+        assert result.newest_seq == 1
+
+        after = RecordingConsumer()
+        scanner.scan_history_window(
+            anchor_seq=result.newest_seq + 1,
+            before_cap=10,
+            after_cap=10,
+            consume_before=RecordingConsumer(),
+            consume_after=after,
+        )
+        assert after.all_seqs == [2, 3]
 
 
 class TestScanHistoryWindow:
