@@ -10,8 +10,8 @@ import time
 import numpy as np
 import pytest
 
-from blinkview.core import dtypes
 import blinkview.core.id_registry.tables as tables_mod
+from blinkview.core import dtypes
 from blinkview.core.id_registry.tables import IndexedStringTable
 
 
