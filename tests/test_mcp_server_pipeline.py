@@ -1137,7 +1137,9 @@ def test_a_plot_view_is_written_by_patch_and_opened(registry, run_dir, gui):
     )
 
     assert created["applied"] is True and created["changed"] == ["/plots/plot_battery"]
-    assert created["warnings"] == ["/plots/plot_battery/series/1/module: no module 'board.motor' has logged in this session"]
+    assert created["warnings"] == [
+        "/plots/plot_battery/series/1/module: no module 'board.motor' has logged in this session"
+    ]
     assert gui.config.get_by_path("/plots/plot_battery") == view
     assert _call(run_dir, "open_view", kind="plot", id="plot_battery") == {
         "kind": "plot",
@@ -1163,7 +1165,9 @@ def test_a_plot_view_is_written_by_patch_and_opened(registry, run_dir, gui):
             _call(run_dir, "apply_config_patch", target="gui", path=path, patch=[op])
     assert gui.config.get_full_config() == before
 
-    result = _call(run_dir, "apply_config_patch", target="gui", path=path, patch=[{"op": "add", "path": "/zoom", "value": 2}])
+    result = _call(
+        run_dir, "apply_config_patch", target="gui", path=path, patch=[{"op": "add", "path": "/zoom", "value": 2}]
+    )
     assert len(result["warnings"]) == 1 and "unknown key 'zoom' (a plot view has: " in result["warnings"][0]
 
     with pytest.raises(AgentApiError, match="no plot 'nope', have: \\['plot_battery'\\]"):
@@ -1271,6 +1275,35 @@ def test_read_logs_around_a_time_returns_the_lines_before_and_after_it(registry,
         "early 3",
         "the error",
     ]
+
+
+def test_read_logs_around_cursor_skips_lines_stored_while_it_read(registry, run_dir, device, monkeypatch):
+    """A line stored after read_logs starts but before its window scan is in the window: next_seq
+    must not hand it out again."""
+    from blinkview.core.log_fetch import LogTextFetcher
+    from blinkview.core.numpy_batch_manager import PooledLogBatch
+
+    _say(device, "first")
+    _wait_for(lambda: _call(run_dir, "read_logs", device="board", contains="first")["lines"], what="the line")
+    board = registry.id_registry.get_device("board")
+    real_fetch = LogTextFetcher.fetch_history_window
+
+    def store_a_line_first(self, **kwargs):
+        monkeypatch.setattr(LogTextFetcher, "fetch_history_window", real_fetch)
+        batch = registry.system_ctx.array_pool.create(
+            PooledLogBatch, 1, 256, has_levels=True, has_modules=True, has_devices=True
+        )
+        with batch:
+            ts = registry.now_ns()
+            batch.insert_any(ts, ts, b"landed", level=0, module=board.get_module("log").id, device=board.id)
+            registry.central.log_pool.batch_append(batch)
+        return real_fetch(self, **kwargs)
+
+    monkeypatch.setattr(LogTextFetcher, "fetch_history_window", store_a_line_first)
+    window = _call(run_dir, "read_logs", device="board", around="00:00:00", before=0, after=10)
+
+    assert _messages(window)[-1] == "landed"
+    assert _messages(_call(run_dir, "read_logs", device="board", after_seq=window["next_seq"])) == []
 
 
 def test_read_logs_around_rejects_bad_input(registry, run_dir, device):

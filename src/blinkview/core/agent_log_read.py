@@ -377,7 +377,6 @@ def read_logs(registry, args: dict, stop_is_set: Callable[[], bool] = lambda: Fa
         anchor_ts = _parse_time(around, tz_offset_sec)
         before = int(_number(args, "before", DEFAULT_AROUND_LINES, 0, hard_max_lines))
         after = int(_number(args, "after", DEFAULT_AROUND_LINES, 0, hard_max_lines))
-        latest = int(log_pool.latest_sequence())
         window = fetcher.fetch_history_window(
             anchor_ts=anchor_ts, before_cap=before, after_cap=after, format_cfg=format_cfg, tz_offset_sec=tz_offset_sec
         )
@@ -385,7 +384,9 @@ def read_logs(registry, args: dict, stop_is_set: Callable[[], bool] = lambda: Fa
         return finish(
             window.text,
             window.before_count + window.after_count,
-            window.newest_seq if more_after else latest,
+            # The scan's own bound, not the pool's latest sequence read before it: rows stored in
+            # between are in this reply already.
+            window.newest_seq if more_after else window.scanned_up_to,
             before_lines=window.before_count,  # the lines from here on are at or after 'around'
             after_lines=window.after_count,
             older_rows_exist=not window.reached_start,

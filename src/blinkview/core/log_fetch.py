@@ -64,6 +64,9 @@ class HistoryScanResult(NamedTuple):
     oldest_seq: Optional[int]
     newest_seq: Optional[int]
     reached_start: bool
+    # The newest sequence the scans may evaluate: an after scan not stopped by its cap covered
+    # every row up to it.
+    scanned_up_to: int
 
 
 class LogSegmentScanner:
@@ -329,7 +332,7 @@ class LogSegmentScanner:
         newest_seq = anchor_seq if has_seq_anchor else None
         if end_seq == dtypes.SEQ_NONE:
             # Nothing was stored when the mask was baked; SEQ_NONE as end_seq would mean unbounded.
-            return HistoryScanResult(0, 0, oldest_seq, newest_seq, True)
+            return HistoryScanResult(0, 0, oldest_seq, newest_seq, True, end_seq)
 
         if has_seq_anchor or has_ts_anchor:
             if has_seq_anchor:
@@ -434,7 +437,7 @@ class LogSegmentScanner:
                     newest_seq = int(segment.bundle.sequences[indices.array[match_count - 1]])
                     after_count += match_count
 
-        return HistoryScanResult(before_count, after_count, oldest_seq, newest_seq, reached_start)
+        return HistoryScanResult(before_count, after_count, oldest_seq, newest_seq, reached_start, end_seq)
 
     @staticmethod
     @register_warmup
@@ -519,6 +522,7 @@ class HistoryFetchResult(NamedTuple):
     newest_seq: Optional[int]
     reached_start: bool
     text: str
+    scanned_up_to: int
 
 
 class LogTextFetcher:
@@ -624,6 +628,7 @@ class LogTextFetcher:
             result.newest_seq,
             result.reached_start,
             text_result,
+            result.scanned_up_to,
         )
 
     @staticmethod
