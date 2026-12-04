@@ -135,3 +135,42 @@ def test_other_device_waits_for_held_registration(monkeypatch, full_registry):
     assert not blocked.is_alive()
     assert reg.module_count() == reg._module_id_counter == base + 2
     assert all(i in reg.modules for i in range(reg.module_count()))
+
+
+def test_dump_during_registration_finds_every_logged_module(monkeypatch):
+    """A session rotation dumps the discovery log while readers register. The module event is logged
+    inside register_new_modules, before path_lookup is published; a dump in that window raised KeyError
+    and the session was left without its id_registry.json."""
+    reg = IDRegistry(NumpyArrayPool())
+    dev = reg.get_device("d")
+    registered, release = threading.Event(), threading.Event()
+    original = IDRegistry.register_new_modules
+
+    def held_after_logging(self, data):
+        original(self, data)
+        if not registered.is_set():
+            registered.set()
+            release.wait(HOLD_TIMEOUT_S)
+
+    monkeypatch.setattr(IDRegistry, "register_new_modules", held_after_logging)
+    registering = threading.Thread(target=dev.get_module, args=("late",), daemon=True)
+    registering.start()
+    assert registered.wait(HOLD_TIMEOUT_S)
+
+    result = {}
+
+    def dump():
+        try:
+            result["log"] = reg.dump_discovery_log()
+        except Exception as e:  # noqa: BLE001 - the failure under test
+            result["error"] = e
+
+    dumping = threading.Thread(target=dump, daemon=True)
+    dumping.start()
+    dumping.join(0.2)  # without the lock the dump finishes here, inside the window
+    release.set()
+    dumping.join(HOLD_TIMEOUT_S)
+    registering.join(HOLD_TIMEOUT_S)
+
+    assert "error" not in result, result.get("error")
+    assert any(e[0] == "module" and e[2] == "late" for e in result["log"])

@@ -385,14 +385,17 @@ class IDRegistry:
         is_essential]`. The essential flags are the *current* ones (not creation-time), since
         loggers flip a module's flag via set_essential() after it was created - without them a
         replayed SYSTEM device would come back essential and its logs would ignore Show Hidden."""
-        dumped = []
-        for event in self.discovery_log:
-            if event[0] == "device":
-                dumped.append([*event, bool(self.device_lookup[event[1]].default_essential)])
-            else:
-                module = self.device_lookup[event[1]].path_lookup[event[2]]
-                dumped.append([*event, bool(self._essential_array[module.id])])
-        return dumped
+        # Under the lock: a session rotation dumps while readers register, and an event is logged
+        # before device_lookup / path_lookup are published, both within this lock.
+        with self._lock:
+            dumped = []
+            for event in self.discovery_log:
+                if event[0] == "device":
+                    dumped.append([*event, bool(self.device_lookup[event[1]].default_essential)])
+                else:
+                    module = self.device_lookup[event[1]].path_lookup[event[2]]
+                    dumped.append([*event, bool(self._essential_array[module.id])])
+            return dumped
 
     def replay_discovery_log(self, log: List[list]) -> None:
         """Reconstructs device/module ids on a fresh IDRegistry by replaying a previously

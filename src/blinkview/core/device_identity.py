@@ -195,12 +195,13 @@ class DeviceIdentity:
                 if new_registrations:
                     self.id_registry.register_new_modules([(node, parent.id) for node, parent in new_registrations])
 
-            # Published only now: path_lookup is read without the lock, and a module found there before
-            # registration would carry an id beyond module_count().
-            for node, parent in new_registrations:
-                self.path_lookup[node.name] = node
-                parent.submodules[node.short_name] = node
-                parent.submodule_list.append(node)
+                # Published only after registration: path_lookup is read without the lock, and a module found
+                # there before it would carry an id beyond module_count(). Still under the registry lock, so
+                # dump_discovery_log (which holds it) finds every logged module here.
+                for node, parent in new_registrations:
+                    self.path_lookup[node.name] = node
+                    parent.submodules[node.short_name] = node
+                    parent.submodule_list.append(node)
 
             if new_registrations:
                 end_time = perf_counter_ns()
