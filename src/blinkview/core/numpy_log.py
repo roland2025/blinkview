@@ -878,12 +878,14 @@ def fetch_telemetry_arrays(
     if effective_mask is None:
         effective_mask = np.zeros(target_module_int + 1, dtype=dtypes.LEVEL_TYPE)
 
+    # Every row up to it has a refreshed segment cache; newer ones can sit in a segment whose
+    # cache (and so the watermark) doesn't cover them yet, and would be extracted twice.
+    end_seq = int(log_pool.latest_sequence())
+
     # CRITICAL: Ensure this is from contextlib, not typing
     with ExitStack() as stack:
-        # 1. Acquire Snapshot
         segments = stack.enter_context(log_pool.get_reversed_snapshot())
 
-        # 2. Acquire Pool Memory
         # These handles are context managers; ExitStack will call __exit__ (release)
         times_handle = stack.enter_context(array_pool.get(max_points, dtype=dtypes.PLOT_TS_TYPE))
         times_int64_handle = stack.enter_context(array_pool.get(max_points, dtype=np.int64))  # NEW
@@ -897,8 +899,9 @@ def fetch_telemetry_arrays(
         curr_write_idx = max_points
         new_watermark = start_seq
 
-        # 3. Extraction (Reverse-to-End)
-        if segments:
+        # Extraction (Reverse-to-End)
+        if end_seq > start_seq:
+            first_segment = True
             for segment in segments:
                 if curr_write_idx <= 0:
                     break
@@ -906,13 +909,15 @@ def fetch_telemetry_arrays(
                 if segment.size == 0 or segment_last_sequence_id <= start_seq:
                     break
 
-                if new_watermark == start_seq:
-                    new_watermark = segment_last_sequence_id
+                if first_segment:
+                    new_watermark = min(segment_last_sequence_id, end_seq)
+                    first_segment = False
 
                 curr_write_idx = nb_extract_telemetry_segment_to_end(
                     segment.bundle,
                     target_module_int,
                     dtypes.SEQ_TYPE(start_seq),
+                    dtypes.SEQ_TYPE(end_seq),
                     num_channels,
                     out_times,
                     out_times_int64,
@@ -921,8 +926,11 @@ def fetch_telemetry_arrays(
                     curr_write_idx,
                     effective_mask,
                 )
+            else:
+                # Every segment was scanned: no stored row up to the bound is left unseen.
+                new_watermark = end_seq
 
-        # 4. Yield result (even if empty)
+        # Yield result (even if empty)
         yield TelemetryBatch(
             times=out_times[curr_write_idx:],
             times_int64=out_times_int64[curr_write_idx:],

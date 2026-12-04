@@ -119,6 +119,7 @@ def nb_extract_telemetry_segment_to_end(
     segment: LogBundle,
     target_module: int,
     start_seq: dtypes.SEQ_TYPE,
+    end_seq: dtypes.SEQ_TYPE,  # inclusive; newer rows are left for the next call
     num_channels: int,
     out_times: np.ndarray,  # Full max_points size
     out_times_int64: np.ndarray,
@@ -153,8 +154,13 @@ def nb_extract_telemetry_segment_to_end(
         if write_idx <= 0:
             break
 
-        # Stop if we hit the watermark (data we already have)
         seq = seqs[i]
+        # Past the caller's bound: a row the segment holds before its cached last sequence (the
+        # caller's watermark) covers it.
+        if seq > end_seq:
+            continue
+
+        # Stop if we hit the watermark (data we already have)
         if seq <= start_seq != SEQ_NONE:
             break
 

@@ -9,7 +9,7 @@ import numpy as np
 from blinkview.core import dtypes
 from blinkview.core.dtypes import TS_UNSPECIFIED
 from blinkview.core.numpy_batch_manager import PooledLogBatch
-from blinkview.core.numpy_log import fetch_telemetry_window
+from blinkview.core.numpy_log import allocate_telemetry_workspace, fetch_telemetry_arrays, fetch_telemetry_window
 from blinkview.core.types.telemetry import TsWindowBundle
 from blinkview.ops.telemetry import (
     nb_extract_telemetry_segment_window_backward,
@@ -247,6 +247,45 @@ def test_fetch_telemetry_window_end_to_end_against_a_real_pool():
     assert got_values == values  # anchor row included exactly once, everything ascending
     assert got_times == timestamps
     assert got_times == sorted(got_times)
+
+
+def test_fetch_telemetry_arrays_does_not_extract_a_row_twice_mid_append(monkeypatch):
+    """batch_append raises a segment's size before it refreshes the segment's cached last sequence
+    and bumps the pool's sequence: a fetch in between must leave those rows to the next one."""
+    array_pool, log_pool = make_real_log_pool()
+    temp_floats = allocate_telemetry_workspace(1)
+
+    def append(values):
+        batch = array_pool.create(
+            PooledLogBatch, len(values), 4096, has_levels=True, has_modules=True, has_devices=True
+        )
+        with batch:
+            for v in values:
+                batch.insert_any(1000 + v, 1000 + v, f"{v}.0".encode(), level=0, module=MODULE_A, device=0)
+            log_pool.batch_append(batch)
+
+    def fetch(start_seq):
+        with fetch_telemetry_arrays(array_pool, log_pool, MODULE_A, start_seq, 1, temp_floats, 100) as batch:
+            return [int(v) for v in batch.values[:, 0]], int(batch.watermark)
+
+    append([1, 2, 3])
+    plotted, watermark = fetch(dtypes.SEQ_NONE)
+    append([4, 5, 6])
+
+    real_note = PooledLogBatch.note_appended_rows
+    monkeypatch.setattr(PooledLogBatch, "note_appended_rows", lambda self, n: None)
+    append([7, 8, 9])
+    monkeypatch.setattr(PooledLogBatch, "note_appended_rows", real_note)
+    log_pool.sequence -= 3
+    # Caught mid-append: rows 7-9 are in the segment, its cache and the pool's sequence are not.
+    new, watermark = fetch(watermark)
+    plotted += new
+    log_pool.active_segment.note_appended_rows(3)
+    log_pool.sequence += 3
+
+    plotted += fetch(watermark)[0]
+
+    assert plotted == [1, 2, 3, 4, 5, 6, 7, 8, 9]
 
 
 def test_fetch_telemetry_window_caps_each_side_independently():
