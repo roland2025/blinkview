@@ -1061,10 +1061,8 @@ def nb_ref_parse_adb_tag(buffer, start_cursor, end_cursor, out_b, out_idx, track
             if mod_id == -1:
                 return -1
             out_b.modules[out_idx] = mod_id
-        else:
-            out_b.modules[out_idx] = 0
-    else:
-        out_b.modules[out_idx] = 0
+    # Behaviour change mirrored from nb_parse_adb_tag (06d6327), not a fast path: a tag-less line keeps
+    # the row's default module instead of module 0.
 
     if meta_type == 1:
         peek_idx = actual_end + 1
