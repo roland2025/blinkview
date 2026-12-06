@@ -54,6 +54,9 @@ class FakeRegistry:
     def get_reference_target(self, ref_id):
         return self._targets.get(ref_id)
 
+    def link_referrers(self, item_id, item):
+        pass  # covered against the real Registry in test_pipeline_runtime_relink.py
+
 
 class FakePipeline:
     def __init__(self, config, reference_id=None):

@@ -86,6 +86,7 @@ class PipelineManager:
 
                     if not self.needs_delayed_init and item.enabled:
                         self.apply_target(item_id, item)
+                        registry.link_referrers(item_id, item)
                         item.start()
 
                     self.subscribe(name, item)

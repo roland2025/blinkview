@@ -78,6 +78,7 @@ class SourcesManager:
 
                     if not self.needs_delayed_init and item.enabled:
                         self.apply_target(item_id, item)
+                        registry.link_referrers(item_id, item)
                 elif not changed and source_config == self._applied_configs.get(item_id):
                     continue
                 else:

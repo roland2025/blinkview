@@ -118,6 +118,19 @@ class BaseParser(BaseDaemon):
         except Exception as e:
             self.logger.exception("failed to load timesync.", exc=e)
 
+    def untrack_subscription(self, source_obj):
+        super().untrack_subscription(source_obj)
+        # A syncer whose reader no longer feeds this pipeline (sources_ re-pointed, the source
+        # deleted) would keep pinging that other device and stamp these rows with its clock.
+        syncer = self.time_syncer
+        if syncer is None or getattr(getattr(syncer, "local", None), "source", None) is not source_obj:
+            return
+        try:
+            self._remove_time_syncer()
+            self._load_time_syncer()
+        except Exception as e:
+            self.logger.exception("failed to reload timesync.", exc=e)
+
     def _load_time_syncer(self):
         """Builds the time syncer when the `time_sync` setting is enabled. Its `type` picks the
         syncer; without one, the syncer is the one this pipeline's source declares

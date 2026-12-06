@@ -93,6 +93,14 @@ def _param_field_type(factories, data: dict, path: str):
     return schema_field_type(factories.get_schema(category, item_type), parts[2:])
 
 
+def _link_ids(item, attr_name: str) -> set:
+    """An item's sources_/targets_ as a set of ids (the config allows a lone string)."""
+    val = getattr(item, attr_name, None)
+    if isinstance(val, str):
+        return {val}
+    return set(val) if val else set()
+
+
 class Registry:
     def __init__(
         self,
@@ -1072,6 +1080,25 @@ class Registry:
             return self.reorder
 
         return None
+
+    def link_referrers(self, item_id: str, item) -> None:
+        """Links a source or pipeline built at runtime to the enabled items that already name it in
+        their sources_/targets_. Those links are made from the naming item's side, at startup or
+        when its own config changes, so neither happens when only the named item is created: a
+        source deleted and added back (an undo, an agent's remove + add) streamed nowhere."""
+        if self.get_reference_target(item_id) is not item:
+            return  # shadowed: a pipeline with the same id is what the references resolve to
+
+        for manager, items_attr in ((self.sources, "sources"), (self.pipelines, "pipelines")):
+            if manager is None:
+                continue
+            for other in list(getattr(manager, items_attr).values()):
+                if other is item or not getattr(other, "enabled", False):
+                    continue
+                if item_id in _link_ids(other, "sources_"):
+                    item.subscribe(other)
+                if item_id in _link_ids(other, "targets_"):
+                    other.subscribe(item)
 
     def get_reference_target(self, target_id: str):
         if self.pipelines is not None:

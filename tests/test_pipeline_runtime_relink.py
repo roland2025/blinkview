@@ -14,10 +14,12 @@ never streamed until an app restart. The pipeline was also subscribed to its own
 applied the new sources_ first and the manager's old/new link diff came out empty."""
 
 import json
+import threading
 import time
 
 import pytest
 
+from blinkview.core.base_daemon import BaseDaemon
 from tests.fakes.real_registry import make_real_registry
 
 
@@ -197,3 +199,111 @@ class TestPipelineAddedWithUnknownReference:
             _poll_for_message(reg.central.log_pool, reg.id_registry.get_device("p").id, b"from new source")
         finally:
             reg.stop()
+
+
+class TestRelinkRecreatedItems:
+    """A source or pipeline built at runtime was linked only through its own sources_/targets_;
+    the items that named it were linked from their side at startup and never again."""
+
+    def test_a_source_deleted_and_added_back_streams_again(self, tmp_path, data_files):
+        _old, new = data_files
+        src = _binary_source(new, "bin")
+        _write_profile(
+            tmp_path,
+            sources={"src_1": src},
+            pipelines={"pipe_1": {"enabled": True, "type": "default", "name": "p", "sources_": ["src_1"]}},
+        )
+        reg = make_real_registry(tmp_path, "readd_source", start=True)
+        try:
+            pipe = reg.pipelines.get("pipe_1")
+            old_src = reg.sources.get("src_1")
+
+            reg.config.apply_patch("/sources", [{"op": "remove", "path": "/src_1"}])
+            assert old_src not in pipe._subscriptions
+            reg.config.apply_patch("/sources", [{"op": "add", "path": "/src_1", "value": src}])
+
+            new_src = reg.sources.get("src_1")
+            assert new_src is not old_src
+            assert pipe in new_src.subscribers
+            assert pipe._subscriptions == [new_src]
+
+            reg.central.log_pool.clear()
+            _poll_for_message(reg.central.log_pool, reg.id_registry.get_device("p").id, b"from new source")
+        finally:
+            reg.stop()
+
+    def test_a_pipeline_added_before_its_source_streams_once_the_source_is_added(self, tmp_path, data_files):
+        _old, new = data_files
+        _write_profile(tmp_path, sources={}, pipelines={})
+        reg = make_real_registry(tmp_path, "source_after_pipeline", start=True)
+        try:
+            reg.config.apply_patch(
+                "/pipelines",
+                [
+                    {
+                        "op": "add",
+                        "path": "/pipe_1",
+                        "value": {"enabled": True, "type": "default", "name": "p", "sources_": ["src_1"]},
+                    }
+                ],
+            )
+            reg.config.apply_patch("/sources", [{"op": "add", "path": "/src_1", "value": _binary_source(new, "bin")}])
+
+            assert reg.pipelines.get("pipe_1") in reg.sources.get("src_1").subscribers
+            _poll_for_message(reg.central.log_pool, reg.id_registry.get_device("p").id, b"from new source")
+        finally:
+            reg.stop()
+
+    def test_a_source_whose_targets_name_a_new_pipeline_sends_to_it(self, tmp_path):
+        """Only the Benchmark source declares targets_; a stand-in keeps it from streaming."""
+        _write_profile(tmp_path, sources={}, pipelines={})
+        reg = make_real_registry(tmp_path, "target_added_later", start=True)
+        try:
+            sender = BaseDaemon()
+            sender.enabled = True
+            sender.targets_ = ["pipe_b"]
+            reg.sources.sources["bench_1"] = sender
+
+            reg.config.apply_patch(
+                "/pipelines",
+                [{"op": "add", "path": "/pipe_b", "value": {"enabled": True, "type": "default", "name": "b"}}],
+            )
+
+            assert reg.pipelines.get("pipe_b") in sender.subscribers
+        finally:
+            reg.sources.sources.pop("bench_1", None)
+            reg.stop()
+
+
+class TestRemovePipelineOfAnAdbSource:
+    def test_deleting_the_pipeline_does_not_hang_the_config_thread(self, tmp_path):
+        """Regression: the pipeline's clear_all_links held its subscriber lock while it unsubscribed
+        from the AdbReader, whose unsubscribe detaches the process monitor it hung on the pipeline,
+        which unsubscribes from the pipeline: the Settings Apply / MCP thread hung for good."""
+        _write_profile(
+            tmp_path,
+            # Disabled: the reader is built and linked but never talks to an adb server
+            sources={"adb_1": {"enabled": False, "type": "adb", "name": "phone"}},
+            pipelines={"pipe_1": {"enabled": True, "type": "default", "name": "p", "sources_": ["adb_1"]}},
+        )
+        reg = make_real_registry(tmp_path, "remove_adb_pipeline", start=True)
+        worker = None
+        try:
+            reader = reg.sources.get("adb_1")
+            pipe = reg.pipelines.get("pipe_1")
+            assert pipe in reader._process_monitors  # the monitor whose detach called back in
+
+            worker = threading.Thread(
+                target=reg.config.apply_patch, args=("/pipelines", [{"op": "remove", "path": "/pipe_1"}]), daemon=True
+            )
+            worker.start()
+            worker.join(timeout=15)
+
+            assert not worker.is_alive(), "removing the pipeline deadlocked"
+            assert pipe not in reader.subscribers
+            assert reader._process_monitors == {}
+            assert not pipe._children
+        finally:
+            # A deadlocked worker still holds the pipeline's lock, and stop() would hang on it too
+            if worker is None or not worker.is_alive():
+                reg.stop()

@@ -120,6 +120,9 @@ class FakeRegistry:
     def get_reference_target(self, ref_id):
         return self.targets.get(ref_id)
 
+    def link_referrers(self, item_id, item):
+        pass  # covered against the real Registry in test_pipeline_runtime_relink.py
+
 
 def make_manager(registry=None, factories=None):
     mgr = SourcesManager()

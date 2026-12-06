@@ -255,11 +255,18 @@ class BaseDaemon:
 
     def unsubscribe(self, subscriber):
         with self._subscribers_lock:
-            if subscriber in self.subscribers:
-                reference_id = getattr(subscriber, "reference_id", subscriber.__class__.__name__)
-                if self.logger:
-                    self.logger.info("Subscriber: '%s' removed", reference_id)
-                self.subscribers.remove(subscriber)
+            if subscriber not in self.subscribers:
+                return
+            reference_id = getattr(subscriber, "reference_id", subscriber.__class__.__name__)
+            if self.logger:
+                self.logger.info("Subscriber: '%s' removed", reference_id)
+            self.subscribers.remove(subscriber)
+        # A stale upstream misleads whoever picks one from the list (a pipeline's time syncer pings
+        # through it). Called after the lock is released: the subscriber's untrack can call back
+        # into this daemon.
+        untrack = getattr(subscriber, "untrack_subscription", None)
+        if untrack is not None:
+            untrack(self)
 
     def distribute(self, batch: PooledLogBatch):
         with self._subscribers_lock:
@@ -291,19 +298,32 @@ class BaseDaemon:
             if source_obj not in self._subscriptions:
                 self._subscriptions.append(source_obj)
 
-    def clear_all_links(self):
-        """Standardized cleanup for stopping the daemon."""
+    def untrack_subscription(self, source_obj):
+        """Forgets an upstream source that no longer sends to this daemon."""
         with self._subscribers_lock:
-            for source in self._subscriptions:
-                # Assuming your sources have a standard disconnect/unsubscribe method
-                try:
-                    source.unsubscribe(self)
-                except AttributeError:
-                    pass
-            self._subscriptions.clear()
+            if source_obj in self._subscriptions:
+                self._subscriptions.remove(source_obj)
 
+    def clear_all_links(self):
+        """Unlinks a removed daemon: its upstreams stop sending to it, and its subscribers forget it
+        as an upstream. The calls go out after the lock is released, since _subscribers_lock isn't
+        reentrant and an upstream's unsubscribe can call back in (AdbReader detaches the process
+        monitor it hung on this pipeline, which unsubscribes from it)."""
         with self._subscribers_lock:
+            sources = list(self._subscriptions)
+            self._subscriptions.clear()
+            subscribers = list(self.subscribers)
             self.subscribers.clear()
+
+        for source in sources:
+            unsubscribe = getattr(source, "unsubscribe", None)
+            if unsubscribe is not None:
+                unsubscribe(self)
+
+        for subscriber in subscribers:
+            untrack = getattr(subscriber, "untrack_subscription", None)
+            if untrack is not None:
+                untrack(self)
 
     @classmethod
     def new_daemon(cls, name, kind, enabled=True, prefix=None, parent: dict = None):

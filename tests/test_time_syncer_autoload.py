@@ -128,6 +128,35 @@ class TestEnabledWithoutType:
         assert syncer in pipeline.subscribers
         assert syncer in pipeline._children
 
+    def test_repointing_the_pipeline_moves_the_syncer_to_the_new_source(self, id_registry):
+        """Regression: the kept syncer went on pinging the old source (a pipeline's link diff
+        unsubscribes the old reader and subscribes the new one), so the new board's rows were
+        stamped with the old board's clock."""
+        pipeline = make_pipeline(id_registry, time_sync=AUTO)
+        old_source, new_source = FakeReader("serial_time_syncer"), FakeReader("serial_time_syncer")
+        old_source.subscribe(pipeline)
+        old_syncer = pipeline.time_syncer
+
+        old_source.unsubscribe(pipeline)
+        new_source.subscribe(pipeline)
+
+        assert pipeline._subscriptions == [new_source]
+        assert pipeline.time_syncer is not old_syncer
+        assert pipeline.time_syncer.local.source is new_source
+        assert old_syncer not in pipeline.subscribers
+        assert old_syncer not in pipeline._children
+
+    def test_dropping_another_source_keeps_the_syncer(self, id_registry):
+        pipeline = make_pipeline(id_registry, time_sync=AUTO)
+        synced, other = FakeReader("serial_time_syncer"), FakeReader(None)
+        synced.subscribe(pipeline)
+        other.subscribe(pipeline)
+        syncer = pipeline.time_syncer
+
+        other.unsubscribe(pipeline)
+
+        assert pipeline.time_syncer is syncer
+
 
 class TestEngineAsymmetry:
     @pytest.mark.parametrize("value, stored", [(300_000, 300_000), (0, 1), (-5, 1), (2_000_000, 1_000_000)])

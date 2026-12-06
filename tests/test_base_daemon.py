@@ -275,6 +275,44 @@ class TestSubscribers:
         daemon.track_subscription(object())  # no unsubscribe method
         daemon.clear_all_links()  # must not raise
 
+    def test_unsubscribe_makes_the_subscriber_forget_the_source(self):
+        """A stale upstream was what a re-pointed pipeline's time syncer kept pinging through."""
+        source, sub = make_daemon(), make_daemon()
+        source.subscribe(sub)
+        assert sub._subscriptions == [source]
+
+        source.unsubscribe(sub)
+
+        assert sub._subscriptions == []
+
+    def test_clear_all_links_makes_its_subscribers_forget_it(self):
+        removed, downstream = make_daemon(), make_daemon()
+        removed.subscribe(downstream)
+
+        removed.clear_all_links()
+
+        assert downstream._subscriptions == []
+
+    def test_clear_all_links_survives_an_upstream_that_calls_back_in(self):
+        """Regression: deleting a pipeline that read an ADB source hung the config thread. The
+        reader's unsubscribe detaches the process monitor it hung on the pipeline, which
+        unsubscribes from the pipeline - re-taking the lock clear_all_links held."""
+        daemon = make_daemon()
+        helper = object()
+        daemon.subscribe(helper)
+
+        class CallsBack:
+            def unsubscribe(self, who):
+                who.unsubscribe(helper)
+
+        daemon.track_subscription(CallsBack())
+
+        worker = threading.Thread(target=daemon.clear_all_links, daemon=True)
+        worker.start()
+        worker.join(timeout=5)
+
+        assert not worker.is_alive(), "clear_all_links deadlocked"
+
 
 class TestChildren:
     def test_register_child_adds_it_once(self):
