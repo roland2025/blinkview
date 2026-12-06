@@ -132,6 +132,9 @@ class CircularLogPool:
         # first, each holding a reference of the pool's own. Snapshots read them between the cold
         # and hot tiers: without them a scan in that window would skip their rows.
         self._archiving: deque[PooledLogBatch] = deque()
+        # Segments clear() took out of _archiving while their write was still running, with the
+        # pool's reference: _handle_archived throws their cold copies away.
+        self._discarded_archiving: deque[PooledLogBatch] = deque()
         self._logger = logger
         self._archiver: Optional["ColdStorageArchiver"] = None
         # Paths that failed to delete on a previous eviction - typically because a concurrent
@@ -294,7 +297,11 @@ class CircularLogPool:
         to_evict = None
         with self._lock:
             listed = _remove_by_identity(self._archiving, source)
-            if cold_segment is not None:
+            if not listed and _remove_by_identity(self._discarded_archiving, source):
+                # Its rows predate clear()'s reset numbering.
+                listed = True
+                to_evict = cold_segment
+            elif cold_segment is not None:
                 self.cold_segments.append(cold_segment)
                 if len(self.cold_segments) > self.cold_max_pieces:
                     to_evict = self.cold_segments.popleft()
@@ -602,8 +609,9 @@ class CircularLogPool:
             while self.cold_segments:
                 self.cold_segments.popleft().release()
             # Only non-empty if stop() timed out on a stalled write.
-            while self._archiving:
-                self._archiving.popleft().release()
+            for listed in (self._archiving, self._discarded_archiving):
+                while listed:
+                    listed.popleft().release()
             self.active_segment = None
             evicted = self._take_evicted()  # only non-empty if a batch_append raised before releasing them
 
@@ -637,13 +645,17 @@ class CircularLogPool:
         old_cold: list[PooledLogBatch] = []
         old_cold_lock = Lock()
         old_archiving: list[PooledLogBatch] = []
+        old_discarded: list[PooledLogBatch] = []
+        stale_cold: list[PooledLogBatch] = []
 
-        def _collect_old(_source: PooledLogBatch, cold_segment: Optional[PooledLogBatch]):
-            # _source is in old_archiving (or still in self._archiving until the swap below).
+        def _collect_old(source: PooledLogBatch, cold_segment: Optional[PooledLogBatch]):
+            # source is in old_archiving/old_discarded, or still in the pool's lists until the swap.
             if cold_segment is None:
                 return
+            with self._lock:
+                discarded = any(seg is source for seg in chain(self._discarded_archiving, old_discarded))
             with old_cold_lock:
-                old_cold.append(cold_segment)
+                (stale_cold if discarded else old_cold).append(cold_segment)
 
         # Before taking self._lock (see set_on_archived's docstring): from here on, anything the
         # old archiver finishes writing - including hot segments evicted by batch_append in the
@@ -657,6 +669,8 @@ class CircularLogPool:
             with old_cold_lock:
                 old_cold.extend(self.cold_segments)
             old_archiving.extend(self._archiving)
+            old_discarded.extend(self._discarded_archiving)
+            self._discarded_archiving.clear()
             self.segments.clear()
             self.cold_segments.clear()
             self._archiving.clear()
@@ -688,11 +702,14 @@ class CircularLogPool:
         # Drain completely (timeout=None) - every hot segment handed over above must be on disk
         # and collected before the old tier is released.
         old_archiver.stop(timeout=None)
-        for seg in old_archiving:
+        for seg in chain(old_archiving, old_discarded):
             seg.release()  # the pool's references; their cold copies went to _collect_old
         with old_cold_lock:
             to_release = list(old_cold)
             old_cold.clear()
+            to_delete = list(stale_cold)
+        for cold_segment in to_delete:
+            self._evict_cold_segment(cold_segment)  # rows from before a clear(), never kept
         for cold_segment in to_release:
             if persist:
                 cold_segment.release()  # file stays - it's the old session's archive now
@@ -755,6 +772,9 @@ class CircularLogPool:
 
             evicted_cold = list(self.cold_segments)
             self.cold_segments.clear()
+            # Their writes still finish; _handle_archived then discards the cold copies.
+            self._discarded_archiving.extend(self._archiving)
+            self._archiving.clear()
 
             self.segment_counter = 0
             self.sequence = SEQ_NONE

@@ -334,6 +334,54 @@ class TestSegmentBeingArchived:
         assert snapshot_seqs(cold_log_pool) == [1, 2, 3]
         assert wait_for(lambda: source._ref_count == 0)  # neither the pool nor the archiver holds it
 
+    def test_a_write_finishing_after_clear_is_discarded(self, cold_log_pool, global_pool, paused_archiver):
+        entered, release = paused_archiver
+        push_rows(cold_log_pool, global_pool, 3, ts_start=3000)
+        assert entered.wait(5.0)
+        with cold_log_pool._lock:
+            source = cold_log_pool._archiving[0]
+
+        cold_log_pool.clear()
+        assert snapshot_seqs(cold_log_pool) == []
+        release.set()
+
+        # The old seq 1 must not come back into the cleared pool, whose numbering restarted.
+        assert wait_for(lambda: source._ref_count == 0)
+        assert not cold_log_pool.cold_segments
+        assert not list(cold_log_pool._archiver.storage_dir.glob("*.blkseg"))
+        push_rows(cold_log_pool, global_pool, 1, ts_start=4000)
+        assert snapshot_seqs(cold_log_pool) == [1]
+
+    def test_a_persisting_rotation_does_not_keep_a_write_discarded_by_clear(
+        self, global_pool, tmp_path, paused_archiver
+    ):
+        entered, release = paused_archiver
+        old_dir = tmp_path / "old"
+        pool = CircularLogPool(
+            global_pool,
+            max_pieces=2,
+            cold_max_pieces=4,
+            cold_storage_dir=str(old_dir),
+            final_buffer_bytes=1024,
+            persist_cold_storage=True,
+        )
+        pool.segment_capacity = 1
+        pool._optimized = True
+        pool.clear()
+        push_rows(pool, global_pool, 3, ts_start=3000)
+        assert entered.wait(5.0)
+        pool.clear()
+
+        # rotate_session waits for the old archiver to drain, so the write is released meanwhile.
+        rotation = threading.Thread(target=pool.rotate_session, args=(tmp_path / "new",))
+        rotation.start()
+        release.set()
+        rotation.join(10.0)
+        assert not rotation.is_alive()
+
+        assert list(old_dir.glob("*.blkseg")) == []
+        pool.release_all()
+
     def test_a_failed_write_drops_the_segment(self, cold_log_pool, global_pool, monkeypatch):
         import blinkview.core.cold_storage_archiver as archiver_module
 
