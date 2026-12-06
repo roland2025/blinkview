@@ -77,7 +77,7 @@ class TestStatsChild:
 
         stats.debug("mb_s=%s", 1)
 
-        assert [(ctx, msg) for _, ctx, _, msg in lines] == [("central.stats", "mb_s=1")]
+        assert [(ctx, msg) for _, ctx, _, msg, _essential in lines] == [("central.stats", "mb_s=1")]
 
 
 def test_no_stats_or_tuner_logger_bypasses_stats_child():
@@ -185,7 +185,7 @@ class TestConsoleTracing:
         out = capsys.readouterr().out
         assert "tm_ms" not in out
         assert "pool is full" in out
-        assert [msg for _ts, _ctx, _level, msg in queued] == ["id=0 tm_ms=0.03", "pool is full"]
+        assert [msg for _ts, _ctx, _level, msg, _essential in queued] == ["id=0 tm_ms=0.03", "pool is full"]
 
     def test_print_logger_prints_everything_in_dev_mode(self, dev_mode, capsys):
         dev_mode(True)

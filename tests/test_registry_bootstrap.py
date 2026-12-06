@@ -112,6 +112,24 @@ class TestFreshBootstrap:
             registry.stop()
 
 
+class TestTempLogDump:
+    def test_an_essential_pre_init_logger_registers_an_essential_module(self, tmp_path):
+        """The SYSTEM device's modules default to non-essential; a PrintLogger created with
+        essential=True before the registry initialised must keep that flag once replayed."""
+        registry = Registry(session_name="temp_log_essential_test", log_dir=tmp_path, config_path=tmp_path / "c.json")
+        try:
+            registry.logger_creator("earlyprobe", essential=True)().info("before init")
+            registry.logger_creator("earlyplain")().info("before init")
+
+            registry.configure_system()
+
+            lookup = registry.system_device.path_lookup
+            assert lookup["earlyprobe"].is_essential is True
+            assert lookup["earlyplain"].is_essential is False
+        finally:
+            registry.stop()
+
+
 class TestReplayModeSkipsTempLogDump:
     """_dump_temp_logs() (registry.py ~658) used to unconditionally flush PrintLogger messages
     buffered before central storage existed into central.log_pool - real wall-clock "now"

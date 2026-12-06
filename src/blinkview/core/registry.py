@@ -873,8 +873,8 @@ class Registry:
 
         while True:
             try:
-                timestamp, module_name, level_id, msg = get_nowait()
-                log_append(timestamp, level_id.value, get_module(module_name).id, msg)
+                timestamp, module_name, level_id, msg, essential = get_nowait()
+                log_append(timestamp, level_id.value, get_module(module_name, essential=essential).id, msg)
             except Exception:
                 break
 

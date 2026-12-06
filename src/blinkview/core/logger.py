@@ -227,6 +227,7 @@ class PrintLogger(BaseLogger):
         localtime_ = localtime
         print_ = print
         ctx_ = self.ctx
+        essential_ = essential
         q_put = self.queue_put
         t_ns = self.time_ns
 
@@ -242,7 +243,7 @@ class PrintLogger(BaseLogger):
                 print_(f"{t} {level_name} SYSTEM {ctx_} \t{msg}")
 
             if q_put is not None and t_ns is not None:
-                q_put((t_ns(), ctx_, level_name, msg))
+                q_put((t_ns(), ctx_, level_name, msg, essential_))
 
         self.log = fast_log
 
