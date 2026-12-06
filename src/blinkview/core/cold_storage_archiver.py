@@ -29,7 +29,7 @@ class ColdStorageArchiver:
     def __init__(
         self,
         storage_dir: Union[str, Path],
-        on_archived: Callable[[PooledLogBatch], None],
+        on_archived: Callable[[PooledLogBatch, Optional[PooledLogBatch]], None],
         queue_depth: int = 4,
         logger=None,
         persist: bool = False,
@@ -97,8 +97,10 @@ class ColdStorageArchiver:
     def storage_dir(self) -> Path:
         return self._dir
 
-    def set_on_archived(self, on_archived: Callable[[PooledLogBatch], None]) -> None:
-        """Replaces the archived-segment callback. Once this returns, every later archived
+    def set_on_archived(self, on_archived: Callable[[PooledLogBatch, Optional[PooledLogBatch]], None]) -> None:
+        """Replaces the archived-segment callback, `on_archived(source, cold_segment)`: the
+        segment handed to archive() and its reopened disk copy, or None if writing it failed.
+        `source` is still referenced by the archiver during the call. Once this returns, every later archived
         segment goes to the new callback and no call to the old one is still running. Must not
         be called while holding a lock the old callback takes (CircularLogPool._lock), or the
         two would deadlock."""
@@ -143,6 +145,7 @@ class ColdStorageArchiver:
                     return
                 continue
 
+            cold_segment = None
             try:
                 path = self._next_path()
                 header = write_cold_segment_file(path, segment.bundle)
@@ -150,11 +153,17 @@ class ColdStorageArchiver:
                     str(path), header.earliest_ts, header.latest_ts, header.first_seq, header.last_seq
                 )
                 cold_segment = PooledLogBatch.from_memmap(path, metadata=meta)
-                with self._callback_lock:
-                    self._on_archived(cold_segment)
             except Exception:
                 if self._logger:
                     self._logger.exception("Failed to archive cold segment")
+
+            try:
+                # Called on failure too: the pool lists the segment as being archived until then.
+                with self._callback_lock:
+                    self._on_archived(segment, cold_segment)
+            except Exception:
+                if self._logger:
+                    self._logger.exception("Archived-segment callback failed")
             finally:
                 segment.release()
 

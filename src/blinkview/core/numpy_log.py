@@ -53,6 +53,19 @@ class SegmentSnapshot:
             seg.release()
 
 
+def _remove_by_identity(segments: deque, segment: PooledLogBatch) -> bool:
+    """Removes `segment` itself (not an equal one) from `segments`; False if it isn't there.
+    Checks the left end first: the archiver finishes segments in the order they were listed."""
+    if segments and segments[0] is segment:
+        segments.popleft()
+        return True
+    for i, listed in enumerate(segments):
+        if listed is segment:
+            del segments[i]
+            return True
+    return False
+
+
 def insert_truncated_error(
     batch: "PooledLogBatch", ts_ns: int, module: int, device: int, seq: int, msg_bytes: bytes, limit: int = 512
 ) -> bool:
@@ -115,6 +128,10 @@ class CircularLogPool:
         # --- Cold (disk-backed) tier - see plans/mmap-coldstore.md ---
         self.cold_max_pieces = cold_max_pieces
         self.cold_segments: deque[PooledLogBatch] = deque()
+        # Hot segments handed to the archiver whose cold copy isn't in cold_segments yet, oldest
+        # first, each holding a reference of the pool's own. Snapshots read them between the cold
+        # and hot tiers: without them a scan in that window would skip their rows.
+        self._archiving: deque[PooledLogBatch] = deque()
         self._logger = logger
         self._archiver: Optional["ColdStorageArchiver"] = None
         # Paths that failed to delete on a previous eviction - typically because a concurrent
@@ -227,13 +244,17 @@ class CircularLogPool:
     def latest_sequence(self):
         return self.sequence
 
+    def _held_segments(self) -> Iterable[PooledLogBatch]:
+        """Every segment holding rows, oldest to newest. Call with self._lock held."""
+        return chain(self.cold_segments, self._archiving, self.segments)
+
     def first_retained_sequence(self) -> int:
         """The sequence of the oldest row still held (cold or hot) - or latest_sequence() + 1
         when nothing is (just after a session rotation): a reader whose cursor is below this
         minus one has lost rows to eviction. Read under the lock from the segments' cached first
         sequence, so no segment is retained."""
         with self._lock:
-            for segment in chain(self.cold_segments, self.segments):
+            for segment in self._held_segments():
                 first = segment.first_sequence_id
                 if first != SEQ_NONE:
                     return int(first)
@@ -263,17 +284,25 @@ class CircularLogPool:
         first_seq = segment.first_sequence_id
         return first_seq == SEQ_NONE or int(first_seq) <= self.frozen_since_sequence_id
 
-    def _handle_archived(self, cold_segment: PooledLogBatch):
-        """Called from the archiver's background thread once a segment has been written to disk
-        and reopened as a memmap-backed PooledLogBatch. Appends it to the cold tier and, if that
-        pushes the cold tier past cold_max_pieces, evicts (releases + deletes the file for) the
-        oldest one - same eviction shape as the hot tier's max_pieces handling."""
+    def _handle_archived(self, source: PooledLogBatch, cold_segment: Optional[PooledLogBatch]):
+        """Called from the archiver's background thread once `source` has been written to disk
+        and reopened as a memmap-backed PooledLogBatch (`cold_segment`, None if the write
+        failed). Swaps it for its cold copy in one lock section, so a scan sees the rows in one
+        tier or the other, and, if that pushes the cold tier past cold_max_pieces, evicts
+        (releases + deletes the file for) the oldest one - same eviction shape as the hot tier's
+        max_pieces handling."""
         to_evict = None
         with self._lock:
-            self.cold_segments.append(cold_segment)
-            if len(self.cold_segments) > self.cold_max_pieces:
-                to_evict = self.cold_segments.popleft()
+            listed = _remove_by_identity(self._archiving, source)
+            if cold_segment is not None:
+                self.cold_segments.append(cold_segment)
+                if len(self.cold_segments) > self.cold_max_pieces:
+                    to_evict = self.cold_segments.popleft()
 
+        if listed:
+            # The pool's reference; the archiver still holds its own. An unlisted source came
+            # from release_all's persist flush, which hands the hot tier over without listing it.
+            source.release()
         if to_evict is not None:
             self._evict_cold_segment(to_evict)
 
@@ -290,7 +319,12 @@ class CircularLogPool:
         that frees its message buffer holds the GIL for ~10 ms per 128 MB, and under the lock it
         also blocked every reader of this pool (the GUI's get_time_bounds) for that long."""
         if self._archiver is not None and self._should_archive_to_cold(hot_segment):
-            self._archiver.archive(hot_segment)
+            # Listed before the hand-off: the archiver may finish it before archive() returns.
+            self._archiving.append(hot_segment.retain())
+            if not self._archiver.archive(hot_segment):
+                # Dropped (queue full): archive() released its reference, this is the pool's.
+                self._archiving.pop()
+                self._evicted_hot.append(hot_segment)
         else:
             self._evicted_hot.append(hot_segment)
 
@@ -386,7 +420,9 @@ class CircularLogPool:
         """Newest-to-oldest. Hot (RAM) segments are always newer than cold (disk) ones, so hot is
         yielded first, then cold - each half individually newest-first."""
         with self._lock:
-            return SegmentSnapshot(chain(reversed(self.segments), reversed(self.cold_segments)))
+            return SegmentSnapshot(
+                chain(reversed(self.segments), reversed(self._archiving), reversed(self.cold_segments))
+            )
 
     def get_reversed_snapshot_since(self, last_known_seq) -> SegmentSnapshot:
         """Like get_reversed_snapshot(), but for incremental "what's new since last tick"
@@ -408,11 +444,12 @@ class CircularLogPool:
         _handle_archived) already holds before mutating self.segments/self.cold_segments - no
         segment this method is looking at can be evicted out from under it.
 
-        Hot segments are always retained regardless of relevance - there are only max_pieces of
-        them (small, bounded), so skipping them isn't worth the extra branch (see
-        plans/lazy-retain-skip-for-fetch-scans.md)."""
+        Hot segments, and those still being archived, are always retained regardless of
+        relevance - there are only max_pieces of them plus the archiver's small queue, so skipping
+        them isn't worth the extra branch (see plans/lazy-retain-skip-for-fetch-scans.md)."""
         with self._lock:
             relevant = list(reversed(self.segments))
+            relevant.extend(reversed(self._archiving))
             for seg in reversed(self.cold_segments):
                 meta = seg.metadata
                 if meta is not None and meta.last_seq <= last_known_seq:
@@ -421,9 +458,9 @@ class CircularLogPool:
             return SegmentSnapshot(relevant)
 
     def get_snapshot(self) -> SegmentSnapshot:
-        """Oldest-to-newest: cold segments (already oldest-to-newest) then hot segments."""
+        """Oldest-to-newest: cold segments, those being archived, then hot segments."""
         with self._lock:
-            return SegmentSnapshot(chain(self.cold_segments, self.segments))
+            return SegmentSnapshot(self._held_segments())
 
     def get_counts(self) -> tuple[int, int, int]:
         """Returns (current_total_rows, max_total_rows, latest_sequence). current_total already
@@ -448,6 +485,8 @@ class CircularLogPool:
         with self._lock:
             if self.cold_segments:
                 earliest = self.cold_segments[0].start_ts
+            elif self._archiving:
+                earliest = self._archiving[0].start_ts
             elif self.segments and self.segments[0].size:
                 earliest = self.segments[0].start_ts
             else:
@@ -458,6 +497,8 @@ class CircularLogPool:
                 latest = newest.end_ts
             elif self.segments and self.segments[-1].size:
                 latest = self.segments[-1].end_ts
+            elif self._archiving:
+                latest = self._archiving[-1].end_ts
             elif self.cold_segments:
                 latest = self.cold_segments[-1].end_ts
             else:
@@ -560,6 +601,9 @@ class CircularLogPool:
                 self.segments.popleft().release()
             while self.cold_segments:
                 self.cold_segments.popleft().release()
+            # Only non-empty if stop() timed out on a stalled write.
+            while self._archiving:
+                self._archiving.popleft().release()
             self.active_segment = None
             evicted = self._take_evicted()  # only non-empty if a batch_append raised before releasing them
 
@@ -592,8 +636,12 @@ class CircularLogPool:
         old_archiver = self._archiver
         old_cold: list[PooledLogBatch] = []
         old_cold_lock = Lock()
+        old_archiving: list[PooledLogBatch] = []
 
-        def _collect_old(cold_segment: PooledLogBatch):
+        def _collect_old(_source: PooledLogBatch, cold_segment: Optional[PooledLogBatch]):
+            # _source is in old_archiving (or still in self._archiving until the swap below).
+            if cold_segment is None:
+                return
             with old_cold_lock:
                 old_cold.append(cold_segment)
 
@@ -608,8 +656,10 @@ class CircularLogPool:
             empty = [seg for seg in self.segments if seg.size == 0]
             with old_cold_lock:
                 old_cold.extend(self.cold_segments)
+            old_archiving.extend(self._archiving)
             self.segments.clear()
             self.cold_segments.clear()
+            self._archiving.clear()
             self.active_segment = None
 
             self._archiver = None
@@ -638,6 +688,8 @@ class CircularLogPool:
         # Drain completely (timeout=None) - every hot segment handed over above must be on disk
         # and collected before the old tier is released.
         old_archiver.stop(timeout=None)
+        for seg in old_archiving:
+            seg.release()  # the pool's references; their cold copies went to _collect_old
         with old_cold_lock:
             to_release = list(old_cold)
             old_cold.clear()

@@ -4,8 +4,10 @@
 #
 # Copyright (c) 2026 Roland Uuesoo
 
+import threading
 import time
 from pathlib import Path
+from unittest.mock import MagicMock
 
 import numpy as np
 import pytest
@@ -259,6 +261,100 @@ class TestRealKernelFetchThroughColdTier:
         assert result.total_new_rows == 4
 
 
+class TestSegmentBeingArchived:
+    """A segment the archiver is still writing to disk has left the hot tier but isn't in the
+    cold tier yet; a scan in that window must still see its rows."""
+
+    @pytest.fixture
+    def paused_archiver(self, monkeypatch):
+        """Holds the archiver thread inside its file write until `release` is set."""
+        import blinkview.core.cold_storage_archiver as archiver_module
+
+        entered = threading.Event()
+        release = threading.Event()
+        real_write = archiver_module.write_cold_segment_file
+
+        def paused_write(path, bundle):
+            entered.set()
+            release.wait(10.0)
+            return real_write(path, bundle)
+
+        monkeypatch.setattr(archiver_module, "write_cold_segment_file", paused_write)
+        yield entered, release
+        release.set()
+
+    def test_forward_page_includes_rows_of_a_segment_mid_archive(
+        self, cold_log_pool, global_pool, id_registry, log_filter, paused_archiver
+    ):
+        entered, release = paused_archiver
+        device, module = esp32_wifi(id_registry)
+
+        # max_pieces=2, one row per segment: the third row evicts seq 1's segment to the archiver.
+        push_rows(cold_log_pool, global_pool, 3, ts_start=3000, module=module.id, device=device.id)
+        assert entered.wait(5.0)
+
+        scanner = LogSegmentScanner(
+            id_registry,
+            lambda: cold_log_pool,
+            log_filter,
+            get_sidebar_filter=_permissive_sidebar,
+            get_show_hidden=lambda: True,
+        )
+        collected = []
+
+        def consume(segment, indices_array, match_count):
+            collected.extend(int(s) for s in segment.bundle.sequences[indices_array[:match_count]])
+
+        result = scanner.scan_history_window(
+            anchor_seq=1, before_cap=0, after_cap=100, consume_before=consume, consume_after=consume
+        )
+        release.set()
+
+        assert collected == [1, 2, 3]
+        assert result.scanned_up_to == 3
+
+    def test_first_retained_sequence_counts_a_segment_mid_archive(self, cold_log_pool, global_pool, paused_archiver):
+        entered, release = paused_archiver
+        push_rows(cold_log_pool, global_pool, 3, ts_start=3000)
+        assert entered.wait(5.0)
+
+        # read_logs reports `lost_rows` from this: seq 1 is still held, only moving tiers.
+        assert cold_log_pool.first_retained_sequence() == 1
+
+    def test_published_cold_copy_replaces_the_segment(self, cold_log_pool, global_pool, paused_archiver):
+        entered, release = paused_archiver
+        push_rows(cold_log_pool, global_pool, 3, ts_start=3000)
+        assert entered.wait(5.0)
+        with cold_log_pool._lock:
+            source = cold_log_pool._archiving[0]
+
+        release.set()
+        assert wait_for(lambda: len(cold_log_pool.cold_segments) == 1)
+        assert not cold_log_pool._archiving
+        assert snapshot_seqs(cold_log_pool) == [1, 2, 3]
+        assert wait_for(lambda: source._ref_count == 0)  # neither the pool nor the archiver holds it
+
+    def test_a_failed_write_drops_the_segment(self, cold_log_pool, global_pool, monkeypatch):
+        import blinkview.core.cold_storage_archiver as archiver_module
+
+        def failing_write(path, bundle):
+            raise OSError("disk full")
+
+        monkeypatch.setattr(archiver_module, "write_cold_segment_file", failing_write)
+        push_rows(cold_log_pool, global_pool, 3, ts_start=3000)
+
+        assert wait_for(lambda: not cold_log_pool._archiving)
+        assert snapshot_seqs(cold_log_pool) == [2, 3]
+        assert not cold_log_pool.cold_segments
+
+    def test_a_dropped_hand_off_is_not_listed(self, cold_log_pool, global_pool, monkeypatch):
+        monkeypatch.setattr(cold_log_pool._archiver, "archive", lambda segment, block=False: segment.release() or False)
+        push_rows(cold_log_pool, global_pool, 3, ts_start=3000)
+
+        assert not cold_log_pool._archiving
+        assert snapshot_seqs(cold_log_pool) == [2, 3]
+
+
 class TestFrozenColdStorage:
     """freeze_cold_storage_from_now() marks a point in the sequence beyond which rows are never
     archived to cold storage - see load_replay_session's use case: this process's own live
@@ -354,6 +450,29 @@ class TestPersistColdStorageOnClose:
 
         last_seqs = sorted(read_cold_segment_header(p).last_seq for p in blkseg_files)
         assert last_seqs == [1, 2, 3, 4]
+
+    def test_release_all_flush_reaches_the_cold_tier_without_errors(self, global_pool, tmp_path):
+        """The flushed hot segments go to the archiver without passing through eviction, so the
+        pool never listed them as being archived; their cold copies still join the cold tier."""
+        logger = MagicMock()
+        pool = CircularLogPool(
+            global_pool,
+            max_pieces=2,
+            cold_max_pieces=4,
+            cold_storage_dir=str(tmp_path),
+            final_buffer_bytes=1024,
+            persist_cold_storage=True,
+            logger=logger,
+        )
+        pool.segment_capacity = 1
+        pool._optimized = True
+        pool.clear()
+        push_rows(pool, global_pool, 4, ts_start=100)
+        assert wait_for(lambda: len(pool.cold_segments) >= 2)
+
+        pool.release_all()
+
+        logger.exception.assert_not_called()
 
     def test_release_all_persists_a_hot_tier_larger_than_the_archiver_queue(self, global_pool, tmp_path):
         """12 hot one-row segments against the archiver's 4-deep queue: release_all() must wait

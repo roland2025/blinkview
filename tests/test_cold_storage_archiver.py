@@ -47,7 +47,7 @@ def global_pool():
 class TestArchiveWritesToDisk:
     def test_archived_segment_is_written_and_callback_fires(self, global_pool, tmp_path):
         archived = []
-        archiver = ColdStorageArchiver(tmp_path, on_archived=archived.append)
+        archiver = ColdStorageArchiver(tmp_path, on_archived=lambda _source, cold: archived.append(cold))
         try:
             segment = make_segment(global_pool, b"payload")
             assert archiver.archive(segment) is True
@@ -67,7 +67,7 @@ class TestArchiveWritesToDisk:
 
     def test_multiple_segments_get_distinct_files(self, global_pool, tmp_path):
         archived = []
-        archiver = ColdStorageArchiver(tmp_path, on_archived=archived.append)
+        archiver = ColdStorageArchiver(tmp_path, on_archived=lambda _source, cold: archived.append(cold))
         try:
             for i in range(3):
                 archiver.archive(make_segment(global_pool, f"msg{i}".encode()))
@@ -99,7 +99,7 @@ class TestBackpressure:
         monkeypatch.setattr(archiver_module, "write_cold_segment_file", blocking_write)
 
         archived = []
-        archiver = ColdStorageArchiver(tmp_path, on_archived=archived.append, queue_depth=1)
+        archiver = ColdStorageArchiver(tmp_path, on_archived=lambda _source, cold: archived.append(cold), queue_depth=1)
         try:
             seg1 = make_segment(global_pool, b"one")
             seg2 = make_segment(global_pool, b"two")
@@ -126,7 +126,7 @@ class TestBackpressure:
 
 class TestPersistAndResume:
     def test_persist_true_skips_cleanup_rmtree(self, global_pool, tmp_path):
-        archiver = ColdStorageArchiver(tmp_path, on_archived=lambda seg: seg.release(), persist=True)
+        archiver = ColdStorageArchiver(tmp_path, on_archived=lambda _source, cold: cold.release(), persist=True)
         segment = make_segment(global_pool, b"payload")
         archiver.archive(segment)
         drain([], 0, timeout=0.3)  # let the background thread finish writing
@@ -137,7 +137,7 @@ class TestPersistAndResume:
         assert list(tmp_path.glob("*.blkseg")) != [], "persist=True must not delete the directory's files"
 
     def test_persist_false_still_wipes_directory_as_before(self, global_pool, tmp_path):
-        archiver = ColdStorageArchiver(tmp_path, on_archived=lambda seg: seg.release())
+        archiver = ColdStorageArchiver(tmp_path, on_archived=lambda _source, cold: cold.release())
         archiver.archive(make_segment(global_pool, b"payload"))
         time.sleep(0.3)
         archiver.stop()
@@ -151,7 +151,7 @@ class TestPersistAndResume:
         (tmp_path / "segment_0000000005.blkseg").write_bytes(b"")
         (tmp_path / "segment_0000000002.blkseg").write_bytes(b"")
 
-        archiver = ColdStorageArchiver(tmp_path, on_archived=lambda seg: seg.release())
+        archiver = ColdStorageArchiver(tmp_path, on_archived=lambda _source, cold: cold.release())
         try:
             assert archiver._counter == 6
             assert archiver._next_path().name == "segment_0000000006.blkseg"
@@ -160,7 +160,7 @@ class TestPersistAndResume:
             archiver.cleanup()
 
     def test_counter_starts_at_zero_for_an_empty_directory(self, tmp_path):
-        archiver = ColdStorageArchiver(tmp_path, on_archived=lambda seg: seg.release())
+        archiver = ColdStorageArchiver(tmp_path, on_archived=lambda _source, cold: cold.release())
         try:
             assert archiver._counter == 0
         finally:
@@ -184,7 +184,7 @@ class TestPersistAndResume:
         for i in range(31):
             (archive_dir / f"segment_{i:010d}.blkseg.zst").write_bytes(b"")
 
-        archiver = ColdStorageArchiver(cold_dir, on_archived=lambda seg: seg.release())
+        archiver = ColdStorageArchiver(cold_dir, on_archived=lambda _source, cold: cold.release())
         try:
             assert archiver._counter == 31
             assert archiver._next_path().name == "segment_0000000031.blkseg"
@@ -196,7 +196,7 @@ class TestPersistAndResume:
         """End-to-end: archive one segment, stop (persist=True so the file survives), then start
         a *new* archiver pointed at the same directory and archive another - the original file's
         content must be untouched."""
-        first = ColdStorageArchiver(tmp_path, on_archived=lambda seg: seg.release(), persist=True)
+        first = ColdStorageArchiver(tmp_path, on_archived=lambda _source, cold: cold.release(), persist=True)
         first.archive(make_segment(global_pool, b"first-payload"))
         time.sleep(0.3)
         first.stop()
@@ -207,7 +207,9 @@ class TestPersistAndResume:
         original_bytes = existing[0].read_bytes()
 
         second_archived = []
-        second = ColdStorageArchiver(tmp_path, on_archived=second_archived.append, persist=True)
+        second = ColdStorageArchiver(
+            tmp_path, on_archived=lambda _source, cold: second_archived.append(cold), persist=True
+        )
         try:
             second.archive(make_segment(global_pool, b"second-payload"))
             drain(second_archived, 1)
