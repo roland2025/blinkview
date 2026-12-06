@@ -116,13 +116,13 @@ Each stage is configurable via the factory system, allowing users to mix and mat
         restart is no join mid-stream, so a frame split across it is completed instead of the
         resync dropping it (and with it the first whole frame after the restart). A changed
         frame_decoder config, or a previous thread that never stopped, gets a fresh state."""
-        key = (deepcopy(getattr(self, "frame_decoder", None)), codec.frame_length_maximum)
+        key = (deepcopy(getattr(self, "frame_decoder", None)), codec.length_max)
         state = self._frame_state
         if state is not None and self._frame_state_owner is None and self._frame_state_key == key:
             return state
         if state is not None and self._frame_state_owner is None:
             state.release()
-        state = FrameState(pool, codec.frame_length_maximum, start_synced=not codec.frame_resync_on_start)
+        state = FrameState(pool, codec.length_max, start_synced=not codec.frame_resync_on_start)
         self._frame_state = state
         self._frame_state_key = key
         return state
@@ -234,7 +234,7 @@ Each stage is configurable via the factory system, allowing users to mix and mat
                 return pool_create(
                     PooledLogBatch,
                     tuner_out.estimated_capacity,
-                    max(tuner_out.estimated_buffer_bytes, codec.frame_length_maximum),
+                    max(tuner_out.estimated_buffer_bytes, codec.length_max),
                     has_levels=True,
                     has_modules=True,
                     has_devices=True,
@@ -399,7 +399,7 @@ Each stage is configurable via the factory system, allowing users to mix and mat
 
             codec = frame_codec
 
-            frame_state = FrameState(pool, codec.frame_length_maximum)
+            frame_state = FrameState(pool, codec.length_max)
             f_state = frame_state.bundle
 
             o_config = OutputConfig(compact_buffer=True)
@@ -411,7 +411,7 @@ Each stage is configurable via the factory system, allowing users to mix and mat
                 return pool_create(
                     PooledLogBatch,
                     4096,
-                    codec.frame_length_maximum,
+                    codec.length_max,
                     has_levels=True,
                     has_modules=True,
                     has_devices=True,

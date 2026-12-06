@@ -146,6 +146,13 @@ class FrameDecoder(FrameDecoderBase):
     def bundle(self):
         return self._bundle
 
+    @property
+    def length_max(self) -> int:
+        """The longest pending frame the decoder keeps (FrameConfig.length_max). The stitch buffer and an
+        empty output batch must hold one; in fixed-length mode it is 2 * frame_length, not
+        frame_length_maximum, and the kernel's copies into the stitch buffer check only this."""
+        return self._bundle.length_max
+
     def kernel(self, f_state, in_b, p_config, o_config, out_b):
         """Splits the input batch into frames, decodes them and reserves one output row per frame.
         Returns (out_full, nframes); the parser sections then run over the nframes rows."""
