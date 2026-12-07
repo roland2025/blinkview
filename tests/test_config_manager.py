@@ -57,6 +57,64 @@ class TestInitAndLoad:
         assert cm.get_full_config() == {"fallback": True}
 
 
+class TestUnreadableProfileIsKept:
+    """A hand edit with a trailing comma makes the profile unparseable. This run falls back to the
+    defaults, and its first edit used to write them over the file: every source and pipeline in it
+    gone. The file must stay as it is until it parses again."""
+
+    BROKEN = '{"sources": {"board": {"type": "uart", "url": "COM3"},}}'
+
+    def test_an_edit_does_not_overwrite_a_profile_that_did_not_parse_at_startup(self, paths):
+        filepath, autosave = paths
+        filepath.write_text(self.BROKEN)
+        cm = ConfigManager(filepath, autosave, default_config={})
+
+        cm.apply_patch("/", [{"op": "add", "path": "/plugins", "value": ["p1"]}])
+
+        assert filepath.read_text() == self.BROKEN
+        assert cm.get_by_path("/plugins") == ["p1"]  # the edit still applies to this run
+
+    def test_an_edit_does_not_overwrite_a_profile_broken_while_running(self, paths):
+        filepath, autosave = paths
+        filepath.write_text(json.dumps({"sources": {"board": {"type": "uart"}}}))
+        cm = ConfigManager(filepath, autosave, default_config={})
+        filepath.write_text(self.BROKEN)
+
+        cm.apply_patch("/", [{"op": "add", "path": "/plugins", "value": ["p1"]}])
+
+        assert filepath.read_text() == self.BROKEN
+
+    def test_save_full_config_does_not_overwrite_it(self, paths):
+        filepath, autosave = paths
+        filepath.write_text(self.BROKEN)
+        cm = ConfigManager(filepath, autosave, default_config={"fallback": True})
+
+        cm.save_full_config()
+
+        assert filepath.read_text() == self.BROKEN
+
+    def test_edits_are_saved_again_once_the_file_is_fixed(self, paths):
+        filepath, autosave = paths
+        filepath.write_text(self.BROKEN)
+        cm = ConfigManager(filepath, autosave, default_config={})
+        filepath.write_text(json.dumps({"sources": {"board": {"type": "uart", "url": "COM3"}}}))
+
+        cm.apply_patch("/", [{"op": "add", "path": "/plugins", "value": ["p1"]}])
+
+        assert json.loads(filepath.read_text()) == {
+            "sources": {"board": {"type": "uart", "url": "COM3"}},
+            "plugins": ["p1"],
+        }
+
+    def test_a_missing_profile_is_still_created(self, paths):
+        filepath, autosave = paths
+        cm = ConfigManager(filepath, autosave, default_config={})
+
+        cm.apply_patch("/", [{"op": "add", "path": "/plugins", "value": ["p1"]}])
+
+        assert json.loads(filepath.read_text()) == {"plugins": ["p1"]}
+
+
 class TestReadAccessors:
     def test_get_device_names(self, paths):
         filepath, autosave = paths

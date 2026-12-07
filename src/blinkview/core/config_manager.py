@@ -158,7 +158,8 @@ class ConfigManager:
             target = filepath if filepath else self.filepath
             try:
                 if Path(target) == Path(self.filepath):
-                    self._write_profile(self._persistable())
+                    if not self._refuse_unreadable(self._read_disk_checked()[1]):
+                        self._write_profile(self._persistable())
                 else:
                     atomic_json_dump(self._data, target)
             except Exception as e:
@@ -361,13 +362,29 @@ class ConfigManager:
     # ==========================================
     def _read_disk(self):
         """The profile file as currently on disk, or None if missing/unreadable."""
+        return self._read_disk_checked()[0]
+
+    def _read_disk_checked(self):
+        """(content, unreadable): content is None when the file is missing or does not parse;
+        unreadable says it exists but could not be read."""
         try:
             if self.filepath.exists():
                 with open(self.filepath) as f:
-                    return json.load(f)
+                    return json.load(f), False
         except Exception as e:
             print(f"[ConfigManager] Could not re-read {self.filepath}: {e}")
-        return None
+            return None, True
+        return None, False
+
+    def _refuse_unreadable(self, unreadable: bool) -> bool:
+        # The fallback writes this run's whole config, and after a failed load that is the defaults:
+        # a trailing comma in a hand edit lost every source and pipeline the profile had.
+        if unreadable:
+            print(
+                f"[ConfigManager] Not saving to {self.filepath}: the file does not parse. "
+                "This change applies to this run only; fix the file to save again."
+            )
+        return unreadable
 
     def _restore_bound(self, target: dict, source=None):
         """Puts the profile's own values back at every parameter-bound path of `target` - from
@@ -397,7 +414,9 @@ class ConfigManager:
         a whole-dict dump would silently revert them."""
         import jsonpatch
 
-        disk = self._read_disk()
+        disk, unreadable = self._read_disk_checked()
+        if self._refuse_unreadable(unreadable):
+            return
         if disk is not None:
             if disk != self._disk_data:
                 # Someone else changed the file and we haven't reloaded yet. Our write below
