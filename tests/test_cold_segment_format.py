@@ -4,6 +4,9 @@
 #
 # Copyright (c) 2026 Roland Uuesoo
 
+import io
+import tracemalloc
+
 import numpy as np
 import pytest
 
@@ -275,6 +278,26 @@ class TestMmapClosesCleanlyAfterRelease:
         # And with nothing holding the mapping open, the file is deletable right away.
         path.unlink()
         assert not path.exists()
+
+    def test_an_open_cold_segment_holds_no_file_read_buffer(self, global_pool, tmp_path):
+        """The data is read through the mapping, never the file object, so a buffered file only
+        held an unused read buffer per cold segment: 128 KB each under Python 3.14."""
+        segment = make_real_segment(global_pool, self.ROWS)
+        path = tmp_path / "segment_0000000003.blkseg"
+        write_cold_segment_file(path, segment.bundle)
+        segment.release()
+        PooledLogBatch.from_memmap(path).release()  # first-call caches out of the measurement
+
+        tracemalloc.start()
+        try:
+            before = tracemalloc.get_traced_memory()[0]
+            cold = PooledLogBatch.from_memmap(path)
+            held = tracemalloc.get_traced_memory()[0] - before
+        finally:
+            tracemalloc.stop()
+        cold.release()
+
+        assert held < io.DEFAULT_BUFFER_SIZE // 2, held
 
     def test_counter_views_are_released_even_though_the_columns_are_mapped(self, global_pool, tmp_path):
         segment = make_real_segment(global_pool, self.ROWS)

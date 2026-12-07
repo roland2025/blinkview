@@ -195,7 +195,9 @@ class _MmapFileRef:
     is ever flushed back to the file."""
 
     def __init__(self, path: Union[str, Path]):
-        self._file = open(path, "rb")
+        # Unbuffered: only the mapping is read, and a buffered file would hold an unused read
+        # buffer (128 KB on Python 3.14) for every cold segment, as long as the segment is open.
+        self._file = open(path, "rb", buffering=0)
         try:
             self._mmap = mmap.mmap(self._file.fileno(), 0, access=mmap.ACCESS_COPY)
         except Exception:
