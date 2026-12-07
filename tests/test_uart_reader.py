@@ -723,6 +723,52 @@ class TestRunFlushesOnDisconnect:
         finally:
             reader.stop()
 
+    def test_read_error_closes_the_port_so_it_can_be_opened_again(self):
+        """Windows opens a COM port exclusively: while the handle the read error left behind is
+        still open, every open() of the same port gets "Access denied", for as long as the source runs.
+        Dropping the reference did not close it: run()'s local `_read = ser.read` kept the object alive."""
+        first = GoneAfterOneLineSerial(None, b"before the error\n", fail_with=OSError("ClearCommError failed"))
+        second = GoneAfterOneLineSerial(None, b"after the reopen\n")
+        reader = make_reader(url="COM_FAKE", delay=60_000)
+        reader.enabled = True
+        reader.shared = SimpleNamespace(array_pool=NumpyArrayPool(), time_ns=time.time_ns, tasks=FakeTasks())
+        opens = []
+
+        def fake_open():
+            if opens and first.is_open:
+                opens.append("access denied")
+                return None
+            ser = second if opens else first
+            opens.append(ser)
+            reader.serial = ser
+            return ser
+
+        reader.open = fake_open
+        subscriber = RecordingSubscriber()
+        reader.subscribe(subscriber)
+        reader.start()
+        try:
+            assert _wait_until(lambda: second.line_read.is_set(), timeout=4.0), opens
+            assert not first.is_open
+            assert "access denied" not in opens
+        finally:
+            reader.stop()
+
+    def test_a_close_that_fails_after_a_read_error_does_not_stop_the_reader(self):
+        class CloseFails(GoneAfterOneLineSerial):
+            def close(self):
+                raise OSError("handle already invalid")
+
+        reader, _subscriber, _port = start_reader_on(
+            lambda r: CloseFails(r, b"line\n", fail_with=OSError("device gone"))
+        )
+        try:
+            assert _wait_until(lambda: reader.serial is None, timeout=3.0)
+            time.sleep(0.1)
+            assert reader._thread.is_alive()
+        finally:
+            reader.stop()
+
     def test_broken_port_hands_on_the_last_lines(self):
         expected = b"last line before send_data failed\n"
         reader, subscriber, port = start_reader_on(lambda r: GoneAfterOneLineSerial(r, expected))

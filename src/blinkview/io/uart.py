@@ -271,8 +271,16 @@ Leverages PySerial's URL handler system under the hood, making it highly versati
 
                 except Exception as e:
                     self.logger_link.error("Closed, read error", exc=e)
-                    ser = None
-                    self.serial = None
+                    # Dropping the reference does not close the port (_read keeps the object alive),
+                    # and Windows opens a COM port exclusively: every reopen got "Access denied".
+                    with self._serial_lock:
+                        try:
+                            ser.close()
+                        except Exception as close_error:
+                            self.logger_link.warning("Close after the read error failed: %r", close_error)
+                        finally:
+                            ser = None
+                            self.serial = None
                     self.logger_state_open.warning("0")
                     flush()
                     stop_wait(1.0)
