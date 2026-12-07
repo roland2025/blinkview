@@ -231,6 +231,14 @@ def nb_parse_module_tags_statemachine(buffer, cursor, end_cursor, out_b, out_idx
 
     curr = cursor
     max_length = config.max_length
+    # The writes below are bounded by max_length only, and with boundscheck off a name past the
+    # table's end corrupts the heap. A name longer than the room left is refused, as when the
+    # tracker is full; one byte less, for a separator written before its tag's length is checked.
+    room = len(nb) - write_start - 1
+    if room < max_length:
+        max_length = room
+        if max_length <= 0:
+            return -1
     max_depth = config.max_depth
 
     raw_len = 0  # projected pre-normalisation length, for the max_length rule

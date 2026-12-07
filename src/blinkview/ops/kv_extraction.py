@@ -52,9 +52,12 @@ def nb_write_prefixed_key_lower(tracker, name_prefix_bytes, key_buffer, key_star
     tracker.name_bytes at the tracker's current write frontier (tracker.bytes_cursor[0]) -
     WITHOUT advancing the cursor itself. nb_resolve_module_id decides whether to claim that span
     (only if the name turns out to be genuinely new) - same handoff nb_parse_fixed_width_name uses
-    (ops/modules.py). Returns (write_start, total_len)."""
+    (ops/modules.py). Returns (write_start, total_len); total_len is -1 when the name does not fit
+    the table (a key's length is unbounded, and boundscheck is off)."""
     write_start = tracker.bytes_cursor[0]
     prefix_len = len(name_prefix_bytes)
+    if write_start + prefix_len + key_len > len(tracker.name_bytes):
+        return write_start, -1
 
     for i in range(prefix_len):
         tracker.name_bytes[write_start + i] = name_prefix_bytes[i]
@@ -171,9 +174,11 @@ def nb_extract_key_value_row(in_b, i, cfg, tracker, string_table, out_b, device_
                     write_start, total_len = nb_write_prefixed_key_lower(
                         tracker, name_prefix_bytes, buffer, k_start, key_len
                     )
-                    target_mod_id = nb_resolve_module_id(
-                        tracker.name_bytes, write_start, total_len, string_table, tracker
-                    )
+                    target_mod_id = MODULE_ID_FULL  # a name that does not fit: as if the tracker were full
+                    if total_len >= 0:
+                        target_mod_id = nb_resolve_module_id(
+                            tracker.name_bytes, write_start, total_len, string_table, tracker
+                        )
 
                     if target_mod_id != MODULE_ID_FULL and target_mod_id != MODULE_ID_UNKNOWN:
                         ok = nb_bundle_push_len(

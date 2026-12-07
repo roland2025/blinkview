@@ -102,6 +102,42 @@ def make_kv_tracker():
     )
 
 
+class TestKeyValueNameTableBounds:
+    """The KEY_VALUE rule writes prefix + key into tracker.name_bytes before resolving it, and a key's
+    length is unbounded (URL-like keys): with the table nearly full it wrote past the end. The
+    table here is a view of a longer array whose tail must stay untouched."""
+
+    SENTINEL = 0xAB
+
+    def _tracker_with_room(self, room):
+        tracker = make_kv_tracker()
+        size = len(tracker.name_bytes)
+        backing = np.full(size + 512, self.SENTINEL, dtype=dtypes.BYTE)
+        tracker = tracker._replace(name_bytes=backing[:size])
+        tracker.bytes_cursor[0] = size - room
+        return tracker, backing, size
+
+    def test_a_key_longer_than_the_room_left_is_skipped(self, id_registry):
+        pool = NumpyArrayPool()
+        rule, device = _make_rule(KeyValueExtractionRule, id_registry, "kv_bounds", module_name="kv_bounds.parent")
+        long_key = "k" * 300
+        in_batch = _in_batch(pool, f"{long_key}=1 v=2")
+        out_batch = _out_batch(pool)
+        tracker, backing, size = self._tracker_with_room(16)
+        string_table = device.modules_table.bundle()
+
+        _base, _rule_id, cfg = rule.bundle()
+        nb_extract_key_value_row(in_batch.bundle, 0, cfg, tracker, string_table, out_batch.bundle, device.id)
+
+        assert (backing[size:] == self.SENTINEL).all()
+        values = [msg for msg, _mod in _rows(out_batch)]
+        assert b"1" not in values  # its name did not fit: no row, as when the tracker is full
+        assert b"2" in values  # a short key after it still fits
+
+        in_batch.release()
+        out_batch.release()
+
+
 class TestKeyValueExtractionRule:
     def test_extracts_simple_key_value_pairs(self, id_registry):
         pool = NumpyArrayPool()

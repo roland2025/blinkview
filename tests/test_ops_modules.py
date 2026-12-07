@@ -307,6 +307,52 @@ class TestParseModuleTagsStatemachine:
         assert result == -1
 
 
+class TestStatemachineNameTableBounds:
+    """nb_parse_module_tags_statemachine writes a new name into tracker.name_bytes from bytes_cursor
+    on, checked only against max_length. With max_length above a name's share of the table and many
+    new names in one call, it wrote past the end (boundscheck is off). The table here is a view of
+    a longer array whose tail must stay untouched."""
+
+    TABLE = 16
+    SENTINEL = 0xAB
+
+    def _run(self, msg, cursor):
+        backing = np.full(self.TABLE + 64, self.SENTINEL, dtype=dtypes.BYTE)
+        tracker = _tracker(name_bytes=backing[: self.TABLE])
+        tracker.bytes_cursor[0] = cursor
+        buf = _buf(msg)
+        out_b = _out_bundle()
+        table = IndexedStringTable(initial_capacity=4, use_hashes=True).bundle()
+        config = DynamicWidthConfig(max_length=64, max_depth=4, enable_brackets=True, enable_dot_separator=True)
+        result = nb_parse_module_tags_statemachine(buf, 0, len(msg), out_b, 0, tracker, config, table)
+        return result, backing, tracker
+
+    def test_a_bracket_tag_longer_than_the_room_left_is_refused(self):
+        result, backing, _ = self._run("[abcdefghijkl] rest", cursor=10)
+
+        assert result == -1
+        assert (backing[self.TABLE :] == self.SENTINEL).all()
+
+    def test_a_word_tag_longer_than_the_room_left_is_refused(self):
+        result, backing, _ = self._run("abcdefghijkl: rest", cursor=10)
+
+        assert result == -1
+        assert (backing[self.TABLE :] == self.SENTINEL).all()
+
+    def test_a_chained_tag_whose_separator_would_not_fit_is_refused(self):
+        result, backing, _ = self._run("[ab][cd] rest", cursor=self.TABLE - 4)
+
+        assert result == -1
+        assert (backing[self.TABLE :] == self.SENTINEL).all()
+
+    def test_a_tag_that_fits_the_room_left_is_parsed(self):
+        result, backing, tracker = self._run("[abc] rest", cursor=10)
+
+        assert result > 0
+        assert (backing[self.TABLE :] == self.SENTINEL).all()
+        assert bytes(tracker.name_bytes[10:13]) == b"abc"
+
+
 class TestParseRSyslogTag:
     def test_tag_with_pid(self):
         msg = "sshd[1234]: connection closed"
