@@ -115,8 +115,12 @@ Each stage is configurable via the factory system, allowing users to mix and mat
         """The previous run's decoder state when the thread only restarted for a config edit: a
         restart is no join mid-stream, so a frame split across it is completed instead of the
         resync dropping it (and with it the first whole frame after the restart). A changed
-        frame_decoder config, or a previous thread that never stopped, gets a fresh state."""
-        key = (deepcopy(getattr(self, "frame_decoder", None)), codec.length_max)
+        frame_decoder config, other upstream sources (a re-pointed `sources_`: the old source's
+        partial frame is not the start of the new one's), or a previous thread that never stopped,
+        gets a fresh state."""
+        with self._subscribers_lock:
+            upstreams = tuple(sorted(id(source) for source in self._subscriptions))
+        key = (deepcopy(getattr(self, "frame_decoder", None)), codec.length_max, upstreams)
         state = self._frame_state
         if state is not None and self._frame_state_owner is None and self._frame_state_key == key:
             return state
@@ -132,7 +136,8 @@ Each stage is configurable via the factory system, allowing users to mix and mat
             state.release()  # replaced while this thread was stuck: nobody else holds it
             return
         self._frame_state_owner = None
-        if not self._restarting:
+        # Disabling also goes through restart(), with enabled already False.
+        if not (self._restarting and self.enabled):
             # Stopped for good (or disabled): the next start joins the stream anew.
             self._frame_state = None
             self._frame_state_key = None

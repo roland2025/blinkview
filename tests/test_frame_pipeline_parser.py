@@ -326,6 +326,69 @@ class TestRunRealIngestion:
 
         assert [msg for msg, *_r in rows] == [b"kept"]
 
+    def test_disabling_releases_the_stream_state_and_enabling_resyncs(self, id_registry):
+        """Disabling runs restart() too. The partial frame used to be kept while disabled and
+        joined to the first bytes after enabling, with the resync skipped."""
+        parser = make_parser(id_registry, delay=20)
+        parser.enabled = True
+        subscriber = QueueParser()
+        parser.subscribe(subscriber)
+        pool = parser.shared.array_pool
+
+        def put(*chunks):
+            batch = pool.create(PooledLogBatch, 8, 256)
+            for chunk in chunks:
+                batch.insert(1000, 1000, chunk)
+            parser.put(batch)
+
+        put(b"joined mid-line\n", b"line1\n", b"partial before disable ")
+        parser.start()
+        try:
+            before = drain(subscriber.queue, count=1)
+            parser.enabled = False
+            parser.restart()
+            assert parser._frame_state is None
+
+            parser.enabled = True
+            parser.restart()
+            put(b"dropped by the resync\n", b"kept\n")
+            after = drain(subscriber.queue, count=2, timeout=1.0)
+        finally:
+            parser.stop()
+
+        assert [msg for msg, *_r in before + after] == [b"line1", b"kept"]
+
+    def test_another_upstream_after_a_restart_starts_over_with_a_resync(self, id_registry):
+        """A re-pointed `sources_`: the old source's partial frame is not the start of the new
+        source's stream."""
+        parser = make_parser(id_registry, delay=20)
+        parser.enabled = True
+        subscriber = QueueParser()
+        parser.subscribe(subscriber)
+        pool = parser.shared.array_pool
+        source_a, source_b = object(), object()
+        parser.track_subscription(source_a)
+
+        def put(*chunks):
+            batch = pool.create(PooledLogBatch, 8, 256)
+            for chunk in chunks:
+                batch.insert(1000, 1000, chunk)
+            parser.put(batch)
+
+        put(b"joined mid-line\n", b"line1\n", b"partial from a ")
+        parser.start()
+        try:
+            before = drain(subscriber.queue, count=1)
+            parser.untrack_subscription(source_a)
+            parser.track_subscription(source_b)
+            parser.restart()
+            put(b"dropped by the resync\n", b"kept\n")
+            after = drain(subscriber.queue, count=2, timeout=1.0)
+        finally:
+            parser.stop()
+
+        assert [msg for msg, *_r in before + after] == [b"line1", b"kept"]
+
     def test_a_big_input_batch_does_not_make_oversized_output_batches(self, id_registry):
         """The finding's case: a 128 MB input batch made ~292 MB output batches (rows derived from
         bytes, buffer at 1.5x the input), of which ~0.2% was used. A 20 MB input batch, above the
