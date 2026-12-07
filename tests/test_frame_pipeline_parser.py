@@ -545,3 +545,38 @@ class TestOutputBatchFill:
             parser.stop()
 
         assert sizes == [line_count]
+
+
+class TestOutputBatchRelease:
+    def test_an_output_batch_that_got_no_rows_goes_back_to_the_pool(self, id_registry, monkeypatch):
+        """ADB sends a line in pieces, so an input batch can hold no whole frame and its output
+        batch stays empty. flush() dropped an empty batch without releasing it, so the pool never
+        got its arrays back and the next output batch was a fresh allocation (up to 16 MB, about
+        every 30 ms on ADB)."""
+        parser = make_parser(id_registry, delay=20, frame_decoder=SYNCED_LINE_DECODER)
+        parser.enabled = True
+        parser.subscribe(QueueParser())
+
+        pool = parser.shared.array_pool
+        real_create = pool.create
+        acquired = []
+
+        def recording_create(self, cls, *args, **kwargs):
+            batch = real_create(cls, *args, **kwargs)
+            acquired.append(batch)
+            return batch
+
+        monkeypatch.setattr(NumpyArrayPool, "create", recording_create)  # the pool has __slots__
+
+        parser.start()
+        try:
+            for piece in (b"one line ", b"in three ", b"pieces"):
+                batch = real_create(PooledLogBatch, 8, 256)
+                batch.insert(1000, 1000, piece)
+                parser.put(batch)
+                time.sleep(0.1)  # past the 20 ms delay, so the empty output batch is flushed
+        finally:
+            parser.stop()
+
+        assert acquired
+        assert [batch for batch in acquired if batch.in_use] == []

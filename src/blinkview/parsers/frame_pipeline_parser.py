@@ -249,13 +249,16 @@ Each stage is configurable via the factory system, allowing users to mix and mat
 
             def flush():
                 nonlocal batch_out, batch_out_time
-                if batch_out is not None and batch_out.size > 0:
+                if batch_out is not None:
                     with batch_out:
-                        tuner_out.update(batch_out.msg_cursor, batch_out.size, target_window_sec=max_timeout)
+                        # Empty when the input held no whole frame (ADB sends lines in pieces); it
+                        # still has to go back to the pool, or the next batch is a fresh slab.
+                        if batch_out.size > 0:
+                            tuner_out.update(batch_out.msg_cursor, batch_out.size, target_window_sec=max_timeout)
 
-                        # log_batch(self, batch_out, "OUT")
+                            # log_batch(self, batch_out, "OUT")
 
-                        self.distribute(batch_out)
+                            self.distribute(batch_out)
                 batch_out = None
                 batch_out_time = 0
 
