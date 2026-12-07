@@ -233,7 +233,7 @@ class AdbSocketTimeSyncerSubscriber(BaseSubscriber):
             while not stop_is_set():
                 now = time_ns()
                 next_due_ns = now + int(MAX_QUEUE_WAIT_S * 1e9)
-                if source.enabled and command_target.is_connected():
+                if source.enabled and command_target.is_connected:
                     if self._sock is None and now >= next_connect_ns:
                         if not self._connect_starting_app():
                             next_connect_ns = time_ns() + RECONNECT_COOLDOWN_NS

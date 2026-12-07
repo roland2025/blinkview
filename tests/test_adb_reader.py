@@ -51,28 +51,38 @@ class FakeShell:
 
 
 class TestIsConnected:
+    """A property, like BaseReader's: the stall watchdog reads `source.is_connected` without
+    calling it, and a bound method would always read as connected."""
+
     def test_false_when_not_enabled(self):
         reader = make_reader()
         reader.enabled = False
         reader._shell = object()
         reader._logcat_sock = object()
-        assert not reader.is_connected()
+        assert reader.is_connected is False
 
-    def test_false_when_shell_or_logcat_missing(self):
+    def test_false_without_the_logcat_stream(self):
         reader = make_reader()
         reader.enabled = True
-        reader._shell = None
-        reader._logcat_sock = object()
-        assert not reader.is_connected()
+        reader._shell = object()
+        reader._logcat_sock = None
+        assert reader.is_connected is False
 
-    def test_true_when_enabled_with_shell_and_logcat(self):
-        # `enabled and self._shell and self._logcat_sock` short-circuits to the last truthy operand
-        # (self._logcat_sock itself), not a real bool - assert truthiness, not identity with True.
+    def test_true_with_the_logcat_stream(self):
         reader = make_reader()
         reader.enabled = True
         reader._shell = object()
         reader._logcat_sock = object()
-        assert reader.is_connected()
+        assert reader.is_connected is True
+
+    def test_a_dropped_shell_does_not_disconnect(self):
+        """The process monitor and the time syncer gate on this; a command that timed out drops
+        the shell, and the next command restarts it."""
+        reader = make_reader()
+        reader.enabled = True
+        reader._shell = None
+        reader._logcat_sock = object()
+        assert reader.is_connected is True
 
 
 class LiveFakeShell(FakeShell):
@@ -252,6 +262,23 @@ class TestSendData:
 
         assert shell.killed
         assert reader._shell is None
+
+    def test_after_a_timeout_the_reader_stays_connected_and_the_next_command_restarts_the_shell(self):
+        import pytest
+
+        from blinkview.io.adb_reader import AdbShellError
+
+        reader = connected_reader(LiveFakeShell(block_reads=True))
+        reader.enabled = True
+        fresh = LiveFakeShell([b"ok\n__BlinkSync_Done__ 0\n"])
+        reader._start_shell = lambda: fresh
+
+        with pytest.raises(AdbShellError, match="no reply"):
+            reader._run("sleep 15", timeout_s=0.2)
+
+        assert reader.is_connected is True
+        assert reader.query("ps -A") == ["ok"]
+        assert reader._shell is fresh
 
 
 class TestGetNameFromPid:

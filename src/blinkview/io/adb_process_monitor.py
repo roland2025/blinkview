@@ -185,7 +185,7 @@ class AdbProcessMonitor(BaseSubscriber):
 
                 # Seeded here rather than at connect: the first batch's PIDs are then named by the
                 # one `ps -A` instead of a `ps -p` each
-                connected = bool(target.is_connected())
+                connected = bool(target.is_connected)
                 epoch = getattr(target, "connection_epoch", 0)
                 if connected and epoch != seeded_epoch and self.shared.time_ns() >= next_seed_ns:
                     if self._seed():

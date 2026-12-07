@@ -508,8 +508,13 @@ class AdbReader(BaseReader):
         self.logger.debug("Opening ADB shell socket...")
         return SocketShell(open_adb_service(SHELL_SERVICE, self.device_id))
 
-    def is_connected(self):
-        return self.enabled and self._shell and self._logcat_sock
+    @property
+    def is_connected(self) -> bool:
+        """True while the logcat stream is open. The command shell is left out: a command that
+        times out drops it, and the next command starts a new one (_ensure_shell), so the
+        process monitor and the time syncer must not wait for the shell before they ask.
+        A property, like BaseReader's: the stall watchdog reads it without calling it."""
+        return bool(self.enabled and self._logcat_sock is not None)
 
     def _cleanup_process(self):
         """Closes the logcat socket and the persistent command shell.

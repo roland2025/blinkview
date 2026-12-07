@@ -54,6 +54,7 @@ class FakeTarget:
         self.connected = True
         self.connection_epoch = 1
 
+    @property
     def is_connected(self):
         return self.connected
 
