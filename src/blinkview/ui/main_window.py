@@ -1625,7 +1625,12 @@ class BlinkMainWindow(QMainWindow):
             self._warmup_cancel.set()
 
         if self._layout_restored:
-            self.gui_context.registry.file_manager.save_gui()
+            # is_shutting_down is already set: a save that raised (a get_state() that can't be
+            # serialised, a locked file) left the registry running and every later close ignored.
+            try:
+                self.gui_context.registry.file_manager.save_gui()
+            except Exception as e:
+                print(f"[MainWindow] Could not save the GUI state: {e!r}")
         else:
             # Closed before startup restored the saved layout (e.g. during the warmup): what's on
             # screen isn't the user's layout, so saving it would overwrite theirs.

@@ -799,6 +799,20 @@ class TestCloseEvent:
 
         qtbot.waitUntil(lambda: main_window._shutdown_ready_to_close, timeout=5000)
 
+    def test_a_failing_gui_save_does_not_stop_the_close(self, main_window, qtbot, monkeypatch):
+        """is_shutting_down is set before the save: a save that raised (a get_state() that can't be
+        serialised, a locked file) left the registry running and every later close ignored."""
+
+        def broken_save():
+            raise PermissionError("gui_state.json is locked")
+
+        main_window._layout_restored = True
+        monkeypatch.setattr(main_window.gui_context.registry.file_manager, "save_gui", broken_save)
+
+        main_window.close()
+
+        qtbot.waitUntil(lambda: main_window._shutdown_ready_to_close, timeout=5000)
+
     def test_final_close_accepts_immediately(self, main_window):
         main_window._shutdown_ready_to_close = True
 
