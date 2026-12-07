@@ -492,7 +492,8 @@ class CircularLogPool:
         capacity as `active_cap` too (the same per-piece assumption already made for hot pieces)
         is enough to fix the ratio without touching every cold segment's own capacity."""
         with self._lock:
-            current_total = sum(seg.size for seg in self.segments) + sum(seg.size for seg in self.cold_segments)
+            # Segments still being written to disk too: their rows are held, only moving tiers
+            current_total = sum(seg.size for seg in self._held_segments())
             active_cap = self.active_segment.capacity if self.active_segment else self.segment_capacity
             max_total = (self.max_pieces + self.cold_max_pieces) * active_cap
             return current_total, max_total, int(self.sequence)

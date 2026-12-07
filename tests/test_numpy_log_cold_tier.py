@@ -321,6 +321,16 @@ class TestSegmentBeingArchived:
         # read_logs reports `lost_rows` from this: seq 1 is still held, only moving tiers.
         assert cold_log_pool.first_retained_sequence() == 1
 
+    def test_get_counts_counts_a_segment_mid_archive(self, cold_log_pool, global_pool, paused_archiver):
+        """The toolbar's row count dipped while each evicted segment was being written to disk."""
+        entered, release = paused_archiver
+        push_rows(cold_log_pool, global_pool, 3, ts_start=3000)
+        assert entered.wait(5.0)
+
+        current_total, _max_total, _seq = cold_log_pool.get_counts()
+
+        assert current_total == 3
+
     def test_published_cold_copy_replaces_the_segment(self, cold_log_pool, global_pool, paused_archiver):
         entered, release = paused_archiver
         push_rows(cold_log_pool, global_pool, 3, ts_start=3000)
