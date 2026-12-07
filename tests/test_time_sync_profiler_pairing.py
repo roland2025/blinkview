@@ -116,3 +116,45 @@ class TestAnyBoardCanBeTheSource:
 
         assert book.add_consumer(SRC, 0, 5 * S, 1, rx_ts=5 * S) is None
         assert book.add_source(A, 0, 5 * S - 40, 1, rx_ts=5 * S) == [(SRC, (5 * S - 40, 1), (5 * S, 1))]
+
+
+def test_stopping_with_rows_waiting_leaves_no_batch_taken_from_the_pool(monkeypatch):
+    """The shutdown drain flushed the last rows through flush(), which takes a new output batch
+    for the next rows; at shutdown nothing released that one."""
+    import time
+    from types import SimpleNamespace
+
+    from blinkview.core.array_pool import NumpyArrayPool
+    from blinkview.core.logger import PrintLogger
+    from blinkview.parsers.time_sync_profiler import TimeSyncProfiler
+
+    pool = NumpyArrayPool()
+    real_create = pool.create
+    acquired = []
+
+    def create_with_a_waiting_row(self, cls, *args, **kwargs):
+        # Each new output batch starts with a row in it, as if a pair had just been emitted
+        batch = real_create(cls, *args, **kwargs)
+        batch.insert(1, 1, b"0.000")
+        acquired.append(batch)
+        return batch
+
+    monkeypatch.setattr(NumpyArrayPool, "create", create_with_a_waiting_row)
+
+    profiler = TimeSyncProfiler()
+    profiler.logger = PrintLogger("test.time_sync_profiler")
+    profiler.shared = SimpleNamespace(registry=None, array_pool=pool, time_ns=time.time_ns)
+    profiler.local = SimpleNamespace(device_id=SimpleNamespace(id=0))
+    profiler.sources_ = []
+    profiler.server = ""
+
+    def get_then_stop(timeout=None):
+        profiler._stop_event.set()
+        return None
+
+    profiler.input_queue = SimpleNamespace(get=get_then_stop)
+
+    profiler.run()
+
+    assert len(acquired) >= 2  # the in-loop flush and the shutdown drain both ran
+    assert [batch for batch in acquired if batch.in_use] == []

@@ -332,8 +332,9 @@ class TimeSyncProfiler(BaseParser):
                 flush()
 
         # --- Drain on Shutdown ---
+        # Not through flush(): it takes a new batch for the next rows, which nothing would release
         if batch_out:
-            if batch_out.size > 0:
-                flush()
-            else:
-                batch_out.release()
+            with batch_out:
+                if batch_out.size > 0:
+                    _distribute(batch_out)
+            batch_out = None
