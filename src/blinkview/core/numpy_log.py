@@ -132,6 +132,8 @@ class CircularLogPool:
         # --- Cold (disk-backed) tier - see plans/mmap-coldstore.md ---
         self.cold_max_pieces = cold_max_pieces
         self.cold_segments: deque[PooledLogBatch] = deque()
+        # Set while release_all() persists the hot tier: the cap then no longer applies, see there.
+        self._persisting_on_close = False
         # Hot segments handed to the archiver whose cold copy isn't in cold_segments yet, oldest
         # first, each holding a reference of the pool's own. Snapshots read them between the cold
         # and hot tiers: without them a scan in that window would skip their rows.
@@ -309,7 +311,7 @@ class CircularLogPool:
             elif cold_segment is not None:
                 self.cold_segments.append(cold_segment)
                 self._note_segment_capacity(cold_segment)
-                if len(self.cold_segments) > self.cold_max_pieces:
+                if len(self.cold_segments) > self.cold_max_pieces and not self._persisting_on_close:
                     to_evict = self.cold_segments.popleft()
 
         if listed:
@@ -592,6 +594,10 @@ class CircularLogPool:
             # further down, so it's removed from self.segments here rather than left for that
             # loop to find.
             with self._lock:
+                # The flushed copies join the cold tier through _handle_archived. Its cap would
+                # delete as many of the session's oldest files as there are hot segments, and
+                # every file of a persisted session is meant to stay.
+                self._persisting_on_close = True
                 live = [seg for seg in self.segments if seg.size > 0]
                 to_archive = [seg for seg in live if self._should_archive_to_cold(seg)]
                 to_drop = [seg for seg in live if not self._should_archive_to_cold(seg)]

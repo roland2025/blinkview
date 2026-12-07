@@ -522,6 +522,33 @@ class TestPersistColdStorageOnClose:
 
         logger.exception.assert_not_called()
 
+    def test_release_all_at_the_cold_cap_keeps_the_oldest_files(self, global_pool, tmp_path):
+        """The flushed hot segments went through the normal archived-segment path, which enforces
+        cold_max_pieces: a session closing with its cold tier full deleted as many of its oldest
+        files as it had hot segments."""
+        pool = CircularLogPool(
+            global_pool,
+            max_pieces=2,
+            cold_max_pieces=2,
+            cold_storage_dir=str(tmp_path),
+            final_buffer_bytes=1024,
+            persist_cold_storage=True,
+        )
+        pool.segment_capacity = 1
+        pool._optimized = True
+        pool.clear()
+
+        # 6 rows, 2 hot + 2 cold slots: seq 1,2 evicted from cold while running; 3,4 cold; 5,6 hot.
+        push_rows(pool, global_pool, 6, ts_start=100)
+        assert wait_for(lambda: cold_first_seqs(pool) == [3, 4])
+
+        pool.release_all()
+
+        from blinkview.core.cold_segment import read_cold_segment_header
+
+        last_seqs = sorted(read_cold_segment_header(p).last_seq for p in tmp_path.glob("segment_*.blkseg"))
+        assert last_seqs == [3, 4, 5, 6]
+
     def test_release_all_persists_a_hot_tier_larger_than_the_archiver_queue(self, global_pool, tmp_path):
         """12 hot one-row segments against the archiver's 4-deep queue: release_all() must wait
         for queue space rather than drop whatever doesn't fit - closing the app must not lose the
