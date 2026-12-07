@@ -186,6 +186,27 @@ class TestPauseResume:
         assert viewer.view_mode == LogViewMode.HISTORY
         assert viewer.text_area.document().toPlainText() == frozen_text
 
+    @pytest.mark.parametrize("edit", ["level", "kv", "search"])
+    def test_pause_at_the_live_edge_holds_through_a_filter_edit(self, qtbot, viewer, edit):
+        # The frozen window ends at the newest row, so re-fetching it under the new filter
+        # reaches the pool's latest seq - that must not read as "caught up, go live".
+        viewer.show()
+        qtbot.waitExposed(viewer)
+        viewer.apply_updates()
+        viewer._toggle_pause(True)
+
+        if edit == "level":
+            viewer._handle_level_change(viewer.level_combo.currentIndex())
+        elif edit == "kv":
+            viewer._apply_kv_filter_text("")
+        else:
+            viewer.search_box.setText("message")
+            viewer._apply_search_text()
+
+        assert viewer.is_paused is True
+        assert viewer._pause_held is True
+        assert viewer.view_mode == LogViewMode.HISTORY
+
     def test_scroll_away_freeze_at_bottom_still_catches_up(self, qtbot, viewer, registry):
         viewer.show()
         qtbot.waitExposed(viewer)

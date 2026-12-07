@@ -844,7 +844,10 @@ QToolButton[filterEnabled="true"] {
             # allow_empty: a filter that matches nothing must blank the window, not leave the
             # previous filter's rows on screen looking like the edit was ignored.
             self._reanchor_history(
-                anchor_seq=self.history_anchor_seq, anchor_ts=self.history_anchor_ts_ns, allow_empty=True
+                anchor_seq=self.history_anchor_seq,
+                anchor_ts=self.history_anchor_ts_ns,
+                allow_empty=True,
+                catch_up_to_live=False,
             )
         else:
             self._redraw_history()
@@ -1078,6 +1081,7 @@ QToolButton[filterEnabled="true"] {
         before_cap=None,
         after_cap=None,
         allow_empty: bool = False,
+        catch_up_to_live: bool = True,
     ):
         """Rebuilds the history window around anchor_seq or anchor_ts (mutually exclusive) and
         repositions the view on it. Both callers below change the scrollbar's value
@@ -1088,7 +1092,11 @@ QToolButton[filterEnabled="true"] {
 
         A fetch that matches nothing normally leaves the view untouched (nothing to anchor on).
         allow_empty (filter re-applies, see _refresh_view) rebuilds an already-open history
-        window even then, keeping its anchor so loosening the filter brings the rows back."""
+        window even then, keeping its anchor so loosening the filter brings the rows back.
+
+        catch_up_to_live=False (filter re-applies) keeps the window even when it reaches the
+        pool's newest row: a pause taken at the live edge always does, and a settings edit must
+        not end it."""
         was_live = self.view_mode != LogViewMode.HISTORY
         self._programmatic_scroll = True
         try:
@@ -1136,7 +1144,7 @@ QToolButton[filterEnabled="true"] {
             # just asked for. A ts-anchored (playback-following) window's LIVE/REPLAY
             # transitions are solely driven by the global clock (see apply_updates), never by
             # this heuristic, or it would spuriously snap back to live-tail mid-follow.
-            if not was_live and anchor_ts is None:
+            if catch_up_to_live and not was_live and anchor_ts is None:
                 pool = self.gui_context.registry.central.log_pool
                 if newest_seq is not None and newest_seq >= pool.latest_sequence():
                     self._redraw_history()
