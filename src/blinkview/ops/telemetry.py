@@ -569,6 +569,17 @@ def nb_minmax_downsample_inplace(x_plot, x_ts, y_2d, col_idx, start_idx, count, 
     if count == 0:
         return 0, 0.0, 0.0
 
+    # num_bins is the plot's width in pixels and each bin writes up to 4 points, while the output
+    # arrays have a fixed length (the overview's 10000): a wide overview wrote past them, and with
+    # boundscheck off that corrupts the heap. Fewer, wider bins still cover the whole span.
+    max_out = min(out_x.shape[0], out_y.shape[0])
+    if max_out < 8:
+        return 0, 0.0, 0.0
+    # The last sample can close one bin more than num_bins.
+    max_bins = max_out // 4 - 1
+    if num_bins > max_bins:
+        num_bins = max_bins
+
     # Initialize global min/max with the first element
     overall_min = y_2d[start_idx, col_idx]
     overall_max = y_2d[start_idx, col_idx]
@@ -624,6 +635,10 @@ def nb_minmax_downsample_inplace(x_plot, x_ts, y_2d, col_idx, start_idx, count, 
                 overall_min = min_val
             if max_val > overall_max:
                 overall_max = max_val
+
+            if out_idx + 4 > max_out:
+                # Float rounding in the bin boundaries can close more bins than counted above.
+                break
 
             # Chronological deduplication logic...
             p1, p4 = start_idx + chunk_start_rel, start_idx + chunk_end_rel - 1
