@@ -321,6 +321,21 @@ class TestParseAdbTag:
         assert result == -1
         assert out_b.modules[0] == 0
 
+    def test_a_tag_that_exactly_fills_the_name_table_writes_nothing_past_it(self):
+        """The bounds check allows a tag that ends exactly at the table's end; with boundscheck off,
+        a byte written after it lands in whatever memory follows."""
+        msg = "Wifi ]"
+        backing = np.full(5, 0xAA, dtype=dtypes.BYTE)
+        out_b = _out_bundle()
+        tracker = _tracker(name_bytes=backing[:4])
+        table = IndexedStringTable(initial_capacity=4, use_hashes=True).bundle()
+
+        result = nb_parse_adb_tag(_buf(msg), 0, len(msg), out_b, 0, tracker, table)
+
+        assert result == len(msg)
+        assert bytes(backing[:4]) == b"wifi"
+        assert backing[4] == 0xAA
+
     def test_colon_metadata_tag_with_content_after(self):
         msg = "Wifi:5 ]"
         out_b = _out_bundle()

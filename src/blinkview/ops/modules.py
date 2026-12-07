@@ -134,7 +134,6 @@ def nb_parse_fixed_width_name(buffer, start_cursor, end_cursor, out_b, out_idx, 
         squashed_len = int(nb_normalize_name_inplace(tracker.name_bytes, current_byte_write, logical_len))
 
         if squashed_len > 0:
-            tracker.name_bytes[current_byte_write + squashed_len] = 0
             # Config provides the map, Tracker provides the state
             mod_id = nb_resolve_module_id(tracker.name_bytes, current_byte_write, squashed_len, string_table, tracker)
             if mod_id == MODULE_ID_FULL:

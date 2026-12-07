@@ -395,7 +395,6 @@ def nb_parse_adb_tag(buffer, start_cursor, end_cursor, out_b, out_idx, tracker, 
         squashed_len = hw - write_pos
 
         if squashed_len > 0:
-            t_bytes[write_pos + squashed_len] = 0
             mod_id = nb_resolve_module_id_hashed(t_bytes, write_pos, squashed_len, h, s_table, tracker)
             if mod_id == MODULE_ID_FULL:
                 return -1

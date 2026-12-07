@@ -147,6 +147,21 @@ class TestParseFixedWidthName:
 
         assert result == -1
 
+    def test_a_name_that_exactly_fills_the_name_table_writes_nothing_past_it(self):
+        """The bounds check allows a name that ends exactly at the table's end; with boundscheck
+        off, a byte written after it lands in whatever memory follows."""
+        msg = "wifi"
+        backing = np.full(5, 0xAA, dtype=dtypes.BYTE)
+        out_b = _out_bundle()
+        tracker = _tracker(name_bytes=backing[:4])
+        table = IndexedStringTable(initial_capacity=4, use_hashes=True).bundle()
+
+        result = nb_parse_fixed_width_name(_buf(msg), 0, 4, out_b, 0, tracker, 4, table)
+
+        assert result == 4
+        assert bytes(backing[:4]) == b"wifi"
+        assert backing[4] == 0xAA
+
     def test_tracker_capacity_exhausted_returns_negative_one(self):
         msg = "wifi"
         buf = _buf(msg)
