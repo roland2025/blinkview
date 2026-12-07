@@ -241,3 +241,13 @@ class TestExplicitType:
         pipeline.apply_config({**BASE_CONFIG, "time_sync": {"enabled": True, "type": "serial_time_syncer"}})
 
         assert pipeline.time_syncer.local.source is source
+
+    def test_the_removed_adb_time_syncer_type_loads_the_sources_syncer(self, id_registry):
+        """adb_time_syncer (`am broadcast` pings) was removed in favour of the socket syncer; a
+        profile that still names it got no time sync at all, only an "Unknown component" error."""
+        pipeline = make_pipeline(id_registry, time_sync={"enabled": True, "type": "adb_time_syncer"})
+        source = FakeReader("adb_socket_time_syncer")
+        source.subscribe(pipeline)
+
+        assert isinstance(pipeline.time_syncer, AdbSocketTimeSyncerSubscriber)
+        assert pipeline.time_syncer.local.source is source

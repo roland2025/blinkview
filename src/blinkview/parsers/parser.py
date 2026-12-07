@@ -22,6 +22,10 @@ from blinkview.core.types.parsing import SyncState, create_default_sync
 # Define the signature for a transformation
 TransformFunc = Callable[[Any], Any]
 
+# Syncer types that no longer exist but older profiles still name. Each gets the source's own
+# syncer instead of no time sync at all.
+REMOVED_TIME_SYNCER_TYPES = frozenset({"adb_time_syncer"})
+
 
 @configuration_factory(FactoryCategory.PARSER)
 @configuration_property(
@@ -149,6 +153,13 @@ class BaseParser(BaseDaemon):
         source = next((s for s in sources if getattr(s, "time_syncer_type", None)), None)
 
         syncer_type = time_sync_conf.get("type")
+        if syncer_type in REMOVED_TIME_SYNCER_TYPES:
+            self.logger.warning(
+                "time_sync type '%s' no longer exists; using the source's own syncer. Clear the type "
+                "to drop this warning.",
+                syncer_type,
+            )
+            syncer_type = None
         if syncer_type is None:
             if source is None:
                 return  # not bound to a source with a syncer (yet)
