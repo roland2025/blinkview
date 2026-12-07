@@ -7,8 +7,7 @@
 from enum import IntEnum, auto
 from time import perf_counter
 
-from PySide6.QtCore import QSize
-from qtpy.QtCore import Qt
+from qtpy.QtCore import QSize, Qt
 from qtpy.QtGui import QBrush, QColor, QFont
 from qtpy.QtWidgets import QApplication, QStyle, QStyledItemDelegate, QStyleOptionButton
 

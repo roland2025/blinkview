@@ -10,11 +10,8 @@ from datetime import datetime
 from time import perf_counter
 from typing import List, Optional
 
-from PySide6.QtCore import QRect
-from PySide6.QtGui import QColor, QCursor, QPen
-from PySide6.QtWidgets import QToolTip
-from qtpy.QtCore import QMimeData, QSize, Qt, QTimer, Signal
-from qtpy.QtGui import QAction, QDrag, QFont, QPainter, QPalette, QPixmap
+from qtpy.QtCore import QMimeData, QRect, QSize, Qt, QTimer, Signal
+from qtpy.QtGui import QAction, QColor, QCursor, QDrag, QFont, QPainter, QPalette, QPen, QPixmap
 from qtpy.QtWidgets import (
     QApplication,
     QComboBox,
@@ -29,6 +26,7 @@ from qtpy.QtWidgets import (
     QSizePolicy,
     QStackedWidget,
     QToolBar,
+    QToolTip,
     QVBoxLayout,
     QWidget,
 )
