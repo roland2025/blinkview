@@ -518,6 +518,44 @@ class TestRun:
 
         assert collect(subscriber.queue, b"one\ntwo\n", timeout=5) == b"one\ntwo\n"
 
+    def test_a_logcat_that_exits_at_once_waits_the_backoff(self, adb_server, make_reader):
+        """Bad `filters` or `logcat_args`: logcat exits at once. Reopening right away was a tight
+        loop of sockets, `ps -A` and WARNINGs."""
+        server = adb_server()
+        reader, _ = make_reader()
+        reader.start()
+        logcat = server.service("shell,v2,raw:logcat")
+
+        opened = []
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            try:
+                conn = logcat.get(timeout=0.05)
+            except queue.Empty:
+                continue
+            opened.append(time.monotonic())
+            conn.sendall(packet(SHELL_ID_STDOUT, b"logcat: bad filter\n") + packet(SHELL_ID_EXIT, b"\x01"))
+            conn.close()
+
+        # Opens at 0 s and 1 s; the next waits 1.5 s more
+        assert len(opened) == 2
+        assert opened[1] - opened[0] >= 0.9
+
+    def test_a_stream_that_lived_reconnects_at_once(self, adb_server, make_reader, monkeypatch):
+        monkeypatch.setattr(adb_reader_mod, "STREAM_STABLE_S", 0.3)
+        server = adb_server()
+        reader, _ = make_reader()
+        reader.start()
+        logcat = server.service("shell,v2,raw:logcat")
+
+        first = logcat.get(timeout=5)
+        time.sleep(0.5)
+        first.close()
+        closed = time.monotonic()
+        logcat.get(timeout=5)
+
+        assert time.monotonic() - closed < 0.5  # no 1 s backoff
+
     def test_commands_run_on_a_shell_on_its_own_socket(self, adb_server, make_reader):
         server = adb_server()
         reader, _ = make_reader(device_id="emulator-5554")

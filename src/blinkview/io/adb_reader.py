@@ -39,9 +39,14 @@ _SENTINEL_RE = re.compile(re.escape(SENTINEL) + rb" (\d+)\r?\n")
 QUERY_TIMEOUT_S = 10.0
 # How long the config schema reuses one `adb devices -l` result (see AdbReader._connected_devices).
 DEVICE_LIST_TTL_S = 5.0
-# Reconnect attempts after a failed open: 1 s, growing x1.5 up to the cap.
+# Reconnect attempts after a failed open, or a logcat that ended within STREAM_STABLE_S:
+# 1 s, growing x1.5 up to the cap.
 RETRY_BACKOFF_START_S = 1.0
 RETRY_BACKOFF_MAX_S = 5.0
+# A logcat stream that lived this long was a working connection: the backoff starts over. A
+# shorter one (bad `filters` or `logcat_args` make logcat exit at once) waits the backoff, or
+# each pass would reopen both sockets, rerun `ps -A` and log a WARNING in a tight loop.
+STREAM_STABLE_S = 5.0
 # A network device (host:port) that has been away this long is only retried every
 # NETWORK_SLOW_RETRY_S: a Wi-Fi blip reconnects on the ladder above, while a phone that left the
 # network would otherwise cost an `adb connect` that hangs for its whole timeout every few seconds.
@@ -330,6 +335,7 @@ class AdbReader(BaseReader):
         logger = self.logger
 
         current_backoff_s = RETRY_BACKOFF_START_S
+        stream_opened_ns = 0
 
         recv_buffer = bytearray(RECV_BUFFER_BYTES)
         data_view = np.frombuffer(recv_buffer, dtype=dtypes.BYTE)
@@ -357,7 +363,7 @@ class AdbReader(BaseReader):
                         current_backoff_s = min(current_backoff_s * 1.5, RETRY_BACKOFF_MAX_S)
                         continue
 
-                    current_backoff_s = RETRY_BACKOFF_START_S
+                    stream_opened_ns = time_ns()
                     recv_into = self._logcat_sock.recv_into
                     demux_feed = self._demux.feed if self._demux is not None else None
 
@@ -368,8 +374,20 @@ class AdbReader(BaseReader):
                     if bytes_read == 0:
                         # The server closed the stream: the device went away, adbd restarted or logcat exited
                         exit_code = self._demux.exit_code if self._demux is not None else None
-                        logger.warning("ADB logcat stream ended (exit code %s). Reconnecting...", exit_code)
                         self._cleanup_process()
+                        lived_s = (now - stream_opened_ns) / 1e9
+                        if lived_s >= STREAM_STABLE_S:
+                            logger.warning("ADB logcat stream ended (exit code %s). Reconnecting...", exit_code)
+                            current_backoff_s = RETRY_BACKOFF_START_S
+                        else:
+                            logger.warning(
+                                "ADB logcat stream ended after %.1f s (exit code %s). Reconnecting in %.1f s...",
+                                lived_s,
+                                exit_code,
+                                current_backoff_s,
+                            )
+                            stop_wait(current_backoff_s)
+                            current_backoff_s = min(current_backoff_s * 1.5, RETRY_BACKOFF_MAX_S)
                         continue
 
                     if demux_feed is not None:
@@ -383,6 +401,8 @@ class AdbReader(BaseReader):
                 except Exception as e:
                     logger.error("ADB logcat socket read error: %s", e)
                     self._cleanup_process()
+                    if (time_ns() - stream_opened_ns) / 1e9 >= STREAM_STABLE_S:
+                        current_backoff_s = RETRY_BACKOFF_START_S
                     stop_wait(0.5)
                     continue
 
