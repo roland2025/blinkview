@@ -35,6 +35,9 @@ from blinkview.utils.adb import (
 SENTINEL = b"__BlinkSync_Done__"
 # Needs the digits: a shell that echoes its input would otherwise match on "echo ... $?".
 _SENTINEL_RE = re.compile(re.escape(SENTINEL) + rb" (\d+)\r?\n")
+# Bytes of the output already read that each new chunk's search starts back from: a sentinel
+# line split across two reads is still found. Covers the sentinel, any exit code and the CRLF.
+_SENTINEL_OVERLAP = len(SENTINEL) + 16
 # How long one command may run before the shell is killed (ps -A on a phone takes ~0.1 s).
 QUERY_TIMEOUT_S = 10.0
 # How long the config schema reuses one `adb devices -l` result (see AdbReader._connected_devices).
@@ -634,15 +637,20 @@ class AdbReader(BaseReader):
             timer = Timer(timeout_s, on_timeout)
             timer.daemon = True
             timer.start()
-            output = b""
+            # Searching only the new chunk (plus the overlap) and appending in place: searching the
+            # whole output and copying it on every 4 KB read made a big output (dumpsys) quadratic,
+            # long enough to hit the timeout.
+            output = bytearray()
+            search_from = 0
             try:
                 while True:
-                    match = _SENTINEL_RE.search(output)
+                    match = _SENTINEL_RE.search(output, search_from)
                     if match:
                         break
                     chunk = shell.stdout.read1(4096)
                     if not chunk:
                         break
+                    search_from = max(0, len(output) - _SENTINEL_OVERLAP)
                     output += chunk
             except (OSError, ValueError):
                 match = None

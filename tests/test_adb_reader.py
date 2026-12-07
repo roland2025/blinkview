@@ -281,6 +281,45 @@ class TestSendData:
         assert reader._shell is fresh
 
 
+class TestLargeOutput:
+    """The sentinel search covers only each new chunk and a short overlap, not the whole output."""
+
+    def test_megabytes_of_output_come_back_whole(self):
+        line = b"x" * 99 + b"\n"
+        body = line * 40_000  # 4 MB, read 4 KB at a time
+        chunks = [body[i : i + 4096] for i in range(0, len(body), 4096)] + [b"__BlinkSync_Done__ 0\n"]
+        reader = connected_reader(LiveFakeShell(chunks))
+
+        rc, text = reader.run_command("dumpsys")
+
+        assert rc == 0
+        assert text.encode() == body
+
+    def test_reading_is_linear_in_the_output_size(self):
+        """8 MB took ~3.9 s when each 4 KB read searched and copied the whole output so far
+        (the 10 s timeout then fell at ~12 MB, the size of a bare dumpsys); now ~0.02 s."""
+        body = (b"x" * 99 + b"\n") * 84_000
+        chunks = [body[i : i + 4096] for i in range(0, len(body), 4096)] + [b"__BlinkSync_Done__ 0\n"]
+        reader = connected_reader(LiveFakeShell(chunks))
+
+        started = time.perf_counter()
+        rc, _ = reader.run_command("dumpsys")
+
+        assert rc == 0
+        assert time.perf_counter() - started < 1.0
+
+    @pytest.mark.parametrize("split", range(1, 24))
+    def test_a_sentinel_split_anywhere_after_a_full_chunk_is_found(self, split):
+        tail = b"__BlinkSync_Done__ 42\r\n"
+        first = b"y" * 4096 + tail[:split]
+        reader = connected_reader(LiveFakeShell([first, tail[split:]]))
+
+        rc, text = reader.run_command("cmd")
+
+        assert rc == 42
+        assert text == "y" * 4096
+
+
 class TestGetNameFromPid:
     def test_strips_trailing_nulls(self):
         reader = make_reader()
