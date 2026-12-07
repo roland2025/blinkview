@@ -323,6 +323,29 @@ class TestMemoryGovernor:
             storage.stop()
             storage.log_pool.release_all()
 
+    def test_the_governor_frees_the_pools_idle_arrays_when_memory_is_short(self, tmp_path):
+        """An evicted segment's buffer waits in the array pool for reuse; the governor frees it
+        instead of counting the eviction as no relief and evicting more."""
+        storage = make_storage(
+            auto_memory_management_enabled=True,
+            cold_storage_enabled=True,
+            cold_max_pieces=2,
+            cold_storage_dir=str(tmp_path),
+        )
+        try:
+            pool = storage.shared.array_pool
+            idle = pool.acquire(4096)
+            idle.release()
+            assert any(pool.buckets.values())
+
+            freed = storage.memory_governor._release_idle_memory()
+
+            assert freed >= 4096
+            assert not any(pool.buckets.values())
+        finally:
+            storage.stop()
+            storage.log_pool.release_all()
+
     def test_disabling_after_enabled_stops_governor(self, tmp_path):
         storage = make_storage(
             auto_memory_management_enabled=True,

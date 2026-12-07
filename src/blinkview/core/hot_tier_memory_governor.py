@@ -69,8 +69,12 @@ class HotTierMemoryGovernor:
         target_free_bytes: int,
         poll_interval_sec: float = 3.0,
         logger=None,
+        release_idle_memory: Optional[Callable[[], int]] = None,
     ):
+        """release_idle_memory frees what the array pool holds idle and returns the bytes freed
+        (see tick)."""
         self._log_pool = log_pool
+        self._release_idle_memory = release_idle_memory
         self._task_manager = task_manager
         self._get_available_bytes = get_available_bytes
         self.min_hot_pieces = min_hot_pieces
@@ -124,6 +128,12 @@ class HotTierMemoryGovernor:
         """One policy evaluation - split out from `_run` so tests can drive it synchronously
         without threading/timing flakiness."""
         available = self._get_available_bytes()
+        if available < self.target_free_bytes and self._release_idle_memory is not None:
+            # The array pool keeps a released segment buffer for the next segment, so the
+            # segments evicted on earlier ticks freed no memory yet: without this, every tick saw
+            # the same shortage and evicted more, down to min_hot_pieces.
+            if self._release_idle_memory():
+                available = self._get_available_bytes()
         current_pieces = self._log_pool.max_pieces
         segment_bytes = self._log_pool.final_buffer_bytes
 

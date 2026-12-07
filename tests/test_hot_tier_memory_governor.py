@@ -5,6 +5,7 @@
 # Copyright (c) 2026 Roland Uuesoo
 
 import time
+import tracemalloc
 from types import SimpleNamespace
 
 import pytest
@@ -237,6 +238,71 @@ class TestHotTierMemoryGovernorRealPool:
         governor.tick()
 
         assert pool.max_pieces == 6  # unchanged - already at the configured ceiling
+
+
+class TestShrinkFreesTheEvictedBuffers:
+    """The array pool keeps a released segment buffer for reuse (allow_slab_bytes), so evicting
+    segments did not raise available memory: each tick saw the same shortage and evicted more,
+    down to min_hot_pieces. Memory here is a fixed total minus what tracemalloc sees allocated,
+    which counts numpy buffers, pooled or not."""
+
+    # Big enough that what each cold segment keeps in RAM (its open file, ~128 KB) is noise
+    SEGMENT_BYTES = 4 * 1024 * 1024
+
+    @pytest.fixture
+    def global_pool(self):
+        pool = NumpyArrayPool(min_bytes=8, max_bytes=1024 * 1024)
+        pool.allow_slab_bytes(self.SEGMENT_BYTES)  # as CentralStorage does
+        return pool
+
+    @pytest.fixture
+    def pool(self, global_pool, tmp_path):
+        # Before the pool: a buffer allocated untraced would not count as freed when released
+        tracemalloc.start()
+        p = CircularLogPool(
+            global_pool,
+            max_pieces=10,
+            cold_max_pieces=20,
+            cold_storage_dir=str(tmp_path),
+            final_buffer_bytes=self.SEGMENT_BYTES,
+        )
+        p.segment_capacity = 1
+        p._optimized = True
+        p.current_buffer_bytes = self.SEGMENT_BYTES  # what the skipped auto-tune would set
+        p.clear()
+        try:
+            yield p
+        finally:
+            p.release_all()
+            tracemalloc.stop()
+
+    def test_a_shortfall_of_two_segments_evicts_two(self, pool, global_pool):
+        push_rows(pool, global_pool, 10, ts_start=100)
+        assert wait_for(lambda: len(pool.segments) == 10)
+        assert wait_for(lambda: not pool._archiving)
+        global_pool.cleanup(0.0)  # the filling's idle arrays: freeing them is no eviction's doing
+
+        target_free = 1 << 30
+        # 1.5 segments short of the target with the hot tier as it is now
+        total = target_free + tracemalloc.get_traced_memory()[0] - self.SEGMENT_BYTES * 3 // 2
+
+        governor = HotTierMemoryGovernor(
+            log_pool=pool,
+            task_manager=None,
+            get_available_bytes=lambda: total - tracemalloc.get_traced_memory()[0],
+            min_hot_pieces=2,
+            max_hot_pieces=None,
+            target_free_bytes=target_free,
+            release_idle_memory=lambda: global_pool.cleanup(0.0)[1],
+        )
+
+        for _ in range(5):
+            governor.tick()
+            # The evicted segments are archived, and their buffers released, on the archiver's
+            # thread; a real tick comes 3 s later.
+            assert wait_for(lambda: not pool._archiving)
+
+        assert pool.max_pieces == 8
 
 
 class FakeTasks:

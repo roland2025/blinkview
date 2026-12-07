@@ -287,6 +287,11 @@ class CentralStorage(BaseCentralStorage):
 
         return changed
 
+    def _release_idle_pool_memory(self) -> int:
+        """For the memory governor, while memory is short: frees every array the pool holds idle,
+        evicted segments' buffers among them, instead of waiting out the pool's 55 s idle age."""
+        return self.shared.array_pool.cleanup(0.0)[1]
+
     def _apply_memory_governor_config(self):
         """Starts/stops/reconfigures HotTierMemoryGovernor to match current config. Refuses to run
         without cold storage enabled - see plans/auto-hot-cold-memory-management.md's
@@ -317,6 +322,7 @@ class CentralStorage(BaseCentralStorage):
                 target_free_bytes=target_free_bytes,
                 poll_interval_sec=self.memory_poll_interval_sec,
                 logger=self.logger,
+                release_idle_memory=self._release_idle_pool_memory,
             )
             self.memory_governor.start()
         else:
