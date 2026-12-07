@@ -113,6 +113,10 @@ class CircularLogPool:
 
         self.segments: deque[PooledLogBatch] = deque()
         self.segment_counter = 0
+        # The most rows any segment this pool has held can have. A scan's indices buffer must hold
+        # a whole segment's matches, and segments remounted from a persisted session or made before
+        # segment_capacity dropped (probe phase, a smaller buffer_size_mb) exceed segment_capacity.
+        self._largest_segment_capacity = 0
         self.active_segment: Optional[PooledLogBatch] = None
 
         self.sequence: dtypes.SEQ_TYPE = SEQ_NONE
@@ -231,6 +235,7 @@ class CircularLogPool:
                 continue
 
             self.cold_segments.append(segment)
+            self._note_segment_capacity(segment)
             highest_seq = max(highest_seq, int(segment.last_sequence_id))
 
         if self.cold_segments:
@@ -303,6 +308,7 @@ class CircularLogPool:
                 to_evict = cold_segment
             elif cold_segment is not None:
                 self.cold_segments.append(cold_segment)
+                self._note_segment_capacity(cold_segment)
                 if len(self.cold_segments) > self.cold_max_pieces:
                     to_evict = self.cold_segments.popleft()
 
@@ -398,8 +404,13 @@ class CircularLogPool:
         )
 
         self.segments.append(new_segment)
+        self._note_segment_capacity(new_segment)
         self.active_segment = new_segment
         self.segment_counter += 1
+
+    def _note_segment_capacity(self, segment: PooledLogBatch):
+        if segment.capacity > self._largest_segment_capacity:
+            self._largest_segment_capacity = segment.capacity
 
     def _apply_real_world_heuristics(self):
         seg = self.active_segment
@@ -794,9 +805,9 @@ class CircularLogPool:
         Returns:
             A memory handle. The caller must call .release() on it when finished.
         """
-        # Default to the pool's current segment capacity, which adapts
-        # after the _apply_real_world_heuristics probe phase.
-        req_cap = capacity if capacity is not None else self.segment_capacity
+        # The filter kernels bound their writes by max_matches only, so the buffer must hold every
+        # row of the largest segment a snapshot can contain, not just of the ones made now.
+        req_cap = capacity if capacity is not None else max(self.segment_capacity, self._largest_segment_capacity)
         return self._global_pool.acquire(req_cap, dtype=np.int64)
 
     def update_max_pieces(self, new_max_pieces: int):

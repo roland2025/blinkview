@@ -635,6 +635,99 @@ class TestPersistColdStorageOnClose:
         assert all_last_seqs == [1, 2, 3, 4]
 
 
+class TestIndicesBufferCoversRemountedSegments:
+    """The indices buffer a scan writes its matches into was sized to the pool's current
+    segment_capacity, and the filter kernels bound their writes only by max_matches. Segments
+    remounted from a persisted session (or written before buffer_size_mb was lowered) can hold
+    more rows than that: a full scan wrote past the buffer."""
+
+    ROWS_PER_SEGMENT = 64
+
+    def _reopen_with_smaller_segments(self, global_pool, tmp_path, module=0, device=0):
+        pool = CircularLogPool(
+            global_pool,
+            max_pieces=2,
+            cold_max_pieces=4,
+            cold_storage_dir=str(tmp_path),
+            final_buffer_bytes=1024,
+            persist_cold_storage=True,
+        )
+        pool.segment_capacity = self.ROWS_PER_SEGMENT
+        pool._optimized = True
+        pool.clear()
+        batch = global_pool.create(
+            PooledLogBatch,
+            req_capacity=self.ROWS_PER_SEGMENT,
+            buffer_bytes=16 * self.ROWS_PER_SEGMENT,
+            has_levels=True,
+            has_modules=True,
+            has_devices=True,
+            has_sequences=True,
+        )
+        for i in range(self.ROWS_PER_SEGMENT):
+            assert batch.insert(100 + i, 100 + i, b"row%d" % i, LogLevel.INFO.value, module, device, 0)
+        for _ in range(4):
+            pool.batch_append(batch)
+            time.sleep(0.05)
+        batch.release()
+        pool.release_all()
+
+        reopened = CircularLogPool(
+            NumpyArrayPool(min_bytes=8, max_bytes=4 * 1024 * 1024),
+            max_pieces=2,
+            cold_max_pieces=8,
+            cold_storage_dir=str(tmp_path),
+            final_buffer_bytes=1024,
+            persist_cold_storage=True,
+        )
+        _force_one_row_segment_capacity(reopened)
+        reopened.segment_capacity = 4  # far below the remounted segments' rows, and room for new ones
+        with reopened._lock:
+            reopened.segments.popleft().release()
+            reopened.active_segment = None
+        reopened._rotate_segment()
+        return reopened
+
+    def test_the_buffer_holds_every_row_of_the_largest_segment(self, global_pool, tmp_path):
+        pool = self._reopen_with_smaller_segments(global_pool, tmp_path)
+        try:
+            largest = max(seg.size for seg in pool.cold_segments)
+            assert largest == self.ROWS_PER_SEGMENT
+
+            with pool.acquire_indices_buffer() as indices:
+                assert len(indices.array) >= largest
+        finally:
+            pool.release_all()
+
+    def test_a_full_scan_returns_every_remounted_row(self, global_pool, tmp_path, id_registry, log_filter):
+        device, module = esp32_wifi(id_registry)
+        pool = self._reopen_with_smaller_segments(global_pool, tmp_path, module=module.id, device=device.id)
+        try:
+            # A scan stops at an empty segment, and the reopened pool's active one is empty
+            new_rows = NumpyArrayPool(min_bytes=8, max_bytes=1024 * 1024)
+            push_rows(pool, new_rows, 1, ts_start=10_000, module=module.id, device=device.id)
+            with pool.get_snapshot() as segments:
+                expected = sorted(int(s) for seg in segments for s in seg.bundle.sequences[: seg.size])
+            assert len(expected) == 4 * self.ROWS_PER_SEGMENT + 1
+            scanner = LogSegmentScanner(
+                id_registry,
+                lambda: pool,
+                log_filter,
+                get_sidebar_filter=_permissive_sidebar,
+                get_show_hidden=lambda: True,
+            )
+            collected = []
+
+            def consume(segment, indices_array, match_count):
+                collected.extend(int(s) for s in segment.bundle.sequences[indices_array[:match_count]])
+
+            scanner.scan_tail(start_seq=0, max_rows=10_000, consume=consume)
+
+            assert sorted(collected) == expected
+        finally:
+            pool.release_all()
+
+
 class TestRotateSession:
     """CircularLogPool.rotate_session (plans/session-rotation.md): the pool empties in place,
     its contents going to the ending session, and keeps numbering rows where it left off."""
