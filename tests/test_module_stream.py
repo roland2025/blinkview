@@ -27,6 +27,7 @@ from blinkview.ops.module_stream import nb_decode_hex
 from tests.fakes.real_registry import make_real_registry
 
 DEVICE = 0
+OTHER_DEVICE = 1
 
 
 class _Registry:
@@ -75,6 +76,18 @@ class TestModuleIdFor:
             assert reader.module_id_for(batch.bundle) == 1
             reader.module = "other"
             assert reader.module_id_for(batch.bundle) == 2
+
+    def test_another_devices_rows_are_looked_up_again(self):
+        """A `sources_` re-pointed to another device's pipeline: module ids are per device."""
+        reader = make_reader({1: "demo.board"}, "demo.board")
+        reader.shared.id_registry.devices[OTHER_DEVICE] = SimpleNamespace(
+            path_lookup={"demo.board": SimpleNamespace(id=9)}
+        )
+        pool = NumpyArrayPool()
+        with parsed_batch(pool, [(1, 1, b"x")]) as batch:
+            assert reader.module_id_for(batch.bundle) == 1
+        with parsed_batch(pool, [(2, 9, b"y")], device=OTHER_DEVICE) as batch:
+            assert reader.module_id_for(batch.bundle) == 9
 
     def test_no_module_set_streams_nothing(self):
         """The empty path is the device's root module, under which unnamed lines land."""

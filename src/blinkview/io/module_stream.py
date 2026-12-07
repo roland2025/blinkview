@@ -108,22 +108,24 @@ and give a Zephyr pipeline this source - it then parses the board's own timestam
         self.put = self.input_queue.put
 
         self._module_id = NO_MODULE
-        self._id_for_module = None  # the `module` _module_id was found for
+        self._id_for_module = None  # the (module, device id) _module_id was found for
 
     def module_id_for(self, bundle) -> int:
         """The id of `module`, or NO_MODULE while it is not known yet. It is looked up in the
         device of the bundle's rows - a pipeline's batch holds its own device's rows, so the
         first row's device stands for them all."""
-        if self._id_for_module != self.module:
-            self._module_id = NO_MODULE
-            self._id_for_module = self.module
         if not (bundle.has_modules and bundle.has_devices) or bundle.size[0] == 0:
             return NO_MODULE
+        # Module ids are per device: a re-pointed `sources_` can bring another device's rows.
+        key = (self.module, int(bundle.devices[0]))
+        if self._id_for_module != key:
+            self._module_id = NO_MODULE
+            self._id_for_module = key
         if self._module_id != NO_MODULE:
             return self._module_id
 
         path = self.module.strip().lower()
-        device = self.shared.id_registry.devices.get(int(bundle.devices[0]))
+        device = self.shared.id_registry.devices.get(key[1])
         # path_lookup, not get_module: a module that no line has named yet is not created. The
         # empty path is the device's root module, which a missing `module` must not stream.
         module = device.path_lookup.get(path) if device is not None and path else None
