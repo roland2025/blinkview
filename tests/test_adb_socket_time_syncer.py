@@ -233,6 +233,29 @@ class TestConnectStartingApp:
         assert syncer._connect_starting_app() is False
         assert syncer._sock is None
 
+    def test_a_stop_while_the_app_starts_connects_no_more(self, monkeypatch):
+        """A socket opened after stop outlives the thread's own cleanup when a slow adb server
+        makes stop()'s join time out, and the restarted thread then shares the engine with it."""
+        syncer = make_syncer(monkeypatch)
+        syncer.command_target = SimpleNamespace(device_id="", query=lambda cmd: syncer._stop_event.set())
+        ours, app = socket.socketpair()
+        attempts = []
+
+        def open_service(service, serial):
+            attempts.append(service)
+            if len(attempts) == 1:
+                raise AdbServerError("closed")
+            return ours  # the app is up now
+
+        monkeypatch.setattr(mod, "open_adb_service", open_service)
+        monkeypatch.setattr(mod, "APP_START_POLL_S", 0.01)
+
+        assert syncer._connect_starting_app() is False
+        assert attempts == ["localabstract:blinksync"]
+        assert syncer._sock is None
+        ours.close()
+        app.close()
+
 
 def test_the_adb_source_loads_this_syncer_with_a_symmetric_default():
     from blinkview.io.adb_reader import AdbReader

@@ -149,7 +149,9 @@ class AdbSocketTimeSyncerSubscriber(BaseSubscriber):
             if self._connect(log_failure=False):
                 return True
             self._stop_event.wait(APP_START_POLL_S)
-        return self._connect()
+        # Not after a stop: a slow adb server can make stop()'s join time out, and a socket opened
+        # now would then outlive this thread's cleanup next to the restarted thread's.
+        return not self._stop_event.is_set() and self._connect()
 
     def _disconnect(self):
         sock, self._sock = self._sock, None
