@@ -165,6 +165,24 @@ class TestClearButton:
         qtbot.waitUntil(lambda: main_window._shutdown_ready_to_close, timeout=ROTATION_TIMEOUT_MS)
         assert registry.session_generation == 1
 
+    def test_a_failing_gui_snapshot_still_finishes_the_rotation(self, qtbot, main_window, registry, monkeypatch):
+        """The new session's GUI snapshot ran before the rotation was marked finished: when it
+        raised, the window stayed "rotating" for good, and every close was put off until a
+        rotation end that never came."""
+
+        def broken_snapshot():
+            raise OSError("disk full")
+
+        monkeypatch.setattr(registry.file_manager, "snapshot_gui_start", broken_snapshot)
+
+        main_window.start_session_rotation()
+        _wait_rotation_done(qtbot, main_window)
+
+        assert registry.session_generation == 1
+        assert main_window.rotate_button.isEnabled()
+        main_window.close()
+        qtbot.waitUntil(lambda: main_window._shutdown_ready_to_close, timeout=ROTATION_TIMEOUT_MS)
+
 
 class TestRotationRequestedOffTheUiThread:
     """Registry.request_session_rotation - what the mcp_server pipeline calls on its request
@@ -228,6 +246,20 @@ class TestRotationRequestedOffTheUiThread:
 
         assert "disk full" in str(outcome["error"])
         assert main_window._session_rotation_request is None
+
+    def test_a_failing_gui_snapshot_still_answers_the_caller(self, qtbot, main_window, registry, monkeypatch):
+        """Without an answer the caller (an agent's rotate_session) waited out its 120 s timeout."""
+
+        def broken_snapshot():
+            raise OSError("disk full")
+
+        monkeypatch.setattr(registry.file_manager, "snapshot_gui_start", broken_snapshot)
+        old_dir = registry.file_manager.session_dir
+
+        thread, outcome = self._request_on_a_thread(registry)
+        qtbot.waitUntil(lambda: not thread.is_alive(), timeout=10_000)
+
+        assert outcome["dirs"] == (old_dir, registry.file_manager.session_dir)
 
 
 def test_clear_is_unavailable_in_replay_mode(qapp, qtbot, registry):

@@ -1541,7 +1541,12 @@ class BlinkMainWindow(QMainWindow):
         gui_config = self.gui_context.gui_config
         if gui_config is not None:
             gui_config.autosave_path = fm.get_session_path("gui", suffix="autosave")
-        fm.snapshot_gui_start()
+        # The rotation itself is done. A snapshot that raised left the window "rotating" for good:
+        # the caller waited out its timeout and every close was put off until a rotation end.
+        try:
+            fm.snapshot_gui_start()
+        except Exception as e:
+            print(f"[MainWindow] Could not snapshot the GUI state into the new session: {e!r}")
 
         self._answer_session_rotation_request()
         self._finish_session_rotation()
