@@ -36,6 +36,7 @@ if TYPE_CHECKING:
 
 from qtpy.QtCore import QTimer, Signal
 from qtpy.QtGui import QAction, QColor
+from shiboken6 import isValid
 from qtpy.QtWidgets import (
     QComboBox,
     QGraphicsItem,
@@ -54,6 +55,7 @@ from blinkview.core.config_schema import PLOTS_ROOT, parse_plot_duration, parse_
 from blinkview.core.device_identity import ModuleIdentity
 from blinkview.ui.constants import WidgetName
 from blinkview.ui.gui_context import GUIContext
+from blinkview.ui.utils.plot_y_range import update_hysteresis_range
 from blinkview.ui.utils.window_title import titled
 from blinkview.ui.widget_registry import register_widget_factory
 from blinkview.ui.widgets.message_box import MessageBox
@@ -62,11 +64,26 @@ from blinkview.utils.generate_id import generate_id
 
 # The fields of a saved plot view (wiki:plans/saved-plot-views.md) that describe the plot's
 # setup, as opposed to its "id" and "name". A view config may leave any of them out.
-VIEW_SETUP_KEYS = ("modules", "is_split", "series", "view_duration", "show_overview", "update_freq")
+VIEW_SETUP_KEYS = ("modules", "is_split", "series", "view_duration", "show_overview", "update_freq", "renderer")
+
+# What draws the plot (wiki:plans/implot-plotter.md). pyqtgraph is the default and is left out of
+# the saved setup, so views saved before the GPU mode existed compare equal.
+RENDERER_PYQTGRAPH = "pyqtgraph"
+RENDERER_IMPLOT = "implot"
+RENDERERS = (RENDERER_PYQTGRAPH, RENDERER_IMPLOT)
+
+# pyqtgraph is redrawn by the ~60 Hz GUI heartbeat; the GPU mode has its own timer and can go faster.
+_FREQ_ITEMS = ["1 Hz", "2 Hz", "5 Hz", "10 Hz", "15 Hz", "20 Hz", "30 Hz", "60 Hz"]
+_FREQ_ITEMS_GPU = [*_FREQ_ITEMS, "120 Hz", "144 Hz", "240 Hz"]
+_PYQTGRAPH_MAX_HZ = 60
 
 # A bound plot writes its setup this long after the last change, so a drop of several modules
 # or a quick run through the duration combo is one write.
 VIEW_SAVE_DELAY_MS = 300
+
+
+def _freq_items(renderer: str) -> list:
+    return _FREQ_ITEMS_GPU if renderer == RENDERER_IMPLOT else _FREQ_ITEMS
 
 
 def _show_y_grid(plot_item: "pg.PlotItem") -> None:
@@ -251,6 +268,17 @@ class TelemetryPlotter(QWidget):
         self.view_duration = 0
         self.show_overview = True
 
+        # GPU mode (wiki:plans/implot-plotter.md): `renderer` is the setup's choice, `_canvas` the
+        # ImPlot surface while that choice is in effect. With a canvas no pyqtgraph plot exists.
+        self.renderer = RENDERER_PYQTGRAPH
+        self._canvas = None
+        # The canvas kept hidden after switching back to pyqtgraph: a new GL window's first
+        # present froze the UI for 0.1-0.3 s; showing a hidden one again costs nothing.
+        self._spare_canvas = None
+        # GPU mode wanted, waiting for prepare_gpu_mode(); _gpu_requested: by a click.
+        self._gpu_pending = False
+        self._gpu_requested = False
+
         self.update_freq_text = "1 Hz"
         self._update_interval_ns = self.gui_context.theme.ui_update_rate_ms * 1_000_000
         self._last_update_ns = 0
@@ -288,6 +316,12 @@ class TelemetryPlotter(QWidget):
 
         self.discrete_btn = self.toolbar.addAction("Discrete")
         self.discrete_btn.triggered.connect(self._show_discrete_menu)
+
+        self.gpu_action = self.toolbar.addAction("GPU")
+        self.gpu_action.setCheckable(True)
+        self.gpu_action.triggered.connect(
+            lambda checked: self.set_renderer(RENDERER_IMPLOT if checked else RENDERER_PYQTGRAPH)
+        )
 
         self.toolbar.addSeparator()
         self.toolbar.addAction("Reset view", self.reset_view)
@@ -343,12 +377,7 @@ class TelemetryPlotter(QWidget):
 
         self.freq_combo = QComboBox()
         self.freq_combo.setMinimumWidth(65)
-        freq_items = ["1 Hz", "2 Hz", "5 Hz", "10 Hz", "15 Hz", "20 Hz", "30 Hz", "60 Hz"]
-        self.freq_combo.addItems(reversed(freq_items))
-
-        # Initialize from state or default
-        idx = self.freq_combo.findText(self.update_freq_text)
-        self.freq_combo.setCurrentIndex(idx if idx >= 0 else 0)
+        self._fill_freq_combo()
         self.freq_combo.currentTextChanged.connect(self._on_freq_changed)
 
         self.toolbar.addWidget(self.freq_combo)
@@ -380,6 +409,9 @@ class TelemetryPlotter(QWidget):
         self.layout.addWidget(self.graph_view)
 
         self.setAcceptDrops(True)
+
+        # No redraw here: the pipeline may not exist yet during startup restore (see showEvent).
+        self._sync_renderer(rebuild=False)
 
         self.gui_context.add_updatable(self)
 
@@ -417,6 +449,8 @@ class TelemetryPlotter(QWidget):
         self.view_duration_text = duration_text
         self.view_duration = duration
         self.show_overview = bool(state.get("show_overview", True))
+        renderer = state.get("renderer", RENDERER_PYQTGRAPH)
+        self.renderer = renderer if renderer in RENDERERS else RENDERER_PYQTGRAPH
 
         self.update_freq_text = state.get("update_freq", "1 Hz")
         self._on_freq_changed(self.update_freq_text)
@@ -462,9 +496,138 @@ class TelemetryPlotter(QWidget):
         if hz:
             self.update_freq_text = text
             self._update_interval_ns = 1_000_000_000 // hz
+            if self._canvas is not None:
+                self._canvas.set_rate_hz(hz)
             self._schedule_view_save()
 
         self._update_axis_visibility()
+
+    def _fill_freq_combo(self):
+        """The redraw rates this renderer offers, the current one selected."""
+        combo = self.freq_combo
+        combo.blockSignals(True)
+        try:
+            combo.clear()
+            combo.addItems(list(reversed(_freq_items(self.renderer))))
+            idx = combo.findText(self.update_freq_text)
+            combo.setCurrentIndex(idx if idx >= 0 else 0)
+        finally:
+            combo.blockSignals(False)
+
+    # --- Renderer (wiki:plans/implot-plotter.md) ---
+
+    def set_renderer(self, renderer: str):
+        """Draws this plot with pyqtgraph or ImPlot from now on, keeping its series and the data
+        already fetched. Saved with the plot's setup."""
+        if renderer not in RENDERERS:
+            return
+        # Asked for here, so a GPU mode that turns out unavailable is explained; a view opened
+        # with it just falls back.
+        self._gpu_requested = renderer == RENDERER_IMPLOT
+        self.renderer = renderer
+        self._sync_renderer()
+        self._schedule_view_save()
+
+    def _sync_renderer(self, rebuild: bool = True):
+        """Builds or drops the ImPlot canvas to match self.renderer, then (rebuild) lays the plots
+        out again and draws. The first GPU switch in a process waits for prepare_gpu_mode(), with
+        pyqtgraph drawing meanwhile."""
+        want_canvas = self.renderer == RENDERER_IMPLOT
+        if not want_canvas:
+            self._gpu_pending = False  # switched back before the GPU mode was ready
+        if want_canvas and self._canvas is None:
+            from blinkview.ui.widgets.implot_canvas import (
+                ImPlotCanvas,
+                implot_unavailable_reason,
+                prepare_gpu_mode,
+            )
+
+            if self._gpu_pending:
+                self._sync_gpu_action()
+                return
+            if not prepare_gpu_mode(self._on_gpu_mode_prepared):
+                self._gpu_pending = True
+                self._sync_gpu_action()
+                return
+            reason = implot_unavailable_reason()
+            if reason:
+                self.renderer = RENDERER_PYQTGRAPH
+                if self._gpu_requested:
+                    self._gpu_requested = False
+                    self._schedule_view_save()  # the click saved the GPU mode already
+                    MessageBox.warning(self, "GPU Plotting Unavailable", reason)
+                # Otherwise a view or layout saved with the GPU mode, opened where it can't run.
+            else:
+                self._drop_pyqtgraph_plots()
+                if self._spare_canvas is not None:
+                    self._canvas, self._spare_canvas = self._spare_canvas, None
+                    self._canvas.restart()
+                else:
+                    self._canvas = ImPlotCanvas(self, on_failed=self._on_canvas_failed)
+                self._canvas.set_rate_hz(parse_plot_rate_hz(self.update_freq_text) or 1)
+                self.graph_view.hide()
+                self.layout.addWidget(self._canvas)
+                self._canvas.show()
+        elif not want_canvas and self._canvas is not None:
+            canvas, self._canvas = self._canvas, None
+            self.layout.removeWidget(canvas)
+            canvas.hide()
+            if canvas.error is None:
+                self._spare_canvas = canvas
+            else:
+                canvas.shutdown()
+                canvas.deleteLater()
+            self.graph_view.show()
+            hz = parse_plot_rate_hz(self.update_freq_text) or 1
+            if hz > _PYQTGRAPH_MAX_HZ:
+                self.update_freq_text = f"{_PYQTGRAPH_MAX_HZ} Hz"
+                self._on_freq_changed(self.update_freq_text)
+
+        self._sync_gpu_action()
+        self._fill_freq_combo()
+        if rebuild:
+            # Rebuilds pyqtgraph's plots, or resets the canvas' ranges, and draws.
+            self.set_split_mode(self.is_split)
+
+    def _sync_gpu_action(self):
+        from blinkview.ui.widgets.implot_canvas import implot_installed
+
+        self.gpu_action.setChecked(self._canvas is not None or self._gpu_pending)
+        if self._gpu_pending:
+            tooltip = "Starting the GPU mode..."
+        elif implot_installed():
+            tooltip = "Draw with ImPlot on the GPU: smooth scrolling up to the display's refresh rate, for less CPU"
+        else:
+            tooltip = "GPU plotting needs the 'implot' extra: pip install blinkview[implot]"
+        self.gpu_action.setToolTip(tooltip)
+
+    def _on_gpu_mode_prepared(self):
+        """prepare_gpu_mode() knows now whether the GPU mode runs: switch if still wanted."""
+        if not isValid(self) or not self._gpu_pending:
+            return
+        self._gpu_pending = False
+        self._sync_renderer()
+
+    def _on_canvas_failed(self, reason: str):
+        """The GPU canvas could not start or draw: back to pyqtgraph for this run."""
+        if self._canvas is None:
+            return
+        self.renderer = RENDERER_PYQTGRAPH
+        self._sync_renderer()
+        MessageBox.warning(self, "GPU Plotting Failed", f"Back to the standard plot.\n\n{reason}")
+
+    def _drop_pyqtgraph_plots(self):
+        """Empties the pyqtgraph scene and forgets its items: the canvas draws instead."""
+        self.graph_view.clear()
+        self._playhead_lines = []
+        self._overview_playhead_line = None
+        self.overview_plot = None
+        self.region = None
+        self.plot_range_states.clear()
+        for s in self.series_list:
+            s.curve = None
+            s.overview_curve = None
+            s.plot_item = None
 
     def reset_view(self):
         self.set_autoscroll(True)
@@ -491,8 +654,11 @@ class TelemetryPlotter(QWidget):
         # for the OLD duration, so widening the window would show nothing new at the edges.
         clock = self._clock()
         if clock is not None and clock.mode is PlaybackMode.REPLAY:
+            canvas_range = self._canvas.view_range() if self._canvas is not None else None
             if self.follow_playback:
                 center = clock.current_ts_ns / 1_000_000_000.0
+            elif canvas_range is not None:
+                center = (canvas_range[0] + canvas_range[1]) / 2.0
             elif self.region:
                 cur_min, cur_max = self.region.getRegion()
                 center = (cur_min + cur_max) / 2.0
@@ -517,7 +683,10 @@ class TelemetryPlotter(QWidget):
             else:
                 # --- FIX START ---
                 # Safely get the current 'right edge' of the view
-                if self.region:
+                canvas_range = self._canvas.view_range() if self._canvas is not None else None
+                if canvas_range is not None:
+                    current_max_x = canvas_range[1]
+                elif self.region:
                     _, current_max_x = self.region.getRegion()
                 elif self.series_list and self.series_list[0].plot_item:
                     # Fallback: Get it directly from the plot's view range
@@ -865,7 +1034,7 @@ class TelemetryPlotter(QWidget):
                     "is_discrete": s.is_discrete,
                 }
             )
-        return {
+        state = {
             "modules": [m.name_with_device() for m in self.modules],
             "is_split": self.is_split,
             "series": series,
@@ -873,6 +1042,9 @@ class TelemetryPlotter(QWidget):
             "show_overview": self.show_overview,
             "update_freq": self.update_freq_text,
         }
+        if self.renderer != RENDERER_PYQTGRAPH:
+            state["renderer"] = self.renderer
+        return state
 
     # --- Saved plot view (wiki:plans/saved-plot-views.md) ---
 
@@ -923,21 +1095,22 @@ class TelemetryPlotter(QWidget):
             self.replay_buffers = {}
             self._restore_setup(setup)
 
-            for combo, text in (
-                (self.duration_combo, self.view_duration_text),
-                (self.freq_combo, self.update_freq_text),
-            ):
-                combo.blockSignals(True)
-                idx = combo.findText(text)
-                if idx >= 0:
-                    combo.setCurrentIndex(idx)
-                else:
-                    combo.setCurrentText(text)
-                combo.blockSignals(False)
+            combo = self.duration_combo
+            combo.blockSignals(True)
+            idx = combo.findText(self.view_duration_text)
+            if idx >= 0:
+                combo.setCurrentIndex(idx)
+            else:
+                combo.setCurrentText(self.view_duration_text)
+            combo.blockSignals(False)
             self.overview_action.setChecked(self.show_overview)
             self.split_action.setChecked(self.is_split)
 
-            if self.series_list:
+            if (self.renderer == RENDERER_IMPLOT) != (self._canvas is not None):
+                self._sync_renderer()  # also rebuilds the plots
+                return
+            self._fill_freq_combo()
+            if self.series_list or self._canvas is not None:
                 self.set_split_mode(self.is_split)
             else:
                 # set_split_mode does nothing without series: drop the old plots here. Series
@@ -962,6 +1135,8 @@ class TelemetryPlotter(QWidget):
         setup = self._setup_state()
         # Keys this plot doesn't know (written by hand or by a newer version) are kept.
         config = {**self.node.config, **setup, "id": self.plot_id, "name": self.view_name}
+        if "renderer" not in setup:
+            config.pop("renderer", None)  # back to the default renderer, which isn't written
         if config != self.node.config:
             self._last_sent_setup = setup
             self.node.send_config(config)
@@ -1049,6 +1224,11 @@ class TelemetryPlotter(QWidget):
         pg = self._pg
         self.is_split = split
         self._schedule_view_save()
+        if self._canvas is not None:
+            # The canvas lays the plots out every frame from series_list / is_split / show_overview.
+            self._canvas.reset_layout()
+            self.apply_updates(force=True)
+            return
         if not self.series_list:
             return
 
@@ -1205,6 +1385,8 @@ class TelemetryPlotter(QWidget):
         applying a range to its transform to prepareForPaint(), and the changes made there
         scheduled a second paint: two repaints per tick (~30 % CPU at 60 Hz, ~17 % with one;
         wiki:plans/implot-plotter.md)."""
+        if self._canvas is not None:
+            return
         items = {s.plot_item for s in self.series_list if s.plot_item is not None}
         if self.overview_plot is not None:
             items.add(self.overview_plot)
@@ -1212,6 +1394,10 @@ class TelemetryPlotter(QWidget):
             item.getViewBox().prepareForPaint()
 
     def _update_plots(self):
+        if self._canvas is not None:
+            # The canvas downsamples what is in view on each frame it draws.
+            self._canvas.mark_dirty()
+            return
         series_list = self.series_list
         if not series_list:
             return
@@ -1294,6 +1480,9 @@ class TelemetryPlotter(QWidget):
             self.graph_view.blockSignals(False)
 
     def _update_overview(self):
+        if self._canvas is not None:
+            self._canvas.mark_overview_dirty()
+            return
         # Fixed resolution for the small strip
         series_list = self.series_list
         if not series_list:
@@ -1365,50 +1554,22 @@ class TelemetryPlotter(QWidget):
     def _apply_hysteresis_to_plot(self, plot_item, y_min, y_max):
         import math
 
-        # --- SAFETY GUARD 1: Wait for UI Layout ---
-        # If the widget hasn't been drawn yet (height is 0), calculating ticks
-        # will cause a ZeroDivisionError in PyQtGraph. Bail out and let the
-        # next update loop catch it.
+        # If the widget hasn't been drawn yet (height is 0), calculating ticks would cause a
+        # ZeroDivisionError in pyqtgraph; the next update catches it.
         vb = plot_item.getViewBox()
         if vb.height() <= 1.0:
             return
 
-        # --- SAFETY GUARD 2: Protect against bad data ---
         if math.isnan(y_min) or math.isnan(y_max) or math.isinf(y_min) or math.isinf(y_max):
             return
 
-        # Get or create the state for this specific PlotItem
         state = self.plot_range_states.get(plot_item)
         if state is None:
             state = {"min": 0.0, "max": 0.0, "init": False}
             self.plot_range_states[plot_item] = state
 
-        # 1. Calculate Ideal Range (5% padding)
-        data_span = y_max - y_min
-        padding = data_span * 0.05 if data_span > 0 else 1.0
-        ideal_min = y_min - padding
-        ideal_max = y_max + padding
-
-        # 2. Hysteresis Decision
-        should_update = False
-        if not state["init"]:
-            should_update = True
-        else:
-            # MANDATORY EXPAND: Data is leaving current view
-            if y_min < state["min"] or y_max > state["max"]:
-                should_update = True
-            else:
-                # LAZY SHRINK: Current data span is < 75% of visual window
-                current_view_span = state["max"] - state["min"]
-                if data_span < (current_view_span * 0.75):
-                    should_update = True
-
-        # 3. Apply
-        if should_update:
-            state["init"] = True
-            state["min"] = ideal_min
-            state["max"] = ideal_max
-            plot_item.setYRange(ideal_min, ideal_max, padding=0, update=True)
+        if update_hysteresis_range(state, y_min, y_max):
+            plot_item.setYRange(state["min"], state["max"], padding=0, update=True)
 
     def _scroll_to_now(self):
         """Moves the window to the current system time, regardless of data arrival."""
@@ -1479,6 +1640,10 @@ class TelemetryPlotter(QWidget):
 
     def closeEvent(self, event):
         """Cleanup registration when the widget is closed."""
+        self._gpu_pending = False
+        for canvas in (self._canvas, self._spare_canvas):
+            if canvas is not None:
+                canvas.shutdown()
         if self.node is not None:
             if self._view_save_timer.isActive():
                 self._view_save_timer.stop()
@@ -1619,6 +1784,10 @@ class TelemetryPlotter(QWidget):
         """Safely updates both the region and the main plots without triggering feedback loops."""
         if end_time - start_time < 0.1:
             start_time = end_time - 0.1
+
+        if self._canvas is not None:
+            self._canvas.set_x_range(start_time, end_time)
+            return
 
         self._is_system_updating = True
         try:
@@ -1770,6 +1939,8 @@ class TelemetryPlotter(QWidget):
 
     def _current_view_range_s(self):
         """The primary plot's visible x-range in seconds, or None if there's no plot yet."""
+        if self._canvas is not None:
+            return self._canvas.view_range()
         if self.series_list and self.series_list[0].plot_item is not None:
             (x_min, x_max), _ = self.series_list[0].plot_item.getViewBox().viewRange()
             if x_max > x_min:

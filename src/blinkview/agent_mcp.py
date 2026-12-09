@@ -138,7 +138,9 @@ _PLOT_VIEW_DESCRIPTION = (
     "optionally `name` (legend), `color` ('#rrggbb'), `visible` and `is_discrete` (a state drawn as "
     "steps). Optional: `is_split` (one plot per module instead of one shared plot), `view_duration` "
     "('60s', '5m', '1h'), `show_overview`, and `update_freq`: how often the screen redraws, not a sample "
-    "rate (no data is lost at a low one) - leave it out for the default '1 Hz'. A GUI config without "
+    "rate (no data is lost at a low one) - leave it out for the default '1 Hz'. `renderer`: 'implot' draws "
+    "it on the GPU (smooth up to '240 Hz', only where the 'implot' extra is installed); leave it out for the "
+    "standard 'pyqtgraph'. A GUI config without "
     "`/plots` yet (older profiles) needs `/plots` itself added, with the view inside. Open it with "
     "`open_view(kind='plot', id=...)`; an open plot follows a later change at once."
 )

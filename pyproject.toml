@@ -72,8 +72,11 @@ gui-core = [
 pyside6 = ["PySide6>=6.6.0", "blinkview[gui-core]"]
 pyqt6 = ["PyQt6>=6.6.0", "blinkview[gui-core]"]
 
+# The plotter's GPU mode (ImPlot via Dear ImGui), ~15 MB
+implot = ["imgui-bundle>=1.93", "PyOpenGL>=3.1"]
+
 all = [
-    "blinkview[hardware,pyside6]",
+    "blinkview[hardware,pyside6,implot]",
 ]
 
 [project.scripts]

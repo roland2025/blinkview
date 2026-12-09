@@ -60,7 +60,10 @@ PLOT_VIEW_FIELDS = {
     "view_duration": "string",
     "show_overview": "boolean",
     "update_freq": "string",
+    "renderer": "string",
 }
+# What draws a plot view: pyqtgraph (the default) or ImPlot on the GPU (wiki:plans/implot-plotter.md).
+PLOT_RENDERERS = ("pyqtgraph", "implot")
 PLOT_SERIES_FIELDS = {
     "module": "string",
     "index": "integer",
@@ -520,6 +523,9 @@ def check_plots(config: dict, known_modules=None) -> ConfigCheck:
         rate = view.get("update_freq")
         if isinstance(rate, str) and parse_plot_rate_hz(rate) is None:
             check.errors.append(f"{path}/update_freq: expected a rate like '30 Hz', got {rate!r}")
+        renderer = view.get("renderer")
+        if isinstance(renderer, str) and renderer not in PLOT_RENDERERS:
+            check.errors.append(f"{path}/renderer: expected one of {', '.join(PLOT_RENDERERS)}, got {renderer!r}")
         if isinstance(view.get("modules"), list):
             _check_module_names(view["modules"], f"{path}/modules", check, known_modules)
 

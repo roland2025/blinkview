@@ -106,6 +106,10 @@ def run(args, replay_mode: bool = False, replay_session_info=None):
         # description" each time it reads it. QT_LOGGING_RULES still overrides this.
         QLoggingCategory.setFilterRules("qt.gui.icc=false")
 
+        # The plotter's GPU mode embeds a native GL window (createWindowContainer); without this
+        # its sibling widgets would be turned into native windows too.
+        QApplication.setAttribute(Qt.ApplicationAttribute.AA_DontCreateNativeWidgetSiblings)
+
         app = QApplication(sys.argv)
 
         app.setApplicationName(__app_name__)
