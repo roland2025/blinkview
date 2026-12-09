@@ -781,12 +781,12 @@ class TelemetryPlotter(QWidget):
         # 2. Main Plot Update (Viewport clipped, high frequency)
         # We call this if data arrived OR if the view moved (Auto-scroll/Manual)
 
-        graph_view = self.graph_view
+        # No setUpdatesEnabled(False/True) around this: Qt doesn't paint before it returns anyway,
+        # and turning updates back on repainted the whole view, overview included, every tick.
         try:
             if following and (force or playhead_active):
                 # Centered on the playhead (per product decision - shows a bit of already-
                 # buffered "future" rather than trailing behind it like LIVE auto-scroll does).
-                graph_view.setUpdatesEnabled(False)
                 center_s = clock.current_ts_ns / 1_000_000_000.0
                 half_duration = self.view_duration / 2.0
                 self._apply_view_range(center_s - half_duration, center_s + half_duration, force=force)
@@ -794,7 +794,6 @@ class TelemetryPlotter(QWidget):
             elif clock is not None and clock.mode is PlaybackMode.REPLAY:
                 pass  # Browsing a manually-panned REPLAY window - view range left alone (Phase 4)
             elif self.is_auto_scroll:
-                graph_view.setUpdatesEnabled(False)
                 latency_offset = self.data_update_interval_ns
                 # latency_offset = 1_000_000_000
                 latest_time = (now_ns - latency_offset) / 1_000_000_000.0
@@ -812,7 +811,6 @@ class TelemetryPlotter(QWidget):
             else:
                 should_redraw = force or replay_pending_drawn or time_since_data >= self.data_update_interval_ns
             if should_redraw:
-                graph_view.setUpdatesEnabled(False)
                 self._update_plots()
                 self._last_data_update_ns = now_ns
 
@@ -831,7 +829,6 @@ class TelemetryPlotter(QWidget):
                     )
                     # Only draw if there's actually something new to show
                     if force or has_new_data or self.is_auto_scroll:
-                        graph_view.setUpdatesEnabled(False)
                         self._update_overview()
                         self._last_overview_update_ns = now_ns
 
@@ -840,8 +837,7 @@ class TelemetryPlotter(QWidget):
                     for buf in self.replay_buffers.values():
                         buf.is_dirty_overview = False
         finally:
-            if not graph_view.updatesEnabled():
-                graph_view.setUpdatesEnabled(True)
+            self._apply_view_transforms()
 
         # 4. Final Cleanup: Clear dirty flags only after both consumers had their turn
         for buf in self.buffers.values():
@@ -1203,6 +1199,17 @@ class TelemetryPlotter(QWidget):
 
         # Initial data push
         self.apply_updates(force=True)
+
+    def _apply_view_transforms(self):
+        """Runs the plots' deferred range work now. pyqtgraph's ViewBox leaves auto-ranging and
+        applying a range to its transform to prepareForPaint(), and the changes made there
+        scheduled a second paint: two repaints per tick (~30 % CPU at 60 Hz, ~17 % with one;
+        wiki:plans/implot-plotter.md)."""
+        items = {s.plot_item for s in self.series_list if s.plot_item is not None}
+        if self.overview_plot is not None:
+            items.add(self.overview_plot)
+        for item in items:
+            item.getViewBox().prepareForPaint()
 
     def _update_plots(self):
         series_list = self.series_list
@@ -1790,6 +1797,7 @@ class TelemetryPlotter(QWidget):
             self._refetch_replay_window(minX, maxX)
 
         self._update_plots()  # Fills the new view range
+        self._apply_view_transforms()
 
     def _on_main_plot_range_changed(self):
         import math
