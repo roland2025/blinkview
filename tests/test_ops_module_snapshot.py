@@ -14,6 +14,7 @@ from blinkview.ops.module_snapshot import (
     nb_build_snapshot_as_of,
     nb_copy_live_valid_modules,
     nb_copy_snapshot_state,
+    nb_sync_changed_modules,
     nb_update_master_arrays_reverse,
 )
 from tests.fakes.log_bundle import make_log_bundle
@@ -83,6 +84,67 @@ def test_copy_snapshot_state_cleanses_tail_beyond_old_count():
     assert list(new.timestamps[1:]) == [0, 0, 0]
     assert list(new.sequence_ids[1:]) == [0, 0, 0]
     assert list(new.lengths[1:]) == [0, 0, 0]
+
+
+# ---------------------------------------------------------------------------
+# nb_sync_changed_modules
+# ---------------------------------------------------------------------------
+
+
+def _set_module(snap, module_id, ts, seq, level, message: bytes):
+    snap.timestamps[module_id] = ts
+    snap.sequence_ids[module_id] = seq
+    snap.levels[module_id] = level
+    snap.lengths[module_id] = len(message)
+    off = module_id * MAX_MSG_BYTES
+    snap.buffer[off : off + len(message)] = np.frombuffer(message, dtype=dtypes.BYTE)
+    snap.buffer[off + len(message)] = 0
+
+
+def test_sync_changed_modules_copies_only_modules_whose_sequence_differs():
+    src = _make_snapshot(4, count=3)
+    dst = _make_snapshot(4, count=3)
+    _set_module(src, 0, 10, 1, 1, b"same")
+    _set_module(dst, 0, 10, 1, 1, b"same")
+    _set_module(src, 1, 20, 5, 2, b"newer")
+    _set_module(dst, 1, 15, 2, 1, b"older one")
+    _set_module(src, 2, 30, 6, 3, b"first")  # dst has no row for module 2 yet
+    # Same sequence means same row: a differing message there must be left alone, which is how
+    # this test sees that module 0 was skipped rather than rewritten with the same bytes.
+    dst.buffer[0] = ord("X")
+
+    copied = nb_sync_changed_modules(src, dst, 3)
+
+    assert copied == 2
+    assert _msg_at(dst, 0) == "Xame"
+    assert (_msg_at(dst, 1), int(dst.timestamps[1]), int(dst.sequence_ids[1]), int(dst.levels[1])) == (
+        "newer",
+        20,
+        5,
+        2,
+    )
+    assert (_msg_at(dst, 2), int(dst.sequence_ids[2])) == ("first", 6)
+
+
+def test_sync_changed_modules_copies_the_terminator_over_a_longer_old_message():
+    src = _make_snapshot(2, count=1)
+    dst = _make_snapshot(2, count=1)
+    _set_module(src, 0, 2, 2, 0, b"ab")
+    _set_module(dst, 0, 1, 1, 0, b"abcdef")
+
+    nb_sync_changed_modules(src, dst, 1)
+
+    assert dst.buffer[0:3].tobytes() == b"ab\x00"
+    assert int(dst.lengths[0]) == 2
+
+
+def test_sync_changed_modules_stops_at_count():
+    src = _make_snapshot(4, count=4)
+    dst = _make_snapshot(4, count=4)
+    _set_module(src, 3, 1, 9, 0, b"beyond")
+
+    assert nb_sync_changed_modules(src, dst, 3) == 0
+    assert int(dst.sequence_ids[3]) == 0
 
 
 # ---------------------------------------------------------------------------
@@ -495,3 +557,21 @@ def test_copy_live_valid_modules_skips_already_found_and_empty_modules():
     assert snap.sequence_ids[1] == 0  # untouched - live data is empty (seq==0)
     assert list(found_mask) == [True, False]
     assert remaining == 1  # module 0 resolved, module 1 still outstanding
+
+
+def test_copy_live_valid_modules_marks_a_module_already_holding_that_row_found_without_copying():
+    current = _make_snapshot(1, count=1)
+    _set_module(current, 0, 100, 7, 2, b"live")
+    snap = _make_snapshot(1)
+    # Same sequence carried over from the previous scrub position. The bytes differ only so the
+    # test can see they were left alone.
+    _set_module(snap, 0, 100, 7, 2, b"kept")
+    found_mask = np.zeros(1, dtype=np.bool_)
+
+    remaining = nb_copy_live_valid_modules(
+        current, snap, module_count=1, max_ts_ns=1000, found_mask=found_mask, remaining=1
+    )
+
+    assert remaining == 0
+    assert list(found_mask) == [True]
+    assert _msg_at(snap, 0) == "kept"

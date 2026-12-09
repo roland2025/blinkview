@@ -55,6 +55,49 @@ def nb_copy_snapshot_state(
 
 
 @app_njit()
+def nb_sync_changed_modules(
+    src_b: ModuleSnapshotParams,
+    dst_b: ModuleSnapshotParams,
+    count: int,
+) -> int:
+    """Brings dst_b up to src_b for the first `count` modules, copying only the modules whose
+    sequence differs, and returns how many it copied. A module's sequence is that of the row it
+    holds, so an equal sequence means the same row and the same message. dst_b must therefore be
+    an earlier state of the same tracker - never one from before a reset, whose sequences can
+    repeat - with its slots past its own count zeroed (as nb_copy_snapshot_state leaves them)."""
+    src_timestamps = src_b.timestamps
+    src_sequence_ids = src_b.sequence_ids
+    src_levels = src_b.levels
+    src_lengths = src_b.lengths
+    src_buffer = src_b.buffer
+
+    dst_timestamps = dst_b.timestamps
+    dst_sequence_ids = dst_b.sequence_ids
+    dst_levels = dst_b.levels
+    dst_lengths = dst_b.lengths
+    dst_buffer = dst_b.buffer
+
+    copied = 0
+    for mod_id in range(count):
+        seq = src_sequence_ids[mod_id]
+        if seq == dst_sequence_ids[mod_id]:
+            continue
+
+        dst_timestamps[mod_id] = src_timestamps[mod_id]
+        dst_sequence_ids[mod_id] = seq
+        dst_levels[mod_id] = src_levels[mod_id]
+
+        m_len = src_lengths[mod_id]
+        m_off = mod_id * MAX_MSG_BYTES
+        # The message and its 0-terminator, not the slot's whole MAX_MSG_BYTES.
+        dst_buffer[m_off : m_off + m_len + 1] = src_buffer[m_off : m_off + m_len + 1]
+        dst_lengths[mod_id] = m_len
+        copied += 1
+
+    return copied
+
+
+@app_njit()
 def nb_update_master_arrays_reverse(
     seg_b: LogBundle,
     snap_b: ModuleSnapshotParams,
@@ -200,15 +243,19 @@ def nb_copy_live_valid_modules(
         if ts > max_ts_ns:
             continue
 
-        snap_b_timestamps[mod_id] = ts
-        snap_b_sequence_ids[mod_id] = seq
-        snap_b_levels[mod_id] = current_levels[mod_id]
+        # Already holding that row (carried over from the previous scrub position): same
+        # sequence, same message, so only mark it found. Near the live edge that is nearly every
+        # module, on every playhead move.
+        if snap_b_sequence_ids[mod_id] != seq:
+            snap_b_timestamps[mod_id] = ts
+            snap_b_sequence_ids[mod_id] = seq
+            snap_b_levels[mod_id] = current_levels[mod_id]
 
-        m_len = current_lengths[mod_id]
-        m_off = mod_id * MAX_MSG_BYTES
-        snap_b_buffer[m_off : m_off + m_len] = current_buffer[m_off : m_off + m_len]
-        snap_b_lengths[mod_id] = m_len
-        snap_b_buffer[m_off + m_len] = 0
+            m_len = current_lengths[mod_id]
+            m_off = mod_id * MAX_MSG_BYTES
+            snap_b_buffer[m_off : m_off + m_len] = current_buffer[m_off : m_off + m_len]
+            snap_b_lengths[mod_id] = m_len
+            snap_b_buffer[m_off + m_len] = 0
 
         found_mask[mod_id] = True
         remaining -= 1

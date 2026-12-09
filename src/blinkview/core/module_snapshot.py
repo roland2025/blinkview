@@ -19,6 +19,7 @@ from blinkview.ops.module_snapshot import (
     nb_build_snapshot_as_of,
     nb_copy_live_valid_modules,
     nb_copy_snapshot_state,
+    nb_sync_changed_modules,
     nb_update_master_arrays_reverse,
 )
 from blinkview.utils.dev_mode import dev_print
@@ -79,6 +80,17 @@ class ModuleSnapshot:
                 raise RuntimeError("Cannot retain a ModuleSnapshot that has already been released to the pool.")
             self._ref_count += 1
         return self
+
+    def is_sole_holder(self) -> bool:
+        """True when only one reference is left - the caller's own, so nobody else is reading."""
+        with self._lock:
+            return self._ref_count == 1
+
+    def rebind(self, count: int, last_known_seq: int):
+        """Points a recycled snapshot at a new module count and high-water mark. Only for its sole
+        holder (see is_sole_holder)."""
+        self._bundle = self._bundle._replace(count=count)
+        self.last_known_seq = last_known_seq
 
     def release(self):
         """Decrements reference count. If 0, returns all underlying arrays to the global pool."""
@@ -170,8 +182,10 @@ class LatestModuleValueTracker:
         "_initialized",
         "last_known_seq",
         "_current_snapshot",
+        "_spare_snapshot",
         "_update_lock",
         "_scrub_cache",
+        "_scrub_spare",
         "_scrub_cache_ts_ns",
         "_first_seen_ts",
         "_first_seen_seq",
@@ -197,9 +211,14 @@ class LatestModuleValueTracker:
         initial_capacity = max(1024, m_bundle.count)
 
         self._current_snapshot = self._allocate_snapshot(initial_capacity, m_bundle.count, 0)
-        self._current_snapshot.bundle().sequence_ids[:] = 0
+        # The snapshot published before the current one, still referenced by the tracker so that
+        # update() can bring it up to date and publish it again instead of allocating and copying
+        # every module - see update().
+        self._spare_snapshot: Optional[ModuleSnapshot] = None
 
         self._scrub_cache: Optional[ModuleSnapshot] = None
+        # The replay cache before the current one, recycled the same way as _spare_snapshot.
+        self._scrub_spare: Optional[ModuleSnapshot] = None
         self._scrub_cache_ts_ns: Optional[int] = None
 
         # Persistent, tracker-lifetime "first occurrence per module" table - see update()'s
@@ -223,12 +242,19 @@ class LatestModuleValueTracker:
 
             old_snapshot = self._current_snapshot
             self._current_snapshot = self._allocate_snapshot(capacity, m_bundle.count, 0)
-            self._current_snapshot.bundle().sequence_ids[:] = 0
             old_snapshot.release()
+            # Sequences can repeat after a rotation, which would make a spare's stale modules
+            # look up to date to nb_sync_changed_modules - here and for the replay spare below.
+            if self._spare_snapshot is not None:
+                self._spare_snapshot.release()
+                self._spare_snapshot = None
 
             if self._scrub_cache is not None:
                 self._scrub_cache.release()
             self._scrub_cache = None
+            if self._scrub_spare is not None:
+                self._scrub_spare.release()
+            self._scrub_spare = None
             self._scrub_cache_ts_ns = None
 
             self._first_seen_ts = np.zeros(capacity, dtype=dtypes.TS_TYPE)
@@ -254,6 +280,13 @@ class LatestModuleValueTracker:
             helper.log_pool, helper.registry.modules_table, helper.array_pool, helper.time_ns
         )
         tracker.update()
+
+        # update() only reaches nb_sync_changed_modules from its second tick with new rows, which
+        # the helper's static pool never has.
+        current_b = tracker._current_snapshot.bundle()
+        spare = tracker._allocate_snapshot(current_b.capacity, current_b.count, 0)
+        nb_sync_changed_modules(current_b, spare.bundle(), current_b.count)
+        spare.release()
 
         # Optionally exercise the string decoding/iterator logic
         with tracker.get_snapshot() as snap:
@@ -292,21 +325,50 @@ class LatestModuleValueTracker:
         dev_print("[Warmup] LatestModuleValueTracker ... done")
 
     def _allocate_snapshot(self, capacity: int, count: int, last_known_seq: int) -> ModuleSnapshot:
-        """Acquires pool arrays and constructs a snapshot."""
+        """Acquires pool arrays and constructs a snapshot holding no data: every module's
+        sequence, level, length and ts zeroed. Pooled arrays come back holding whatever their last
+        user left, and a module with no data must read as level 0 - the telemetry table paints
+        that level - in this snapshot and in every later one that recycles it, since
+        nb_sync_changed_modules skips modules whose sequence is 0 on both sides. The message
+        buffer is left as it is: a length of 0 covers it."""
         ts_h = self._array_pool.acquire(capacity, dtype=dtypes.TS_TYPE)
         seq_h = self._array_pool.acquire(capacity, dtype=dtypes.SEQ_TYPE)
         lvl_h = self._array_pool.acquire(capacity, dtype=dtypes.LEVEL_TYPE)
         lens_h = self._array_pool.acquire(capacity, dtype=dtypes.LEN_TYPE)
         buf_h = self._array_pool.acquire(capacity * MAX_MSG_BYTES, dtype=dtypes.BYTE)
+        for h in (ts_h, seq_h, lvl_h, lens_h):
+            h.array.fill(0)
 
         return ModuleSnapshot(ts_h, seq_h, lvl_h, lens_h, buf_h, count, last_known_seq)
 
-    def update(self):
-        with self._update_lock:
-            start = self.time_ns()
+    @staticmethod
+    def _reuse(spare: Optional[ModuleSnapshot], count: int, last_known_seq: int) -> Optional[ModuleSnapshot]:
+        """`spare` (the tracker's own reference to a snapshot it published before), if it can be
+        written to as the next one: nobody but the tracker holds it and it has room for `count`
+        modules. Otherwise the tracker lets go of it (it returns to the pool once its last reader
+        does) and the caller allocates a new one.
 
-            # 1. Localize frequently accessed attributes
-            lks = self.last_known_seq  # Localize high-water mark
+        A reader that read _current_snapshot before the spare stopped being current can still
+        retain it after this check; get_snapshot() hands it out only while it is current again,
+        so such a reader retries instead of reading it mid-write. The replay cache is only ever
+        retained under _update_lock, so it has no such reader."""
+        if spare is None:
+            return None
+        if spare.bundle().capacity >= count and spare.is_sole_holder():
+            spare.rebind(count, last_known_seq)
+            return spare
+        spare.release()
+        return None
+
+    def update(self):
+        """Folds the rows logged since the last call into a new snapshot and publishes it.
+
+        Two snapshots take turns: the one published before the current one (the spare) is
+        brought up to date by copying only the modules whose row changed since, then the new rows
+        are written into it. Copying every module instead made each 60 Hz tick cost milliseconds
+        with tens of thousands of modules (one per logcat tag), even with no new rows at all."""
+        with self._update_lock:
+            lks = self.last_known_seq
             initialized = self._initialized
 
             m_bundle = self._module_table.bundle()
@@ -315,17 +377,34 @@ class LatestModuleValueTracker:
             old_snap = self._current_snapshot
             old_b = old_snap.bundle()
 
+            # Captured *before* scanning (not after) so a race with data arriving mid-scan can
+            # only under-report coverage, never over-report it - see LatestModuleValueTracker's
+            # docstring on why an over-reported coverage watermark would be unsafe.
+            pool_newest_at_scan_start = self._log_pool.get_time_bounds()[1]
+            # The scan's bound. Every row up to it has a refreshed segment cache; newer ones can
+            # sit in a segment whose cache (and so the high-water mark) doesn't cover them yet, and
+            # the mark would end below sequences the snapshot already holds. Read after the bounds
+            # above (taken under the pool lock): every row they cover is within it.
+            end_seq = dtypes.SEQ_TYPE(self._log_pool.latest_sequence())
+
+            # No row past the high-water mark and no newly registered module: the published
+            # snapshot is still exact. A mark held back for a skipped row stays below end_seq, so
+            # that row is still revisited every tick.
+            if initialized and end_seq <= lks and current_count == old_b.count:
+                return
+
             capacity = old_b.capacity
             if current_count > capacity:
                 capacity = max(current_count, capacity * 2)
 
-            # 2. Allocate a fresh snapshot from the pool
-            # Using localized 'lks'
-            new_snap = self._allocate_snapshot(capacity, current_count, lks)
+            new_snap = self._reuse(self._spare_snapshot, current_count, lks)
+            self._spare_snapshot = None
+            if new_snap is None:
+                new_snap = self._allocate_snapshot(capacity, current_count, lks)
+                nb_copy_snapshot_state(old_b, new_snap.bundle())
+            else:
+                nb_sync_changed_modules(old_b, new_snap.bundle(), old_b.count)
             new_b = new_snap.bundle()
-
-            # 3. Copy state from the old snapshot via Numba
-            nb_copy_snapshot_state(old_b, new_b)
 
             # Grow the persistent first-occurrence table alongside the snapshot capacity - plain
             # numpy arrays, not pool-acquired (this is tracker-lifetime bookkeeping, not a
@@ -341,18 +420,7 @@ class LatestModuleValueTracker:
                 self._first_seen_seq = np.resize(self._first_seen_seq, new_capacity)
                 self._first_seen_seq[old_capacity:] = 0
 
-            # Use local 'lks' as the baseline for the new burst
             new_high_water = lks
-
-            # Captured *before* scanning (not after) so a race with data arriving mid-scan can
-            # only under-report coverage, never over-report it - see LatestModuleValueTracker's
-            # docstring on why an over-reported coverage watermark would be unsafe.
-            pool_newest_at_scan_start = self._log_pool.get_time_bounds()[1]
-            # The scan's bound. Every row up to it has a refreshed segment cache; newer ones can
-            # sit in a segment whose cache (and so the high-water mark) doesn't cover them yet, and
-            # the mark would end below sequences the snapshot already holds. Read after the bounds
-            # above (taken under the pool lock): every row they cover is within it.
-            end_seq = dtypes.SEQ_TYPE(self._log_pool.latest_sequence())
 
             # lks is a SEQ_TYPE on the first tick but a plain int (segment.last_sequence_id's
             # cache) afterwards - pin the kernel arg to one type so warmup's single update()
@@ -364,11 +432,10 @@ class LatestModuleValueTracker:
             lowest_skipped_seq = 0
             min_skipped_id = MODULE_TEMP_ID_BASE
 
-            # 4. Process logs into the newly acquired arrays. get_reversed_snapshot_since (not
-            # get_reversed_snapshot) since this is an incremental "what's new since last tick"
-            # query - already-consumed cold segments can never contribute a row newer than lks
-            # again, so retaining them every 60Hz tick was pure overhead (see
-            # CircularLogPool.get_reversed_snapshot_since's docstring).
+            # get_reversed_snapshot_since (not get_reversed_snapshot) since this is an incremental
+            # "what's new since last tick" query - already-consumed cold segments can never
+            # contribute a row newer than lks again, so retaining them every 60Hz tick was pure
+            # overhead (see CircularLogPool.get_reversed_snapshot_since's docstring).
             with self._log_pool.get_reversed_snapshot_since(lks) as segments:
                 for segment in segments:
                     if segment.size == 0:
@@ -408,7 +475,6 @@ class LatestModuleValueTracker:
             if lowest_skipped_seq and min_skipped_id >= self._module_table.count:
                 lowest_skipped_seq = 0
 
-            # 5. Finalize State
             if lowest_skipped_seq:
                 new_high_water = min(new_high_water, lowest_skipped_seq - 1)
             new_snap.last_known_seq = new_high_water
@@ -418,27 +484,26 @@ class LatestModuleValueTracker:
             if not lowest_skipped_seq:
                 self._first_seen_coverage_ts = pool_newest_at_scan_start
 
-            # 6. Atomic Swap
             self._current_snapshot = new_snap
-
-            # Publicly announce the new high-water mark
             self.last_known_seq = new_high_water
-
-            old_snap.release()
-
-            end = self.time_ns()
-            duration = (end - start) / 1e6
-            # print(f"LatestModuleValueTracker: Reverse update completed in {duration:.4f} ms")
+            # Kept, not released: the next update() recycles it (see _reuse).
+            self._spare_snapshot = old_snap
 
     def get_snapshot(self) -> ModuleSnapshot:
-        # 6. Lock-free retry loop to prevent the read-side RuntimeError race condition
+        """The latest published snapshot, retained for the caller. Lock-free: the tracker may
+        publish a new one at any point in here."""
         while True:
+            snap = self._current_snapshot
             try:
-                return self._current_snapshot.retain()
+                snap.retain()
             except RuntimeError:
-                # The background thread swapped and released this snapshot
-                # a microsecond before we called retain(). Try again.
+                # Released to the pool between reading it and retaining it.
                 continue
+            # No longer current by the time it was retained: update() may already be writing into
+            # it as the next snapshot (see _reuse), so it can't be handed out.
+            if snap is self._current_snapshot:
+                return snap
+            snap.release()
 
     def build_snapshot_as_of(self, ts_ns: int) -> ModuleSnapshot:
         """Playback-scrub counterpart to get_snapshot(): rebuilds a ModuleSnapshot holding the
@@ -502,13 +567,23 @@ class LatestModuleValueTracker:
             if cache_complete and ts_ns == self._scrub_cache_ts_ns:
                 return cache.retain()
 
-            snap = self._allocate_snapshot(max(1024, count), count, 0)
+            # The cache before this one, brought up to the current cache by copying only the
+            # modules whose row differs - as update() does with its spare - instead of copying
+            # every module on every playhead move.
+            snap = self._reuse(self._scrub_spare, count, 0)
+            self._scrub_spare = None
+            recycled = snap is not None
+            if not recycled:
+                snap = self._allocate_snapshot(max(1024, count), count, 0)
             b = snap.bundle()
 
             if cache is not None:
                 cache_b = cache.bundle()
                 cache_count = cache_b.count
-                nb_copy_snapshot_state(cache_b, b)
+                if recycled:
+                    nb_sync_changed_modules(cache_b, b, cache_count)
+                else:
+                    nb_copy_snapshot_state(cache_b, b)
 
                 found_mask = np.zeros(count, dtype=np.bool_)
 
@@ -537,8 +612,13 @@ class LatestModuleValueTracker:
                     if invalidated.size:
                         # Clear the now-inapplicable (too-new) cached value so an unresolved
                         # module reads as "no data" rather than leaking it if nothing older is
-                        # found.
+                        # found. Level, length and ts too: the telemetry table paints the level of
+                        # a module with no data, and nb_sync_changed_modules, comparing sequences
+                        # only, would otherwise leave a recycled snapshot's own stale ones.
                         b.sequence_ids[invalidated] = 0
+                        b.levels[invalidated] = 0
+                        b.lengths[invalidated] = 0
+                        b.timestamps[invalidated] = 0
 
                     # Invalidated modules may need to look arbitrarily far back for their
                     # next-older occurrence - no lower bound to stop at.
@@ -546,7 +626,12 @@ class LatestModuleValueTracker:
 
                 remaining = int(count - np.count_nonzero(found_mask))
             else:
+                # No cache, so nothing to carry over: every module starts empty, whether the
+                # snapshot is fresh or (should a spare ever outlive its cache) recycled.
                 b.sequence_ids[:] = 0
+                b.levels[:] = 0
+                b.lengths[:] = 0
+                b.timestamps[:] = 0
                 found_mask = np.zeros(count, dtype=np.bool_)
                 remaining = count
                 min_ts_ns_exclusive = dtypes.TS_UNSPECIFIED
@@ -609,8 +694,8 @@ class LatestModuleValueTracker:
                         if all_found:
                             break
 
-            if cache is not None:
-                cache.release()
+            # Kept, not released: the next call recycles it.
+            self._scrub_spare = cache
             self._scrub_cache = snap.retain()
             self._scrub_cache_ts_ns = ts_ns
             return snap
