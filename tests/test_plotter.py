@@ -165,6 +165,55 @@ class TestSplitMode:
         assert plotter.has_name_collisions() is False
 
 
+class TestOnePaintPerTick:
+    """pyqtgraph's ViewBox applies a range change to its transform only in prepareForPaint(), and
+    that change scheduled a second paint; setUpdatesEnabled(True) added a full-view one. At 60 Hz
+    the view repainted 124 times a second (wiki:plans/implot-plotter.md)."""
+
+    @pytest.fixture
+    def shown(self, qtbot, plotter):
+        plotter.show()
+        qtbot.waitExposed(plotter)
+        plotter.apply_updates(force=True)
+        qtbot.wait(50)
+        return plotter
+
+    def _view_boxes(self, plotter):
+        items = {s.plot_item for s in plotter.series_list if s.plot_item is not None}
+        if plotter.overview_plot is not None:
+            items.add(plotter.overview_plot)
+        assert items
+        return [item.getViewBox() for item in items]
+
+    def test_a_tick_leaves_no_transform_for_the_paint_to_apply(self, qtbot, shown):
+        qtbot.wait(20)  # now moved: the auto-scrolled range changes
+        shown.apply_updates(force=True)
+
+        # Not _autoRangeNeedsUpdate: updateMatrix() itself re-queues an auto-range, which the paint
+        # then finds unchanged; only a pending transform makes the paint schedule another one.
+        assert not any(vb._matrixNeedsUpdate for vb in self._view_boxes(shown))
+        assert shown.graph_view.updatesEnabled()
+
+    def test_a_scrolling_tick_paints_the_view_once(self, qtbot, shown):
+        from qtpy.QtCore import QEvent, QObject
+
+        paints = []
+
+        class Counter(QObject):
+            def eventFilter(self, obj, event):
+                if event.type() == QEvent.Type.Paint:
+                    paints.append(event.region().boundingRect())
+                return False
+
+        counter = Counter()
+        shown.graph_view.viewport().installEventFilter(counter)
+        qtbot.wait(20)
+        shown.apply_updates(force=True)
+        qtbot.wait(100)
+
+        assert len(paints) == 1, paints
+
+
 class TestToggleSeries:
     def test_toggle_series_hides_curve_and_overview_curve(self, plotter):
         plotter.apply_updates(force=True)
