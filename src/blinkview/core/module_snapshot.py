@@ -249,13 +249,7 @@ class LatestModuleValueTracker:
                 self._spare_snapshot.release()
                 self._spare_snapshot = None
 
-            if self._scrub_cache is not None:
-                self._scrub_cache.release()
-            self._scrub_cache = None
-            if self._scrub_spare is not None:
-                self._scrub_spare.release()
-            self._scrub_spare = None
-            self._scrub_cache_ts_ns = None
+            self._drop_replay_cache_locked()
 
             self._first_seen_ts = np.zeros(capacity, dtype=dtypes.TS_TYPE)
             self._first_seen_seq = np.zeros(capacity, dtype=dtypes.SEQ_TYPE)
@@ -263,6 +257,24 @@ class LatestModuleValueTracker:
 
             self._initialized = False
             self.last_known_seq = dtypes.SEQ_TYPE(0)
+
+    def drop_replay_cache(self) -> None:
+        """Releases the REPLAY scrub cache and its spare - two full snapshots, ~16 MB each with
+        30,000 modules - for when the playback clock is no longer in REPLAY. The next REPLAY
+        position is rebuilt without a cache; get_replay_snapshot() falls back to the live snapshot
+        until then."""
+        if self._scrub_cache is None and self._scrub_spare is None:
+            return  # the common LIVE case, polled at 10 Hz: no need for the lock
+        with self._update_lock:
+            self._drop_replay_cache_locked()
+
+    def _drop_replay_cache_locked(self) -> None:
+        for snap in (self._scrub_cache, self._scrub_spare):
+            if snap is not None:
+                snap.release()
+        self._scrub_cache = None
+        self._scrub_spare = None
+        self._scrub_cache_ts_ns = None
 
     @staticmethod
     @register_warmup
@@ -360,6 +372,79 @@ class LatestModuleValueTracker:
         spare.release()
         return None
 
+    def _grow_first_seen(self, count: int):
+        """Grows the persistent first-occurrence table alongside the snapshot capacity - plain
+        numpy arrays, not pool-acquired (this is tracker-lifetime bookkeeping, not a per-call
+        ref-counted handout like ModuleSnapshot). np.resize on growth *tiles* the old contents to
+        fill the new shape rather than zero-filling, so the newly added tail must be zeroed
+        explicitly afterward - matching nb_copy_snapshot_state's "cleanse the tail" behavior."""
+        old_capacity = self._first_seen_seq.shape[0]
+        if count > old_capacity:
+            new_capacity = max(count, old_capacity * 2)
+            self._first_seen_ts = np.resize(self._first_seen_ts, new_capacity)
+            self._first_seen_ts[old_capacity:] = 0
+            self._first_seen_seq = np.resize(self._first_seen_seq, new_capacity)
+            self._first_seen_seq[old_capacity:] = 0
+
+    def _scan_new_rows(self, new_b: ModuleSnapshotParams, current_count: int, lks, end_seq, initialized: bool):
+        """Writes every row after lks, up to end_seq, into new_b (newest per module) and returns
+        (new high-water mark, lowest skipped seq or 0)."""
+        new_high_water = lks
+
+        # lks is a SEQ_TYPE on the first tick but a plain int (segment.last_sequence_id's
+        # cache) afterwards - pin the kernel arg to one type so warmup's single update()
+        # covers the only specialization.
+        lks_kernel = dtypes.SEQ_TYPE(lks)
+
+        # Lowest seq of a row whose module was registered after current_count was read (0 if
+        # none) - the high-water mark must stay below it so the next tick revisits that row.
+        lowest_skipped_seq = 0
+        min_skipped_id = MODULE_TEMP_ID_BASE
+
+        # get_reversed_snapshot_since (not get_reversed_snapshot) since this is an incremental
+        # "what's new since last tick" query - already-consumed cold segments can never
+        # contribute a row newer than lks again, so retaining them every 60Hz tick was pure
+        # overhead (see CircularLogPool.get_reversed_snapshot_since's docstring).
+        with self._log_pool.get_reversed_snapshot_since(lks) as segments:
+            for segment in segments:
+                if segment.size == 0:
+                    continue
+
+                # Check the segment header before diving into the kernel
+                seg_last_seq = segment.last_sequence_id
+                if seg_last_seq <= lks:
+                    break
+
+                if seg_last_seq > new_high_water:
+                    new_high_water = min(seg_last_seq, int(end_seq))
+
+                hit_boundary, seg_skipped_seq, seg_skipped_id = nb_update_master_arrays_reverse(
+                    segment.bundle,
+                    new_b,
+                    current_count,
+                    lks_kernel,
+                    end_seq,
+                    initialized,
+                    self._first_seen_ts,
+                    self._first_seen_seq,
+                )
+                if seg_skipped_seq and (not lowest_skipped_seq or seg_skipped_seq < lowest_skipped_seq):
+                    lowest_skipped_seq = seg_skipped_seq
+                min_skipped_id = min(min_skipped_id, int(seg_skipped_id))
+
+                if hit_boundary:
+                    break
+
+        # A row exists only after its module registered, so a skipped id still past the count
+        # re-read now never registered here (a replayed session mounted without its
+        # id_registry.json); holding the mark for it would rescan from that row every tick.
+        if lowest_skipped_seq and min_skipped_id >= self._module_table.count:
+            lowest_skipped_seq = 0
+
+        if lowest_skipped_seq:
+            new_high_water = min(new_high_water, lowest_skipped_seq - 1)
+        return new_high_water, lowest_skipped_seq
+
     def update(self):
         """Folds the rows logged since the last call into a new snapshot and publishes it.
 
@@ -391,92 +476,38 @@ class LatestModuleValueTracker:
             # snapshot is still exact. A mark held back for a skipped row stays below end_seq, so
             # that row is still revisited every tick.
             if initialized and end_seq <= lks and current_count == old_b.count:
+                # Every row the bounds above cover is folded in, so coverage advances as after a
+                # full tick. Without this, a row landing between the last full tick's bounds read
+                # and its end_seq read kept coverage below it for good once rows stopped, and
+                # REPLAY scrubs past it lost the confirmed-absent shortcut.
+                self._first_seen_coverage_ts = pool_newest_at_scan_start
                 return
 
             capacity = old_b.capacity
             if current_count > capacity:
                 capacity = max(current_count, capacity * 2)
 
-            new_snap = self._reuse(self._spare_snapshot, current_count, lks)
+            recycled = self._reuse(self._spare_snapshot, current_count, lks)
             self._spare_snapshot = None
-            if new_snap is None:
-                new_snap = self._allocate_snapshot(capacity, current_count, lks)
-                nb_copy_snapshot_state(old_b, new_snap.bundle())
+            if recycled is not None:
+                new_snap = recycled
             else:
-                nb_sync_changed_modules(old_b, new_snap.bundle(), old_b.count)
-            new_b = new_snap.bundle()
+                new_snap = self._allocate_snapshot(capacity, current_count, lks)
+            # Nothing else references new_snap until it is published: an error on the way must
+            # hand its arrays back to the pool rather than drop them.
+            try:
+                if recycled is not None:
+                    nb_sync_changed_modules(old_b, new_snap.bundle(), old_b.count)
+                else:
+                    nb_copy_snapshot_state(old_b, new_snap.bundle())
+                self._grow_first_seen(current_count)
+                new_high_water, lowest_skipped_seq = self._scan_new_rows(
+                    new_snap.bundle(), current_count, lks, end_seq, initialized
+                )
+            except BaseException:
+                new_snap.release()
+                raise
 
-            # Grow the persistent first-occurrence table alongside the snapshot capacity - plain
-            # numpy arrays, not pool-acquired (this is tracker-lifetime bookkeeping, not a
-            # per-call ref-counted handout like ModuleSnapshot). np.resize on growth *tiles* the
-            # old contents to fill the new shape rather than zero-filling, so the newly added
-            # tail must be zeroed explicitly afterward - matching nb_copy_snapshot_state's
-            # "cleanse the tail" behavior for new_b.
-            old_capacity = self._first_seen_seq.shape[0]
-            if current_count > old_capacity:
-                new_capacity = max(current_count, old_capacity * 2)
-                self._first_seen_ts = np.resize(self._first_seen_ts, new_capacity)
-                self._first_seen_ts[old_capacity:] = 0
-                self._first_seen_seq = np.resize(self._first_seen_seq, new_capacity)
-                self._first_seen_seq[old_capacity:] = 0
-
-            new_high_water = lks
-
-            # lks is a SEQ_TYPE on the first tick but a plain int (segment.last_sequence_id's
-            # cache) afterwards - pin the kernel arg to one type so warmup's single update()
-            # covers the only specialization.
-            lks_kernel = dtypes.SEQ_TYPE(lks)
-
-            # Lowest seq of a row whose module was registered after current_count was read (0 if
-            # none) - the high-water mark must stay below it so the next tick revisits that row.
-            lowest_skipped_seq = 0
-            min_skipped_id = MODULE_TEMP_ID_BASE
-
-            # get_reversed_snapshot_since (not get_reversed_snapshot) since this is an incremental
-            # "what's new since last tick" query - already-consumed cold segments can never
-            # contribute a row newer than lks again, so retaining them every 60Hz tick was pure
-            # overhead (see CircularLogPool.get_reversed_snapshot_since's docstring).
-            with self._log_pool.get_reversed_snapshot_since(lks) as segments:
-                for segment in segments:
-                    if segment.size == 0:
-                        continue
-
-                    # Check the segment header before diving into the kernel
-                    seg_last_seq = segment.last_sequence_id
-                    if seg_last_seq <= lks:
-                        break
-
-                    if seg_last_seq > new_high_water:
-                        new_high_water = min(seg_last_seq, int(end_seq))
-
-                    seg_b = segment.bundle
-
-                    # Kernel uses the localized baseline
-                    hit_boundary, seg_skipped_seq, seg_skipped_id = nb_update_master_arrays_reverse(
-                        seg_b,
-                        new_b,
-                        current_count,
-                        lks_kernel,
-                        end_seq,
-                        initialized,
-                        self._first_seen_ts,
-                        self._first_seen_seq,
-                    )
-                    if seg_skipped_seq and (not lowest_skipped_seq or seg_skipped_seq < lowest_skipped_seq):
-                        lowest_skipped_seq = seg_skipped_seq
-                    min_skipped_id = min(min_skipped_id, int(seg_skipped_id))
-
-                    if hit_boundary:
-                        break
-
-            # A row exists only after its module registered, so a skipped id still past the count
-            # re-read now never registered here (a replayed session mounted without its
-            # id_registry.json); holding the mark for it would rescan from that row every tick.
-            if lowest_skipped_seq and min_skipped_id >= self._module_table.count:
-                lowest_skipped_seq = 0
-
-            if lowest_skipped_seq:
-                new_high_water = min(new_high_water, lowest_skipped_seq - 1)
             new_snap.last_known_seq = new_high_water
             self._initialized = True
             # A skipped row has no first_seen entry yet, so coverage must not vouch for it -
@@ -575,130 +606,145 @@ class LatestModuleValueTracker:
             recycled = snap is not None
             if not recycled:
                 snap = self._allocate_snapshot(max(1024, count), count, 0)
-            b = snap.bundle()
-
-            if cache is not None:
-                cache_b = cache.bundle()
-                cache_count = cache_b.count
-                if recycled:
-                    nb_sync_changed_modules(cache_b, b, cache_count)
-                else:
-                    nb_copy_snapshot_state(cache_b, b)
-
-                found_mask = np.zeros(count, dtype=np.bool_)
-
-                if ts_ns >= self._scrub_cache_ts_ns:
-                    # Forward: every cached module's occurrence might still be superseded by a
-                    # *newer* row somewhere in the new (cached_ts, ts_ns] window, so found_mask
-                    # must stay False for all of them - the kernel needs to actually look at that
-                    # window and overwrite where it finds something newer. If it finds nothing,
-                    # the copied-forward cached value (already in `b`) is correctly left as-is.
-                    # A module the cache doesn't cover needs an unbounded scan.
-                    min_ts_ns_exclusive = self._scrub_cache_ts_ns if cache_complete else dtypes.TS_UNSPECIFIED
-                else:
-                    # Backward: there is no "newer row in between" to look for - a resolved
-                    # module's cached occurrence is by construction its latest at or before the
-                    # *old* (larger) anchor, so if cached_ts <= ts_ns it's already exactly the
-                    # answer for ts_ns too (see docstring fact) and can be pre-seeded as found,
-                    # skipping it entirely. Only modules whose cached occurrence now falls after
-                    # ts_ns (or genuinely have none, which stays true for any smaller anchor) get
-                    # re-resolved by scanning for their next-older occurrence.
-                    still_valid = (cache_b.sequence_ids[:cache_count] == 0) | (
-                        cache_b.timestamps[:cache_count] <= ts_ns
-                    )
-                    found_mask[:cache_count] = still_valid
-
-                    invalidated = np.nonzero(~still_valid)[0]
-                    if invalidated.size:
-                        # Clear the now-inapplicable (too-new) cached value so an unresolved
-                        # module reads as "no data" rather than leaking it if nothing older is
-                        # found. Level, length and ts too: the telemetry table paints the level of
-                        # a module with no data, and nb_sync_changed_modules, comparing sequences
-                        # only, would otherwise leave a recycled snapshot's own stale ones.
-                        b.sequence_ids[invalidated] = 0
-                        b.levels[invalidated] = 0
-                        b.lengths[invalidated] = 0
-                        b.timestamps[invalidated] = 0
-
-                    # Invalidated modules may need to look arbitrarily far back for their
-                    # next-older occurrence - no lower bound to stop at.
-                    min_ts_ns_exclusive = dtypes.TS_UNSPECIFIED
-
-                remaining = int(count - np.count_nonzero(found_mask))
-            else:
-                # No cache, so nothing to carry over: every module starts empty, whether the
-                # snapshot is fresh or (should a spare ever outlive its cache) recycled.
-                b.sequence_ids[:] = 0
-                b.levels[:] = 0
-                b.lengths[:] = 0
-                b.timestamps[:] = 0
-                found_mask = np.zeros(count, dtype=np.bool_)
-                remaining = count
-                min_ts_ns_exclusive = dtypes.TS_UNSPECIFIED
-
-            # Two more pre-seeding passes, independent of whether a scrub cache exists at all -
-            # both close the "first call on a fresh tracker" gap the cache-based pre-seeding
-            # above can't help with, since they're populated by update() (the always-running
-            # LIVE tracker) rather than by a prior build_snapshot_as_of call.
-            if remaining > 0:
-                # 1. Confirmed-absent modules (persistent first-occurrence table): a module with
-                # no recorded first occurrence, where update() has scanned far enough (coverage)
-                # to vouch for that, genuinely has zero data anywhere at or before ts_ns - no
-                # need to touch a single segment for it, ever. Cheap vectorized check, no kernel
-                # call, so it runs before the live-valid kernel pass below.
-                if ts_ns <= self._first_seen_coverage_ts:
-                    fs_limit = min(count, self._first_seen_seq.shape[0])
-                    confirmed_absent = (~found_mask[:fs_limit]) & (self._first_seen_seq[:fs_limit] == 0)
-                    newly_confirmed = int(np.count_nonzero(confirmed_absent))
-                    if newly_confirmed:
-                        found_mask[:fs_limit] |= confirmed_absent
-                        remaining -= newly_confirmed
-
-            if remaining > 0:
-                # 2. Live-valid modules: _current_snapshot (update()'s continuously-maintained
-                # "latest ever per module") already holds the correct answer for any module whose
-                # latest-ever occurrence is at or before ts_ns - nothing newer than it exists
-                # anywhere, live or otherwise. Resolves the extremely common "anchor at/near the
-                # live edge" case for free.
-                remaining = nb_copy_live_valid_modules(
-                    self._current_snapshot.bundle(), b, count, ts_ns, found_mask, remaining
-                )
-
-            if remaining > 0:
-                with self._log_pool.get_reversed_snapshot() as segments:
-                    for segment in segments:
-                        if remaining <= 0:
-                            break
-                        if segment.size == 0:
-                            continue
-
-                        # A segment entirely newer than ts_ns can't contribute anything (every
-                        # row would just be skipped by the kernel's own `ts > max_ts_ns` check
-                        # anyway) - skip the whole (row-by-row linear scan) kernel call using its
-                        # cached start_ts, same as fetch_telemetry_window/scan_history_window -
-                        # see plans/fetch-telemetry-window-cold-segment-perf.md.
-                        if segment.start_ts > ts_ns:
-                            continue
-
-                        # Segments are visited newest-to-oldest here - once one is entirely at or
-                        # before min_ts_ns_exclusive, every remaining (older) segment is too, so
-                        # it's safe to stop entirely rather than just skipping this one. Only
-                        # fires on the forward path (min_ts_ns_exclusive = TS_UNSPECIFIED on the
-                        # first-ever call and on any backward jump).
-                        if segment.end_ts <= min_ts_ns_exclusive:
-                            break
-
-                        all_found, remaining = nb_build_snapshot_as_of(
-                            segment.bundle, b, count, ts_ns, min_ts_ns_exclusive, found_mask, remaining
-                        )
-                        if all_found:
-                            break
+            # Nothing else references snap until it is cached: an error on the way must hand its
+            # arrays back to the pool rather than drop them.
+            try:
+                self._fill_as_of(snap.bundle(), recycled, cache, cache_complete, count, ts_ns)
+            except BaseException:
+                snap.release()
+                raise
 
             # Kept, not released: the next call recycles it.
             self._scrub_spare = cache
             self._scrub_cache = snap.retain()
             self._scrub_cache_ts_ns = ts_ns
             return snap
+
+    def _fill_as_of(
+        self,
+        b: ModuleSnapshotParams,
+        recycled: bool,
+        cache: Optional[ModuleSnapshot],
+        cache_complete: bool,
+        count: int,
+        ts_ns: int,
+    ):
+        """build_snapshot_as_of's rebuild into b: start from the cache (recycled: b is the cache
+        before it, so only changed modules are copied), then resolve what the cache can't."""
+        if cache is not None:
+            cache_b = cache.bundle()
+            cache_count = cache_b.count
+            if recycled:
+                nb_sync_changed_modules(cache_b, b, cache_count)
+            else:
+                nb_copy_snapshot_state(cache_b, b)
+
+            found_mask = np.zeros(count, dtype=np.bool_)
+
+            if ts_ns >= self._scrub_cache_ts_ns:
+                # Forward: every cached module's occurrence might still be superseded by a
+                # *newer* row somewhere in the new (cached_ts, ts_ns] window, so found_mask
+                # must stay False for all of them - the kernel needs to actually look at that
+                # window and overwrite where it finds something newer. If it finds nothing,
+                # the copied-forward cached value (already in `b`) is correctly left as-is.
+                # A module the cache doesn't cover needs an unbounded scan.
+                min_ts_ns_exclusive = self._scrub_cache_ts_ns if cache_complete else dtypes.TS_UNSPECIFIED
+            else:
+                # Backward: there is no "newer row in between" to look for - a resolved
+                # module's cached occurrence is by construction its latest at or before the
+                # *old* (larger) anchor, so if cached_ts <= ts_ns it's already exactly the
+                # answer for ts_ns too (see docstring fact) and can be pre-seeded as found,
+                # skipping it entirely. Only modules whose cached occurrence now falls after
+                # ts_ns (or genuinely have none, which stays true for any smaller anchor) get
+                # re-resolved by scanning for their next-older occurrence.
+                still_valid = (cache_b.sequence_ids[:cache_count] == 0) | (cache_b.timestamps[:cache_count] <= ts_ns)
+                found_mask[:cache_count] = still_valid
+
+                invalidated = np.nonzero(~still_valid)[0]
+                if invalidated.size:
+                    # Clear the now-inapplicable (too-new) cached value so an unresolved
+                    # module reads as "no data" rather than leaking it if nothing older is
+                    # found. Level, length and ts too: the telemetry table paints the level of
+                    # a module with no data, and nb_sync_changed_modules, comparing sequences
+                    # only, would otherwise leave a recycled snapshot's own stale ones.
+                    b.sequence_ids[invalidated] = 0
+                    b.levels[invalidated] = 0
+                    b.lengths[invalidated] = 0
+                    b.timestamps[invalidated] = 0
+
+                # Invalidated modules may need to look arbitrarily far back for their
+                # next-older occurrence - no lower bound to stop at.
+                min_ts_ns_exclusive = dtypes.TS_UNSPECIFIED
+
+            remaining = int(count - np.count_nonzero(found_mask))
+        else:
+            # No cache, so nothing to carry over: every module starts empty, whether the
+            # snapshot is fresh or (should a spare ever outlive its cache) recycled.
+            b.sequence_ids[:] = 0
+            b.levels[:] = 0
+            b.lengths[:] = 0
+            b.timestamps[:] = 0
+            found_mask = np.zeros(count, dtype=np.bool_)
+            remaining = count
+            min_ts_ns_exclusive = dtypes.TS_UNSPECIFIED
+
+        # Two more pre-seeding passes, independent of whether a scrub cache exists at all -
+        # both close the "first call on a fresh tracker" gap the cache-based pre-seeding
+        # above can't help with, since they're populated by update() (the always-running
+        # LIVE tracker) rather than by a prior build_snapshot_as_of call.
+        if remaining > 0:
+            # Confirmed-absent modules (persistent first-occurrence table): a module with
+            # no recorded first occurrence, where update() has scanned far enough (coverage)
+            # to vouch for that, genuinely has zero data anywhere at or before ts_ns - no
+            # need to touch a single segment for it, ever. Cheap vectorized check, no kernel
+            # call, so it runs before the live-valid kernel pass below.
+            if ts_ns <= self._first_seen_coverage_ts:
+                fs_limit = min(count, self._first_seen_seq.shape[0])
+                confirmed_absent = (~found_mask[:fs_limit]) & (self._first_seen_seq[:fs_limit] == 0)
+                newly_confirmed = int(np.count_nonzero(confirmed_absent))
+                if newly_confirmed:
+                    found_mask[:fs_limit] |= confirmed_absent
+                    remaining -= newly_confirmed
+
+        if remaining > 0:
+            # Live-valid modules: _current_snapshot (update()'s continuously-maintained
+            # "latest ever per module") already holds the correct answer for any module whose
+            # latest-ever occurrence is at or before ts_ns - nothing newer than it exists
+            # anywhere, live or otherwise. Resolves the extremely common "anchor at/near the
+            # live edge" case for free.
+            remaining = nb_copy_live_valid_modules(
+                self._current_snapshot.bundle(), b, count, ts_ns, found_mask, remaining
+            )
+
+        if remaining > 0:
+            with self._log_pool.get_reversed_snapshot() as segments:
+                for segment in segments:
+                    if remaining <= 0:
+                        break
+                    if segment.size == 0:
+                        continue
+
+                    # A segment entirely newer than ts_ns can't contribute anything (every
+                    # row would just be skipped by the kernel's own `ts > max_ts_ns` check
+                    # anyway) - skip the whole (row-by-row linear scan) kernel call using its
+                    # cached start_ts, same as fetch_telemetry_window/scan_history_window -
+                    # see plans/fetch-telemetry-window-cold-segment-perf.md.
+                    if segment.start_ts > ts_ns:
+                        continue
+
+                    # Segments are visited newest-to-oldest here - once one is entirely at or
+                    # before min_ts_ns_exclusive, every remaining (older) segment is too, so
+                    # it's safe to stop entirely rather than just skipping this one. Only
+                    # fires on the forward path (min_ts_ns_exclusive = TS_UNSPECIFIED on the
+                    # first-ever call and on any backward jump).
+                    if segment.end_ts <= min_ts_ns_exclusive:
+                        break
+
+                    all_found, remaining = nb_build_snapshot_as_of(
+                        segment.bundle, b, count, ts_ns, min_ts_ns_exclusive, found_mask, remaining
+                    )
+                    if all_found:
+                        break
 
     def update_replay(self, ts_ns: int) -> None:
         """Background-thread counterpart to update(): recomputes and stores the replay scrub

@@ -989,11 +989,15 @@ class Registry:
         module_value_tracker.update_and_print's role for LIVE: keeps
         LatestModuleValueTracker's replay scrub cache fresh off the UI thread, so
         TelemetryWatch/TelemetryTableModel's apply_updates only ever needs the cheap
-        get_replay_snapshot() read, never build_snapshot_as_of directly. No-op outside REPLAY."""
+        get_replay_snapshot() read, never build_snapshot_as_of directly. Outside REPLAY it only
+        frees the cache, two full snapshots that nothing reads until the clock scrubs again."""
         from blinkview.core.playback_clock import PlaybackMode
 
         clock, tracker = self.playback_clock, self.module_value_tracker
-        if clock is None or tracker is None or clock.mode is not PlaybackMode.REPLAY:
+        if clock is None or tracker is None:
+            return
+        if clock.mode is not PlaybackMode.REPLAY:
+            tracker.drop_replay_cache()
             return
         tracker.update_replay(clock.current_ts_ns)
 

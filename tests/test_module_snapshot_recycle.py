@@ -379,3 +379,127 @@ def test_random_scrubbing_matches_a_from_scratch_rebuild(registry):
         count = registry.id_registry.modules_table.count
         with tracker.build_snapshot_as_of(ts) as snap:
             assert _as_of_dict(snap, count) == _fresh_as_of(registry, ts, count), (step, ts)
+
+
+# --- review follow-ups: coverage after the idle early return, cleanup on errors ---------------
+
+
+def test_an_idle_tick_advances_coverage_past_a_row_that_raced_the_last_scan(registry, monkeypatch):
+    """A row landing between update()'s bounds read and its end_seq read is scanned, but coverage
+    is set to the bounds read before it. Once rows stop, only idle ticks follow; they must still
+    advance coverage, or REPLAY scrubs past that row never get the confirmed-absent shortcut."""
+    from blinkview.core.numpy_log import CircularLogPool
+
+    tracker = registry.module_value_tracker
+    (module,) = _modules(registry, 1)
+    _append(registry, [(module, 1000, 1, "a")])
+    tracker.update()
+
+    real_bounds = CircularLogPool.get_time_bounds
+    race = []
+
+    def bounds_then_a_row(pool):
+        bounds = real_bounds(pool)
+        if race:
+            race.pop()
+            _append(registry, [(module, 5000, 1, "raced")])
+        return bounds
+
+    monkeypatch.setattr(CircularLogPool, "get_time_bounds", bounds_then_a_row)
+    race.append(None)
+    tracker.update()  # scans the raced row, but coverage comes from the bounds read before it
+    assert tracker._first_seen_coverage_ts < 5000
+    with tracker.get_snapshot() as snap:
+        assert snap.get_message(module.id) == "raced"
+
+    tracker.update()  # no new rows
+
+    assert tracker._first_seen_coverage_ts >= 5000
+
+
+def _raise_once(monkeypatch, name):
+    real = getattr(module_snapshot, name)
+    armed = [True]
+
+    def failing(*args, **kwargs):
+        if armed:
+            armed.pop()
+            raise RuntimeError("injected")
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(module_snapshot, name, failing)
+
+
+def test_an_error_mid_update_releases_the_recycled_snapshot(registry, monkeypatch):
+    tracker = registry.module_value_tracker
+    (module,) = _modules(registry, 1)
+    for i in range(2):
+        _append(registry, [(module, 1000 + i, 1, f"v{i}")])
+        tracker.update()
+    spare = tracker._spare_snapshot
+    _append(registry, [(module, 2000, 2, "after")])
+    _raise_once(monkeypatch, "nb_update_master_arrays_reverse")
+
+    with pytest.raises(RuntimeError, match="injected"):
+        tracker.update()
+
+    with pytest.raises(RuntimeError):
+        spare.retain()  # back in the pool, not dropped
+    with tracker.get_snapshot() as snap:
+        assert snap.get_message(module.id) == "v1"  # the published snapshot is untouched
+    tracker.update()
+    with tracker.get_snapshot() as snap:
+        assert snap.get_message(module.id) == "after"
+
+
+def test_an_error_mid_scrub_releases_the_recycled_snapshot(registry, monkeypatch):
+    tracker = registry.module_value_tracker
+    _history(registry, _modules(registry, 5), 100, random.Random(4))
+    tracker.update()
+    tracker.build_snapshot_as_of(1020).release()
+    tracker.build_snapshot_as_of(1040).release()
+    spare = tracker._scrub_spare
+    _raise_once(monkeypatch, "nb_sync_changed_modules")
+
+    with pytest.raises(RuntimeError, match="injected"):
+        tracker.build_snapshot_as_of(1060)
+
+    with pytest.raises(RuntimeError):
+        spare.retain()
+    count = registry.id_registry.modules_table.count
+    with tracker.build_snapshot_as_of(1060) as snap:
+        assert _as_of_dict(snap, count) == _fresh_as_of(registry, 1060, count)
+
+
+def test_the_replay_tick_frees_the_cache_once_the_clock_leaves_replay(tmp_path):
+    registry = make_real_registry(tmp_path, "replay_cache_drop_test", with_value_tracker=True)
+    try:
+        tracker = registry.module_value_tracker
+        (module,) = _modules(registry, 1)
+        _append(registry, [(module, 1000, 1, "first"), (module, 5000, 2, "second")])
+        tracker.update()
+        clock = registry.playback_clock
+        clock.tick(registry.now_ns())
+        clock.enter_replay(clock.bounds_min_ns + 2000)
+        registry._tick_replay_snapshot()
+        clock.seek(clock.bounds_min_ns + 2500)
+        registry._tick_replay_snapshot()
+        held = [tracker._scrub_cache, tracker._scrub_spare]
+        assert all(s is not None for s in held)
+
+        clock.go_live()
+        registry._tick_replay_snapshot()
+
+        assert (tracker._scrub_cache, tracker._scrub_spare) == (None, None)
+        for snap in held:
+            with pytest.raises(RuntimeError):
+                snap.retain()
+        with tracker.get_replay_snapshot() as snap:
+            assert snap.get_message(module.id) == "second"  # falls back to the live snapshot
+
+        clock.enter_replay(clock.bounds_min_ns + 2000)
+        registry._tick_replay_snapshot()
+        with tracker.get_replay_snapshot() as snap:
+            assert snap.get_message(module.id) == "first"
+    finally:
+        registry.stop()
