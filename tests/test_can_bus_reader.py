@@ -312,8 +312,7 @@ class TestRunFlushesOnBusError:
             def recv(self, timeout=None):
                 self.recvs += 1
                 if self.recvs == 1:
-                    # Stamped on the uptime clock, as an adapter does: a 0.0 timestamp would
-                    # project minutes into the past and fire the timed flush at once.
+                    # Stamped on the uptime clock, as an adapter does
                     return can.Message(arbitration_id=0x321, data=[7, 7], timestamp=time.monotonic())
                 raise error
 
@@ -348,3 +347,68 @@ class TestRunFlushesOnBusError:
         data, arb_id, _flags = received
         assert data == bytes([7, 7])
         assert arb_id == 0x321
+
+
+class BatchSizes:
+    """Records each batch's row count and whether stop() had been asked for when it arrived."""
+
+    def __init__(self, reader):
+        self.reader = reader
+        self.sizes = []
+        self.after_stop = []
+
+    def put(self, batch):
+        with batch:
+            self.sizes.append(len(batch))
+            self.after_stop.append(self.reader._stop_event.is_set())
+
+
+class TestFlushWindowIgnoresAdapterClock:
+    """Rows carry the adapter's timestamps, but the flush window runs on the host clock. When it
+    ran from batch.start_ts, an adapter clock 0.2 s behind the host's (more than delay) made every
+    frame its own batch."""
+
+    LAG_S = 0.2
+
+    def _run(self, monkeypatch, frames, idle_recvs=0, delay=50):
+        lag_s = self.LAG_S
+        reader = make_reader(interface="virtual", channel="unused", delay=delay)
+        recvs = {"n": 0}
+
+        class LaggingBus:
+            def __init__(self, **kwargs):
+                pass
+
+            def recv(self, timeout=None):
+                recvs["n"] += 1
+                if recvs["n"] <= frames:
+                    # Epoch-style stamps, so the reader's offset is 0 and the lag stays as is
+                    return can.Message(arbitration_id=0x123, data=bytes(8), timestamp=time.time() - lag_s)
+                if recvs["n"] > frames + idle_recvs:
+                    reader._stop_event.set()
+                    return None
+                time.sleep(timeout or 0.0)
+                return None
+
+            def shutdown(self):
+                pass
+
+        monkeypatch.setattr(can, "Bus", LaggingBus)
+        reader.shared = SimpleNamespace(array_pool=NumpyArrayPool(), time_ns=time.time_ns)
+        sizes = BatchSizes(reader)
+        reader.subscribe(sizes)
+        reader.run()
+        return sizes
+
+    def test_back_to_back_frames_share_batches(self, monkeypatch):
+        sizes = self._run(monkeypatch, frames=2000).sizes
+
+        assert sum(sizes) == 2000
+        assert len(sizes) < 20
+
+    def test_timed_flush_still_sends_a_lone_frame_before_stop(self, monkeypatch):
+        # The idle recvs sleep their timeouts, well past delay, before stop() is asked for
+        got = self._run(monkeypatch, frames=1, idle_recvs=5, delay=50)
+
+        assert got.sizes == [1]
+        assert got.after_stop == [False]

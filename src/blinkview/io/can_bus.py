@@ -147,8 +147,13 @@ class CANReader(BaseReader):
             # Estimating an average CAN message payload of 8 bytes; CanLogBatch carries the CAN
             # address in ext_u32_1 and the flags in ext_u32_2
             feeder = BatchFeeder(self, msg_size_bytes=8, batch_cls=CanLogBatch)
-            maybe_flush, flush = feeder.maybe_flush, feeder.flush
+            flush = feeder.flush
             delay_ns = feeder.delay_ns
+            # The flush window runs on the host clock from when the batch got its first frame,
+            # not from batch.start_ts: rows carry the adapter's own timestamps, and an adapter
+            # clock behind the host's by more than delay made every frame its own batch.
+            IDLE = (1 << 63) - 1
+            opened_ns = IDLE
 
             while not stop_is_set():
                 if bus is None:
@@ -165,10 +170,10 @@ class CANReader(BaseReader):
                 try:
                     now = time_ns()
 
-                    # Dynamic Timeout Calculation: how much time until we MUST flush? An empty
-                    # batch's start_ts is max int64, so with nothing pending this waits the full
-                    # 0.2 s, just to check the stop flag.
-                    remaining_ns = (feeder.batch.start_ts + delay_ns) - now
+                    # Dynamic Timeout Calculation: how much time until we MUST flush? With
+                    # nothing pending opened_ns is IDLE, so this waits the full 0.2 s, just to
+                    # check the stop flag.
+                    remaining_ns = (opened_ns + delay_ns) - now
                     timeout_s = max(0.0, min(0.2, remaining_ns / 1_000_000_000.0))
 
                     msg = _recv(timeout=timeout_s)
@@ -190,15 +195,21 @@ class CANReader(BaseReader):
                         # is at most 64 bytes, so it always fits a new batch)
                         if not feeder.batch.insert_can(msg, _ts_offset_ns):
                             flush().insert_can(msg, _ts_offset_ns)
+                            opened_ns = now
+                        elif opened_ns == IDLE:
+                            opened_ns = now
 
                     # Time-based flush check
-                    maybe_flush(now)
+                    if now - opened_ns >= delay_ns:
+                        flush()
+                        opened_ns = IDLE
 
                 except CanError as e:
                     logger.exception("CAN Bus Error detected.", exc=e)
                     # Hand on what the bus delivered first (here and below): reopening can keep
                     # failing while the adapter is gone.
                     flush()
+                    opened_ns = IDLE
                     if bus:
                         bus.shutdown()
                     bus = None
@@ -207,6 +218,7 @@ class CANReader(BaseReader):
                 except Exception as e:
                     logger.exception("Unexpected error in CAN read loop.", exc=e)
                     flush()
+                    opened_ns = IDLE
                     if bus:
                         bus.shutdown()
                     bus = None
