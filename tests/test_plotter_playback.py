@@ -240,12 +240,12 @@ def test_playhead_line_appears_only_in_replay_and_tracks_current_ts(plotter):
 
 
 def test_autoscroll_button_tracks_follow_playback_during_replay_and_lets_you_resume(plotter):
-    """The toolbar's Auto-Scroll button doubles as the REPLAY follow control (see
+    """The toolbar's Follow button is also the REPLAY follow control (see
     _sync_autoscroll_button/_on_autoscroll_toggled) - it must reflect follow_playback (not the
     LIVE-only is_auto_scroll) while in REPLAY, update immediately on a manual detach rather than
     waiting for the next tick, and let a click resume following."""
     plotter.apply_updates(force=True)
-    assert plotter.autoscroll_action.text() == "Auto-Scroll: ON"
+    assert plotter.autoscroll_action.text() == "Follow: Step"
     assert plotter.autoscroll_action.isChecked() is True
 
     clock = plotter.gui_context.registry.playback_clock
@@ -253,7 +253,7 @@ def test_autoscroll_button_tracks_follow_playback_during_replay_and_lets_you_res
     plotter.apply_updates(force=True)
 
     assert plotter.follow_playback is True
-    assert plotter.autoscroll_action.text() == "Follow: ON"
+    assert plotter.autoscroll_action.text() == "Follow: Step"
     assert plotter.autoscroll_action.isChecked() is True
 
     # Manual pan detaches follow_playback - the button must update right away, not on the next
@@ -266,13 +266,46 @@ def test_autoscroll_button_tracks_follow_playback_during_replay_and_lets_you_res
     # Clicking the button while detached resumes following.
     plotter._on_autoscroll_toggled(True)
     assert plotter.follow_playback is True
-    assert plotter.autoscroll_action.text() == "Follow: ON"
+    assert plotter.autoscroll_action.text() == "Follow: Step"
     assert plotter.autoscroll_action.isChecked() is True
 
     clock.go_live()
     plotter.apply_updates(force=True)
-    assert plotter.autoscroll_action.text() == "Auto-Scroll: ON"
+    assert plotter.autoscroll_action.text() == "Follow: Step"
     assert plotter.autoscroll_action.isChecked() is True
+
+
+def test_step_follow_in_replay_holds_the_view_until_the_playhead_reaches_its_edge(plotter):
+    """Follow: Step in REPLAY: the playhead moves across a still view, which steps ahead once
+    the playhead passes its right edge, and the replay fetch covers the view shown rather than
+    a window centred on the playhead."""
+    from blinkview.core.buffers import ReplayWindowBuffer
+
+    plotter.set_follow_mode("step")
+    for _ in range(3):
+        plotter.apply_updates(force=True)
+    clock = plotter.gui_context.registry.playback_clock
+    start_ns = clock.bounds_min_ns + 500_000_000
+    clock.enter_replay(start_ns)
+    plotter.apply_updates(force=True)
+    view = plotter._current_view_range_s()
+    assert view[0] <= start_ns / 1e9 <= view[1]
+
+    clock.seek(start_ns + 500_000_000)
+    plotter.apply_updates(force=True)
+    assert plotter._current_view_range_s() == view
+    active = plotter._active_buffer(plotter.module)
+    assert isinstance(active, ReplayWindowBuffer) and active.size > 0
+
+    # Put the view behind the playhead: the next tick steps it ahead
+    playhead_s = clock.current_ts_ns / 1e9
+    duration = plotter.view_duration
+    plotter.series_list[0].plot_item.setXRange(playhead_s - duration - 5, playhead_s - 5, padding=0)
+    plotter.apply_updates(force=True)
+    low, high = plotter._current_view_range_s()
+    step = min(max(duration * plotter_module.FOLLOW_STEP_SHARE, plotter._update_interval_ns / 1e9), duration / 2)
+    assert high == pytest.approx(playhead_s + step)
+    assert high - low == pytest.approx(duration)
 
 
 def test_replay_follow_fetches_one_sample_past_each_displayed_edge(plotter):
@@ -292,6 +325,7 @@ def test_replay_follow_fetches_one_sample_past_each_displayed_edge(plotter):
         plotter.apply_updates(force=True)  # discover the module on the live edge
 
     plotter.view_duration = 0.5  # half-span 250ms - narrower than a 100ms sample gap
+    plotter.set_follow_mode("scroll")  # the window checked below is the one centred on the playhead
 
     clock = plotter.gui_context.registry.playback_clock
     base_ts = clock.bounds_min_ns  # ts of the fixture's first (index 0) sample

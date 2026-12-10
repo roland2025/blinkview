@@ -258,6 +258,158 @@ class TestOverviewXRange:
         assert fit((190.0, 200.0), (195.0, 200.0)) == pytest.approx((190.0, 200.1))
 
 
+class TestFollowStep:
+    """Follow: Step holds the view still and moves it a step ahead when the data (or the
+    playhead) reaches its right edge: most redraws then keep the time axis labels and the
+    transform (_follow_view_range)."""
+
+    @pytest.fixture
+    def shown(self, qtbot, plotter):
+        plotter.show()
+        qtbot.waitExposed(plotter)
+        plotter.apply_updates(force=True)
+        assert plotter._current_view_range_s() is not None
+        return plotter
+
+    def test_the_button_names_the_mode(self, plotter):
+        assert plotter.autoscroll_action.text() == "Follow: Step"
+        plotter.set_follow_mode("scroll")
+        assert plotter.autoscroll_action.text() == "Follow: Scroll"
+        plotter.set_autoscroll(False)
+        assert plotter.autoscroll_action.text() == "Follow: OFF"
+
+    def test_picking_a_mode_starts_following(self, plotter):
+        plotter.set_autoscroll(False)
+        plotter.set_follow_mode("step")
+        assert plotter.is_auto_scroll
+        assert plotter.autoscroll_action.isChecked()
+
+    def test_right_click_on_the_button_opens_the_mode_menu(self, plotter):
+        from qtpy.QtCore import Qt
+
+        button = plotter.toolbar.widgetForAction(plotter.autoscroll_action)
+        assert button.contextMenuPolicy() == Qt.ContextMenuPolicy.CustomContextMenu
+
+    def test_a_scrolling_view_moves_on_every_tick(self, qtbot, shown):
+        shown.set_follow_mode("scroll")
+        shown.apply_updates(force=True)
+        first = shown._current_view_range_s()
+        qtbot.wait(20)
+        shown.apply_updates(force=True)
+        assert shown._current_view_range_s() != first
+
+    def test_a_step_view_holds_while_the_data_is_inside_it(self, qtbot, shown):
+        shown.set_follow_mode("step")
+        first = shown._current_view_range_s()
+        qtbot.wait(20)
+        shown.apply_updates(force=True)
+        assert shown._current_view_range_s() == first
+
+    def test_the_step_is_a_share_of_the_window_or_one_redraw(self, shown):
+        shown.set_follow_mode("step")
+        shown.view_duration = 10.0
+        shown.series_list[0].plot_item.setXRange(100.0, 110.0, padding=0)
+
+        shown._update_interval_ns = 1_000_000_000 // 60  # 5 % of 10 s: 0.5 s
+        assert shown._follow_view_range(105.0, centered=False) is None
+        assert shown._follow_view_range(110.2, centered=False) == pytest.approx((100.7, 110.7))
+
+        shown._update_interval_ns = 1_000_000_000  # 1 Hz: a step of 0.5 s would move every redraw
+        assert shown._follow_view_range(110.2, centered=False) == pytest.approx((101.2, 111.2))
+
+    def _pan_left(self, plotter, by_s):
+        """What a drag does: the view moves, then the manual-range handler stops following."""
+        item = plotter.series_list[0].plot_item
+        lo, hi = item.viewRange()[0]
+        item.setXRange(lo - by_s, hi - by_s, padding=0)
+        plotter._on_main_plot_range_changed()
+        assert not plotter.is_auto_scroll
+        return lo - by_s, hi - by_s
+
+    def _assert_placed_a_step_ahead(self, plotter, panned):
+        view = plotter._current_view_range_s()
+        assert abs(view[0] - panned[0]) > 0.3
+        assert view[1] - view[0] == pytest.approx(plotter.view_duration)
+        # the anchor (now less the data latency) sits one step from the right edge
+        anchor_s = (plotter.gui_context.registry.now_ns() - plotter.data_update_interval_ns) / 1e9
+        step_s = plotter.view_duration * 0.05
+        assert view[1] - anchor_s == pytest.approx(step_s, abs=0.2)
+        assert plotter.region.getRegion() == pytest.approx(view, abs=1e-6)
+
+    def test_resuming_after_a_small_pan_places_the_view_afresh(self, shown):
+        """A view panned a little left still holds the newest data, so the step follow kept it
+        where the pan left it, with the overview's region there too."""
+        panned = self._pan_left(shown, 1.0)
+        shown._on_autoscroll_toggled(True)  # the Follow button
+        self._assert_placed_a_step_ahead(shown, panned)
+
+    def test_picking_step_from_the_menu_after_a_pan_places_the_view_afresh(self, shown):
+        panned = self._pan_left(shown, 1.0)
+        shown.set_follow_mode("step")  # already the mode: only following starts
+        self._assert_placed_a_step_ahead(shown, panned)
+
+    def test_switching_from_scroll_to_step_places_the_view_afresh(self, shown):
+        shown.set_follow_mode("scroll")
+        shown.apply_updates(force=True)
+        scrolled = shown._current_view_range_s()
+        shown.set_follow_mode("step")
+        self._assert_placed_a_step_ahead(shown, scrolled)
+
+    def test_a_step_moves_the_overview_region_with_the_view(self, shown):
+        shown.view_duration = 10.0
+        item = shown.series_list[0].plot_item
+        lo, _ = item.viewRange()[0]
+        item.setXRange(lo - 60.0, lo - 50.0, padding=0)  # a step view far behind the data, still following
+
+        shown._last_update_ns = 0
+        shown.apply_updates()
+
+        view = shown._current_view_range_s()
+        assert view[1] > shown.gui_context.registry.now_ns() / 1e9 - 1.0
+        assert shown.region.getRegion() == pytest.approx(view, abs=1e-6)
+
+    def test_going_back_past_the_left_edge_steps_back(self, shown):
+        shown.set_follow_mode("step")
+        shown.view_duration = 10.0
+        shown._update_interval_ns = 1_000_000_000 // 60
+        shown.series_list[0].plot_item.setXRange(100.0, 110.0, padding=0)
+
+        assert shown._follow_view_range(99.0, centered=False) == pytest.approx((98.5, 108.5))
+
+    def test_a_new_window_length_refits(self, shown):
+        shown.set_follow_mode("step")
+        shown.view_duration = 20.0
+        shown._update_interval_ns = 1_000_000_000 // 60
+        shown.series_list[0].plot_item.setXRange(100.0, 110.0, padding=0)
+
+        assert shown._follow_view_range(105.0, centered=False) == pytest.approx((86.0, 106.0))
+
+    def test_scroll_ends_at_or_centres_on_the_anchor(self, shown):
+        shown.set_follow_mode("scroll")
+        shown.view_duration = 10.0
+        assert shown._follow_view_range(105.0, centered=False) == pytest.approx((95.0, 105.0))
+        assert shown._follow_view_range(105.0, centered=True) == pytest.approx((100.0, 110.0))
+
+    def test_the_mode_is_saved_with_the_view(self, plotter):
+        assert plotter._setup_state()["follow"] == "step"
+        plotter.set_follow_mode("scroll")
+        assert plotter._setup_state()["follow"] == "scroll"
+
+        plotter._restore_setup({"follow": "scroll"})
+        assert plotter.follow_mode == "scroll"
+        plotter._restore_setup({"follow": "jump"})
+        assert plotter.follow_mode == "step"
+        plotter._restore_setup({"follow": "scroll"})
+        plotter._restore_setup({})
+        assert plotter.follow_mode == "step"
+
+    def test_a_step_view_shows_its_time_labels_at_any_rate(self, plotter):
+        plotter.set_follow_mode("step")
+        plotter._on_freq_changed("60 Hz")
+        plotter.apply_updates(force=True)
+        assert plotter.series_list[0].plot_item.getAxis("bottom").style["showValues"]
+
+
 class TestToggleSeries:
     def test_toggle_series_hides_curve_and_overview_curve(self, plotter):
         plotter.apply_updates(force=True)
@@ -311,7 +463,7 @@ class TestAutoscroll:
     def test_set_autoscroll_updates_flag_and_button(self, plotter):
         plotter.set_autoscroll(False)
         assert plotter.is_auto_scroll is False
-        assert plotter.autoscroll_action.text() == "Auto-Scroll: OFF"
+        assert plotter.autoscroll_action.text() == "Follow: OFF"
 
     def test_on_autoscroll_toggled_in_live_mode_delegates_to_set_autoscroll(self, plotter):
         plotter._on_autoscroll_toggled(False)

@@ -35,8 +35,8 @@ if TYPE_CHECKING:
 
     from blinkview.core.warmup import NumbaWarmupHelper
 
-from qtpy.QtCore import QTimer, Signal
-from qtpy.QtGui import QAction, QColor
+from qtpy.QtCore import Qt, QTimer, Signal
+from qtpy.QtGui import QAction, QActionGroup, QColor
 from qtpy.QtWidgets import (
     QComboBox,
     QGraphicsItem,
@@ -51,7 +51,15 @@ from qtpy.QtWidgets import (
     QWidget,
 )
 
-from blinkview.core.config_schema import PLOTS_ROOT, parse_plot_duration, parse_plot_rate_hz
+from blinkview.core.config_schema import (
+    PLOT_FOLLOW_DEFAULT,
+    PLOT_FOLLOW_MODES,
+    PLOT_FOLLOW_SCROLL,
+    PLOT_FOLLOW_STEP,
+    PLOTS_ROOT,
+    parse_plot_duration,
+    parse_plot_rate_hz,
+)
 from blinkview.core.device_identity import ModuleIdentity
 from blinkview.ui.constants import WidgetName
 from blinkview.ui.gui_context import GUIContext
@@ -63,11 +71,19 @@ from blinkview.utils.generate_id import generate_id
 
 # The fields of a saved plot view (wiki:plans/saved-plot-views.md) that describe the plot's
 # setup, as opposed to its "id" and "name". A view config may leave any of them out.
-VIEW_SETUP_KEYS = ("modules", "is_split", "series", "view_duration", "show_overview", "update_freq")
+VIEW_SETUP_KEYS = ("modules", "is_split", "series", "view_duration", "show_overview", "update_freq", "follow")
 
 # A bound plot writes its setup this long after the last change, so a drop of several modules
 # or a quick run through the duration combo is one write.
 VIEW_SAVE_DELAY_MS = 300
+
+# How far, as a share of the window, a "step" follow moves the view ahead of the data or the
+# playhead (at least one redraw interval): the view holds still in between, so most redraws keep
+# its time axis labels and transform: ~20-25 % less CPU per plot
+# (wiki:findings/blinkview/py-stepping-the-main-plot-s-x-range-what-it-saves-at-1-hz-and-6.md).
+FOLLOW_STEP_SHARE = 0.05
+
+FOLLOW_LABELS = {PLOT_FOLLOW_SCROLL: "Scroll", PLOT_FOLLOW_STEP: "Step"}
 
 # Room, as a share of its span, the overview's x range leaves right of the newest data when it
 # refits: with a 10 min buffer it refits every ~6 s instead of every redraw (_fit_overview_x).
@@ -253,6 +269,9 @@ class TelemetryPlotter(QWidget):
         self.region: Optional["pg.LinearRegionItem"] = None
         self.is_auto_scroll = True  # Keep window on the "last 10 mins"
         self._is_system_updating = False
+        # Set when following starts or changes mode: the next step view is placed afresh, not kept
+        # because it still holds the anchor (a view panned a little left still does).
+        self._follow_resnap = False
 
         self.view_duration_text = "60s"  # seconds
         self.view_duration = 0
@@ -301,15 +320,19 @@ class TelemetryPlotter(QWidget):
 
         self.toolbar.addSeparator()
 
-        # Add an Auto-Scroll toggle to the toolbar. Doubles as the REPLAY follow-playback
-        # control while the clock is in REPLAY (see _on_autoscroll_toggled/_sync_autoscroll_button)
-        # - is_auto_scroll is a LIVE-only concept, so without this the button/label would sit
-        # frozen on "Auto-Scroll: ON" after a manual pan silently detached follow_playback during
-        # a REPLAY session, and there'd be no toolbar way to resume following.
-        self.autoscroll_action = self.toolbar.addAction("Auto-Scroll: ON")
+        # The Follow toggle: auto-scroll in LIVE, follow-playback while the clock is in REPLAY
+        # (see _on_autoscroll_toggled/_sync_autoscroll_button) - is_auto_scroll is a LIVE-only
+        # concept, so without this the button/label would sit frozen on "Follow: Scroll" after a
+        # manual pan silently detached follow_playback during a REPLAY session, and there'd be no
+        # toolbar way to resume following.
+        self.autoscroll_action = self.toolbar.addAction(self._follow_label(True))
         self.autoscroll_action.setCheckable(True)
         self.autoscroll_action.setChecked(True)
         self.autoscroll_action.triggered.connect(self._on_autoscroll_toggled)
+        # Right-click picks how it follows (scroll or step).
+        follow_button = self.toolbar.widgetForAction(self.autoscroll_action)
+        follow_button.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        follow_button.customContextMenuRequested.connect(self._show_follow_menu)
 
         # self.toolbar.addWidget(QLabel("Window:"))
         self.duration_combo = QComboBox()
@@ -401,6 +424,7 @@ class TelemetryPlotter(QWidget):
         self.view_duration_text = "60s"
         self.view_duration = 60
         self.show_overview = True
+        self.follow_mode = PLOT_FOLLOW_DEFAULT
 
         self.update_freq_text = "60 Hz"
         self._last_update_ns = 0
@@ -424,6 +448,8 @@ class TelemetryPlotter(QWidget):
         self.view_duration_text = duration_text
         self.view_duration = duration
         self.show_overview = bool(state.get("show_overview", True))
+        follow = state.get("follow", PLOT_FOLLOW_DEFAULT)
+        self.follow_mode = follow if follow in PLOT_FOLLOW_MODES else PLOT_FOLLOW_DEFAULT
 
         self.update_freq_text = state.get("update_freq", "1 Hz")
         self._on_freq_changed(self.update_freq_text)
@@ -762,9 +788,22 @@ class TelemetryPlotter(QWidget):
         follow_half_span_ns = max(1, int(self.view_duration * 1_000_000_000 / 2))
         replay_pending_drawn = False
 
+        # Where the view goes while following the playhead, worked out before the fetch so it
+        # fetches the window shown: a step follow's view doesn't centre on the playhead.
+        follow_range = None
+        follow_anchor_ns = current_ts_ns
+        if following:
+            if force or playhead_active:
+                follow_range = self._follow_view_range(current_ts_ns / 1_000_000_000.0, centered=True)
+            shown = follow_range
+            if shown is None and self.follow_mode == PLOT_FOLLOW_STEP:
+                shown = self._current_view_range_s()
+            if shown is not None:
+                follow_anchor_ns = int(round((shown[0] + shown[1]) / 2.0 * 1_000_000_000))
+
         if playhead_active and (now_ns - self._replay_prev_fetch_ns) >= self.REPLAY_FOLLOW_UPDATE_INTERVAL_NS:
             self._replay_prev_fetch_ns = now_ns
-            if self._fetch_replay_windows(self.modules, current_ts_ns, follow_half_span_ns, now_ns):
+            if self._fetch_replay_windows(self.modules, follow_anchor_ns, follow_half_span_ns, now_ns):
                 updated = True
         elif in_replay:
             # A module discovered while the playhead is stationary (e.g. dropped in while paused,
@@ -778,7 +817,7 @@ class TelemetryPlotter(QWidget):
                     anchor_ts_ns = int(round((view_range[0] + view_range[1]) / 2.0 * 1_000_000_000))
                     half_span_ns = max(1, int(round((view_range[1] - view_range[0]) / 2.0 * 1_000_000_000)))
                 else:
-                    anchor_ts_ns, half_span_ns = current_ts_ns, follow_half_span_ns
+                    anchor_ts_ns, half_span_ns = follow_anchor_ns, follow_half_span_ns
                 self._fetch_replay_windows(pending, anchor_ts_ns, half_span_ns, now_ns)
                 replay_pending_drawn = True
                 updated = True
@@ -792,11 +831,10 @@ class TelemetryPlotter(QWidget):
         # and turning updates back on repainted the whole view, overview included, every tick.
         try:
             if following and (force or playhead_active):
-                # Centered on the playhead (per product decision - shows a bit of already-
+                # Scroll: centered on the playhead (per product decision - shows a bit of already-
                 # buffered "future" rather than trailing behind it like LIVE auto-scroll does).
-                center_s = clock.current_ts_ns / 1_000_000_000.0
-                half_duration = self.view_duration / 2.0
-                self._apply_view_range(center_s - half_duration, center_s + half_duration, force=force)
+                if follow_range is not None:
+                    self._apply_view_range(*follow_range, force=force or self.follow_mode == PLOT_FOLLOW_STEP)
                 updated = True
             elif clock is not None and clock.mode is PlaybackMode.REPLAY:
                 pass  # Browsing a manually-panned REPLAY window - view range left alone (Phase 4)
@@ -804,7 +842,11 @@ class TelemetryPlotter(QWidget):
                 latency_offset = self.data_update_interval_ns
                 # latency_offset = 1_000_000_000
                 latest_time = (now_ns - latency_offset) / 1_000_000_000.0
-                self._apply_view_range(latest_time - self.view_duration, latest_time, force=force)
+                live_range = self._follow_view_range(latest_time, centered=False)
+                if live_range is not None:
+                    # A step moves the overview's region with it: steps are rare, unlike a
+                    # scroll's moves, which the overview's own 1 Hz redraw catches up with.
+                    self._apply_view_range(*live_range, force=force or self.follow_mode == PLOT_FOLLOW_STEP)
                 updated = True
 
             time_since_data = now_ns - self._last_data_update_ns
@@ -815,6 +857,10 @@ class TelemetryPlotter(QWidget):
             # full _update_plots() pass entirely rather than repainting the same frame at 10Hz.
             if following:
                 should_redraw = force or playhead_active or replay_pending_drawn
+            elif self.is_auto_scroll and self.follow_mode == PLOT_FOLLOW_STEP and not in_replay:
+                # A still view has no scroll to bring new rows in, and the buffers' dirty flags
+                # are cleared every tick: draw them on the tick they arrive. Cheap when none did.
+                should_redraw = True
             else:
                 should_redraw = force or replay_pending_drawn or time_since_data >= self.data_update_interval_ns
             if should_redraw:
@@ -879,6 +925,7 @@ class TelemetryPlotter(QWidget):
             "view_duration": self.view_duration_text,
             "show_overview": self.show_overview,
             "update_freq": self.update_freq_text,
+            "follow": self.follow_mode,
         }
 
     # --- Saved plot view (wiki:plans/saved-plot-views.md) ---
@@ -1602,10 +1649,12 @@ class TelemetryPlotter(QWidget):
         self._update_axis_visibility()
 
         if enabled:
-            self._update_plots()
+            # Back to following at once, not on the next tick, with the region along
+            self._follow_resnap = True
+            self.apply_updates(force=True)
 
     def _on_autoscroll_toggled(self, checked: bool):
-        """Handles a click on the toolbar's Auto-Scroll/Follow button. While the clock is in
+        """Handles a click on the toolbar's Follow button. While the clock is in
         REPLAY, this button controls follow_playback instead of is_auto_scroll (see class-level
         comment on autoscroll_action) - is_auto_scroll only means anything for LIVE mode's tail-
         chasing."""
@@ -1618,6 +1667,7 @@ class TelemetryPlotter(QWidget):
                 # all since the user detached, e.g. they panned and released without the clock
                 # advancing. Mirrors LogViewerWidget's Resume click.
                 self._last_followed_ts_ns = None
+                self._follow_resnap = True
             self._sync_autoscroll_button()
         else:
             self.set_autoscroll(checked)
@@ -1633,19 +1683,81 @@ class TelemetryPlotter(QWidget):
         clock = self._clock()
         if clock is not None and clock.mode is PlaybackMode.REPLAY:
             checked = self.follow_playback
-            label = f"Follow: {'ON' if checked else 'OFF'}"
         else:
             checked = self.is_auto_scroll
-            label = f"Auto-Scroll: {'ON' if checked else 'OFF'}"
+        label = self._follow_label(checked)
 
         if self.autoscroll_action.isChecked() != checked:
             self.autoscroll_action.setChecked(checked)
         if self.autoscroll_action.text() != label:
             self.autoscroll_action.setText(label)
 
+    def _follow_label(self, following: bool) -> str:
+        return f"Follow: {FOLLOW_LABELS[self.follow_mode] if following else 'OFF'}"
+
+    def _show_follow_menu(self, pos):
+        menu = QMenu(self)
+        group = QActionGroup(menu)
+        for mode in PLOT_FOLLOW_MODES:
+            action = menu.addAction(FOLLOW_LABELS[mode])
+            action.setCheckable(True)
+            action.setChecked(mode == self.follow_mode)
+            action.setActionGroup(group)
+            action.triggered.connect(lambda _checked=False, m=mode: self.set_follow_mode(m))
+        button = self.toolbar.widgetForAction(self.autoscroll_action)
+        menu.exec(button.mapToGlobal(pos))
+
+    def set_follow_mode(self, mode: str):
+        """Follows by scrolling (the view moves on every redraw) or in steps (_follow_view_range),
+        and starts following if it wasn't."""
+        if mode not in PLOT_FOLLOW_MODES:
+            return
+        changed = mode != self.follow_mode
+        self.follow_mode = mode
+        if not self.autoscroll_action.isChecked():
+            self._on_autoscroll_toggled(True)
+        self._sync_autoscroll_button()
+        self._update_axis_visibility()
+        if changed:
+            self._schedule_view_save()
+            self._follow_resnap = True
+            self.apply_updates(force=True)
+
+    def _follow_view_range(self, anchor_s: float, centered: bool) -> Optional[tuple]:
+        """The x range that follows `anchor_s` (the newest data's time, or the playhead): the
+        scrolling one ends at it (or is centred on it); a step one is the current view while that
+        still holds it, else one moved so it sits a step from the right edge (or the left edge,
+        when it went back). None when the view stays. Right after following starts
+        (_follow_resnap) a step view is always placed afresh."""
+        duration = self.view_duration
+        resnap = self._follow_resnap
+        self._follow_resnap = False
+        if self.follow_mode != PLOT_FOLLOW_STEP:
+            if centered:
+                return anchor_s - duration / 2.0, anchor_s + duration / 2.0
+            return anchor_s - duration, anchor_s
+
+        view = None if resnap else self._current_view_range_s()
+        if view is not None:
+            view_lo, view_hi = view
+            same_width = abs((view_hi - view_lo) - duration) <= duration * 1e-6
+            if same_width and view_lo <= anchor_s <= view_hi:
+                return None
+        step = max(duration * FOLLOW_STEP_SHARE, self._update_interval_ns / 1_000_000_000.0)
+        # A step longer than half the window would leave the anchor near its left edge.
+        step = min(step, duration / 2.0)
+        if view is not None and anchor_s < view[0]:
+            return anchor_s - step, anchor_s - step + duration
+        return anchor_s + step - duration, anchor_s + step
+
     def _update_axis_visibility(self):
-        """Shows labels only when paused (not auto-scrolling) to save CPU."""
-        show_labels = (not self.is_auto_scroll) or self._update_interval_ns >= 250_000_000
+        """Shows labels only when paused (not auto-scrolling) to save CPU. A step follow keeps
+        them: its view, and so its labels, change only at a step."""
+        show_labels = (
+            (not self.is_auto_scroll)
+            or self._update_interval_ns >= 250_000_000
+            or self.follow_mode == PLOT_FOLLOW_STEP
+        )
 
         # 1. Update the main plots
         if self.series_list:

@@ -60,7 +60,16 @@ PLOT_VIEW_FIELDS = {
     "view_duration": "string",
     "show_overview": "boolean",
     "update_freq": "string",
+    "follow": "string",
 }
+# How a plot view follows new data or the playhead: scrolling on every redraw, or in steps
+# (ui/widgets/plotter.py, _follow_view_range).
+PLOT_FOLLOW_SCROLL = "scroll"
+PLOT_FOLLOW_STEP = "step"
+PLOT_FOLLOW_MODES = (PLOT_FOLLOW_SCROLL, PLOT_FOLLOW_STEP)
+# Step, because a view that moves only at a step skips the date axis rebuild and the transform on
+# most paints: about 20-25 % less CPU than scroll (wiki:findings/blinkview/py-stepping-the-main-plot-s-x-range-what-it-saves-at-1-hz-and-6.md).
+PLOT_FOLLOW_DEFAULT = PLOT_FOLLOW_STEP
 PLOT_SERIES_FIELDS = {
     "module": "string",
     "index": "integer",
@@ -520,6 +529,9 @@ def check_plots(config: dict, known_modules=None) -> ConfigCheck:
         rate = view.get("update_freq")
         if isinstance(rate, str) and parse_plot_rate_hz(rate) is None:
             check.errors.append(f"{path}/update_freq: expected a rate like '30 Hz', got {rate!r}")
+        follow = view.get("follow")
+        if isinstance(follow, str) and follow not in PLOT_FOLLOW_MODES:
+            check.errors.append(f"{path}/follow: expected one of {', '.join(PLOT_FOLLOW_MODES)}, got {follow!r}")
         if isinstance(view.get("modules"), list):
             _check_module_names(view["modules"], f"{path}/modules", check, known_modules)
 
