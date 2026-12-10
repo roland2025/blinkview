@@ -14,15 +14,10 @@ import numpy as np
 from blinkview.core import dtypes
 from blinkview.core.buffers import ReplayWindowBuffer
 from blinkview.core.dtypes import SEQ_NONE
-from blinkview.core.numpy_log import (
-    allocate_discovery_workspace,
-    fetch_telemetry_arrays,
-    fetch_telemetry_window,
-    get_telemetry_anchor,
-)
+from blinkview.core.numpy_log import fetch_telemetry_window
 from blinkview.core.playback_clock import PlaybackMode
 from blinkview.core.session_generation import session_generation_of
-from blinkview.core.telemetry_history import ModuleHistory
+from blinkview.core.telemetry_history import PYRAMID_MIN_NS_PER_PIXEL, ModuleHistory, warmup_histories
 from blinkview.core.warmup_registry import register_warmup
 from blinkview.ops.telemetry import (
     PLOT_INTERPOLATION_MODE_DISCRETE,
@@ -93,6 +88,11 @@ OVERVIEW_X_MARGIN = 0.01
 # A REPLAY window buffer is the plot's own: its reads need no lock. nullcontext keeps no state,
 # so one instance serves every read.
 _NO_LOCK = nullcontext()
+
+# Time a plot holds no LIVE data for (never loaded, or older than the raw ring when zoomed in):
+# shaded, so it doesn't read as a stretch where the device sent nothing.
+NO_DATA_BRUSH = (128, 128, 128, 48)
+NO_DATA_Z = -100
 
 
 def _release_histories(gui_context, histories: dict):
@@ -167,6 +167,8 @@ class SeriesContainer:
     _last_bins: int = 0
     # ModuleHistory.version the curve was drawn from; -1 when drawn from elsewhere or cleared.
     _drawn_version: int = -1
+    # Oldest time the history the curve was drawn from holds (0: a REPLAY window or nothing)
+    _covered_ns: int = 0
     # Newest sample time when the curve was last drawn: rows after it can only land in a view
     # that ends past it.
     _last_drawn_newest: float = float("-inf")
@@ -287,6 +289,8 @@ class TelemetryPlotter(QWidget):
         self.plot_range_states = {}
 
         self.overview_plot: Optional["pg.PlotItem"] = None
+        # plot item -> its no-data shading items (_shade_no_data); rebuilt with the plots
+        self._no_data_items: dict = {}
         # (first, last) x of what the overview curves drew, for _fit_overview_x
         self._overview_data_x: Optional[tuple] = None
         self.region: Optional["pg.LinearRegionItem"] = None
@@ -1135,6 +1139,7 @@ class TelemetryPlotter(QWidget):
         # Python-side references too, rebuilt below alongside the plots/curves.
         self._playhead_lines = []
         self._overview_playhead_line = None
+        self._no_data_items = {}
 
         # Track the vertical row index in the GraphicsLayout
         current_row = 0
@@ -1142,7 +1147,7 @@ class TelemetryPlotter(QWidget):
 
         has_name_collisions = self.has_name_collisions()
 
-        # --- 1. Setup Overview Plot (Conditional) ---
+        # The overview, when shown
         if self.show_overview:
             self.overview_plot = self.graph_view.addPlot(
                 row=current_row,
@@ -1151,6 +1156,11 @@ class TelemetryPlotter(QWidget):
             )
             self.overview_plot.setMaximumHeight(200)
             self.overview_plot.enableAutoRange(axis="y", enable=False)
+            # Its ranges follow the data and the view (the region still drags): a mouse zoom or
+            # pan left a range the next redraw never restored.
+            self.overview_plot.setMouseEnabled(x=False, y=False)
+            self.overview_plot.setMenuEnabled(False)
+            self.overview_plot.hideButtons()
             self._overview_data_x = None
             self.overview_plot.getAxis("left").setWidth(LEFT_AXIS_WIDTH)
 
@@ -1174,7 +1184,7 @@ class TelemetryPlotter(QWidget):
             self.overview_plot = None
             self.region = None
 
-        # --- 2. Setup Main Plots ---
+        # The main plots
         shared_plot = None
         legend = None
 
@@ -1201,7 +1211,7 @@ class TelemetryPlotter(QWidget):
             shared_plot.addItem(line)
             self._playhead_lines.append(line)
 
-        # --- 3. Create Curves and Split Plots ---
+        # Curves, and in split mode a plot per series
         for i, s in enumerate(self.series_list):
             title_text = s.module.name_with_device() if has_name_collisions else s.name
             if self.is_split:
@@ -1334,9 +1344,16 @@ class TelemetryPlotter(QWidget):
             t_max += (self.data_update_interval_ns / 1_000_000_000.0) * 1.2
 
         num_bins = self._get_target_resolution(plot_item_primary)
+        t_min_ns = int(round(t_min * 1e9))
+        t_max_ns = int(round(t_max * 1e9))
+        # A pixel holding at least a finest bucket draws from the pyramid, which has the whole
+        # history; finer, from the raw ring (the newest max_points rows).
+        use_pyramid = t_max_ns - t_min_ns >= PYRAMID_MIN_NS_PER_PIXEL * num_bins
 
         # Format: { plot_object: [current_min, current_max, has_data_flag] }
         frame_bounds = {}
+        # plot item -> (newest "drawn from" time of its series, gaps): what to shade as not loaded
+        no_data = {}
 
         in_replay = self._in_replay()
 
@@ -1360,28 +1377,47 @@ class TelemetryPlotter(QWidget):
                     # Redraw and cache the bounds only if the view moved or new data arrived
                     if view_moved or (is_dirty and data_visible):
                         s.buf_idx = 1 - s.buf_idx
+                        out_x = s.main_x[s.buf_idx]
+                        out_y = s.main_y[s.buf_idx]
 
-                        # The worker folds into the shared ring under this lock: held for the
+                        # The worker folds into the shared history under this lock: held for the
                         # kernel only, never for setData.
                         with lock:
-                            bundle = buf.bundle(floor_ns) if floor_ns else buf.bundle()
-                            buf_newest_ts = buf.x_data[buf.head - 1] if buf.size > 0 else 0
-                            drawn_version = -1 if version is None else buf.version
-                            n, y_min, y_max = nb_slice_and_downsample(
-                                bundle,
-                                s.index,
-                                s.main_x[s.buf_idx],
-                                s.main_y[s.buf_idx],
-                                t_min,
-                                t_max,
-                                num_bins,
-                                PLOT_INTERPOLATION_MODE_DISCRETE if s.is_discrete else PLOT_INTERPOLATION_MODE_LINEAR,
-                            )
-                        s.curve.setData(s.main_x[s.buf_idx][:n], s.main_y[s.buf_idx][:n])
+                            if version is None:
+                                buf_newest_ts = buf.x_data[buf.head - 1] if buf.size > 0 else 0
+                                drawn_version = -1
+                                covered_ns = 0
+                                use_ring = True
+                            else:
+                                newest_ns = buf.newest_ns()
+                                buf_newest_ts = newest_ns / 1e9
+                                drawn_version = buf.version
+                                use_ring = not use_pyramid
+                                covered_ns = buf.ring_oldest_ns() if use_ring else buf.covered_from_ns()
+                            if use_ring:
+                                bundle = buf.bundle(floor_ns) if floor_ns else buf.bundle()
+                                n, y_min, y_max = nb_slice_and_downsample(
+                                    bundle,
+                                    s.index,
+                                    out_x,
+                                    out_y,
+                                    t_min,
+                                    t_max,
+                                    num_bins,
+                                    PLOT_INTERPOLATION_MODE_DISCRETE
+                                    if s.is_discrete
+                                    else PLOT_INTERPOLATION_MODE_LINEAR,
+                                )
+                            else:
+                                n, y_min, y_max = buf.render(
+                                    s.index, out_x, out_y, t_min_ns, t_max_ns, num_bins, floor_ns, s.is_discrete
+                                )
+                        s.curve.setData(out_x[:n], out_y[:n])
 
                         s._last_t_min, s._last_t_max, s._last_bins = t_min, t_max, num_bins
                         s._last_drawn_newest = buf_newest_ts
                         s._drawn_version = drawn_version
+                        s._covered_ns = covered_ns
 
                         if n > 0:
                             s._last_y_min = y_min
@@ -1389,6 +1425,10 @@ class TelemetryPlotter(QWidget):
                         else:
                             s._last_y_min = None
                             s._last_y_max = None
+
+                    if version is not None and s._covered_ns:
+                        covered, gaps = no_data.get(s.plot_item, (0, ()))
+                        no_data[s.plot_item] = (max(covered, s._covered_ns), gaps + buf.gaps)
 
                     # Cached bounds count for the frame even when the series wasn't redrawn now
                     if getattr(s, "_last_y_min", None) is not None:
@@ -1404,8 +1444,49 @@ class TelemetryPlotter(QWidget):
             for p_item, (y_min, y_max, _) in frame_bounds.items():
                 self._apply_hysteresis_to_plot(p_item, y_min, y_max)
 
+            for p_item in {s.plot_item for s in series_list if s.plot_item is not None}:
+                covered, gaps = no_data.get(p_item, (0, ()))
+                self._shade_no_data(p_item, covered, gaps)
+
         finally:
             self.graph_view.blockSignals(False)
+
+    def _shade_no_data(self, plot_item, covered_ns: int, gaps: tuple):
+        """Shades the time a plot's LIVE data doesn't reach: before `covered_ns`, the newest time
+        one of its series is drawn from (rows the store never loaded, or older than the raw ring
+        when zoomed in), and the `gaps` the worker skipped. A blank stretch outside them is time
+        the device sent nothing."""
+        regions = []
+        if covered_ns > 0:
+            (view_lo, view_hi), _ = plot_item.getViewBox().viewRange()
+            covered_s = covered_ns / 1e9
+            # Not unbounded: the item paints its whole rect, however far off screen it reaches
+            regions.append((min(view_lo, covered_s) - max(view_hi - view_lo, 1.0), covered_s))
+            for gap_lo, gap_hi in gaps:
+                if gap_hi > covered_ns:
+                    regions.append((max(gap_lo, covered_ns) / 1e9, gap_hi / 1e9))
+
+        items = self._no_data_items.setdefault(plot_item, [])
+        if not regions and not items:
+            return
+        pg = self._pg
+        while len(items) < len(regions):
+            item = pg.LinearRegionItem(
+                values=regions[len(items)], brush=NO_DATA_BRUSH, pen=pg.mkPen(None), movable=False
+            )
+            item.setZValue(NO_DATA_Z)
+            item.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
+            item.setToolTip("No data loaded for this time")
+            plot_item.addItem(item, ignoreBounds=True)
+            items.append(item)
+        for item, region in zip(items, regions):
+            if tuple(item.getRegion()) != region:
+                item.setRegion(region)
+            if not item.isVisible():
+                item.show()
+        for item in items[len(regions) :]:
+            if item.isVisible():
+                item.hide()
 
     def _update_overview(self):
         # Fixed resolution for the small strip
@@ -1425,6 +1506,8 @@ class TelemetryPlotter(QWidget):
         x_first = float("inf")
         x_last = float("-inf")
         has_data = False
+        covered_max = 0
+        gaps = ()
         in_replay = self._in_replay()
         # Read before the draws: a fold landing during them only causes one more redraw
         for module, history in self.histories.items():
@@ -1434,47 +1517,67 @@ class TelemetryPlotter(QWidget):
             source = self._render_source(module, in_replay)
             if source is None:
                 continue
-            buf, lock, floor_ns, _version = source
+            buf, lock, floor_ns, version = source
 
             for s in series_list:
                 if s.module != module or not s.overview_curve or not s.visible:
                     continue
+                out_x = s.ov_x[s.buf_idx]
+                out_y = s.ov_y[s.buf_idx]
+                mode = PLOT_INTERPOLATION_MODE_DISCRETE if s.is_discrete else PLOT_INTERPOLATION_MODE_LINEAR
 
-                # bundle() encodes each buffer's own wraparound rule (the ring's head vs. a
-                # REPLAY window's 0) and the Clear floor; held for the kernel only, like
+                # LIVE: the module's whole history, from the pyramid unless it is short enough for
+                # the raw ring to hold it at a pixel's resolution. Held for the kernel only, like
                 # _update_plots.
                 with lock:
-                    bundle = buf.bundle(floor_ns) if floor_ns else buf.bundle()
-                    n_ov, y_min, y_max = nb_downsample_inplace(
-                        bundle.x_data,
-                        bundle.x_data_int64,
-                        bundle.y_data,
-                        s.index,
-                        bundle.data_start,
-                        bundle.data_size,
-                        s.ov_x[s.buf_idx],
-                        s.ov_y[s.buf_idx],
-                        ov_bins,
-                        PLOT_INTERPOLATION_MODE_DISCRETE if s.is_discrete else PLOT_INTERPOLATION_MODE_LINEAR,
-                    )
+                    if version is None:
+                        n_ov = -1
+                    else:
+                        newest_ns = buf.newest_ns()
+                        covered_ns = buf.covered_from_ns()
+                        lo_ns = max(covered_ns, floor_ns)
+                        if newest_ns - lo_ns >= PYRAMID_MIN_NS_PER_PIXEL * ov_bins or buf.ring_oldest_ns() > lo_ns:
+                            n_ov, y_min, y_max = buf.render(
+                                s.index, out_x, out_y, lo_ns, newest_ns, ov_bins, floor_ns, s.is_discrete
+                            )
+                        else:
+                            n_ov = -1
+                        if covered_ns > covered_max:
+                            covered_max = covered_ns
+                        gaps += buf.gaps
+                    if n_ov < 0:
+                        # bundle() encodes each buffer's own wraparound rule (the ring's head vs.
+                        # a REPLAY window's 0) and the Clear floor
+                        bundle = buf.bundle(floor_ns) if floor_ns else buf.bundle()
+                        n_ov, y_min, y_max = nb_downsample_inplace(
+                            bundle.x_data,
+                            bundle.x_data_int64,
+                            bundle.y_data,
+                            s.index,
+                            bundle.data_start,
+                            bundle.data_size,
+                            out_x,
+                            out_y,
+                            ov_bins,
+                            mode,
+                        )
 
                 if n_ov > 0:
-                    ov_x = s.ov_x[s.buf_idx]
-                    s.overview_curve.setData(ov_x[:n_ov], s.ov_y[s.buf_idx][:n_ov])
+                    s.overview_curve.setData(out_x[:n_ov], out_y[:n_ov])
 
                     # Aggregate bounds
                     if y_min < ov_min:
                         ov_min = y_min
                     if y_max > ov_max:
                         ov_max = y_max
-                    x_first = min(x_first, float(ov_x[0]))
-                    x_last = max(x_last, float(ov_x[n_ov - 1]))
+                    x_first = min(x_first, float(out_x[0]))
+                    x_last = max(x_last, float(out_x[n_ov - 1]))
                     has_data = True
 
-        # 🚀 Apply hysteresis to the Overview Plot
         if has_data:
-            self._apply_hysteresis_to_plot(self.overview_plot, ov_min, ov_max)
+            self._apply_hysteresis_to_plot(self.overview_plot, ov_min, ov_max, track_view=True)
             self._overview_data_x = (x_first, x_last)
+        self._shade_no_data(self.overview_plot, covered_max, gaps)
 
         if self.region and self.series_list and self.series_list[0].plot_item:
             v_range = self.series_list[0].plot_item.viewRange()
@@ -1484,48 +1587,43 @@ class TelemetryPlotter(QWidget):
             self.region.setRegion([rlow, rhigh])
             self.region.blockSignals(False)
 
-    def _apply_hysteresis_to_plot(self, plot_item, y_min, y_max):
-        import math
-
-        # --- SAFETY GUARD 1: Wait for UI Layout ---
-        # If the widget hasn't been drawn yet (height is 0), calculating ticks
-        # will cause a ZeroDivisionError in PyQtGraph. Bail out and let the
-        # next update loop catch it.
+    def _apply_hysteresis_to_plot(self, plot_item, y_min, y_max, track_view: bool = False):
+        """Fits the y range to [y_min, y_max] with 5 % padding: at once when the data leaves the
+        range, lazily when it shrinks. With `track_view` the range the plot really shows is what
+        the data is compared with, not the one last set here (the overview: anything else that
+        moved its range was never undone)."""
+        # A plot not laid out yet (height 0) makes pyqtgraph's tick maths divide by zero; the next
+        # update catches it.
         vb = plot_item.getViewBox()
         if vb.height() <= 1.0:
             return
 
-        # --- SAFETY GUARD 2: Protect against bad data ---
         if math.isnan(y_min) or math.isnan(y_max) or math.isinf(y_min) or math.isinf(y_max):
             return
 
-        # Get or create the state for this specific PlotItem
         state = self.plot_range_states.get(plot_item)
         if state is None:
             state = {"min": 0.0, "max": 0.0, "init": False}
             self.plot_range_states[plot_item] = state
+        if track_view and state["init"]:
+            state["min"], state["max"] = vb.viewRange()[1]
 
-        # 1. Calculate Ideal Range (5% padding)
         data_span = y_max - y_min
         padding = data_span * 0.05 if data_span > 0 else 1.0
         ideal_min = y_min - padding
         ideal_max = y_max + padding
 
-        # 2. Hysteresis Decision
         should_update = False
         if not state["init"]:
             should_update = True
+        elif y_min < state["min"] or y_max > state["max"]:
+            should_update = True
         else:
-            # MANDATORY EXPAND: Data is leaving current view
-            if y_min < state["min"] or y_max > state["max"]:
+            # Shrinks once the data spans less than 75 % of the range
+            current_view_span = state["max"] - state["min"]
+            if data_span < (current_view_span * 0.75):
                 should_update = True
-            else:
-                # LAZY SHRINK: Current data span is < 75% of visual window
-                current_view_span = state["max"] - state["min"]
-                if data_span < (current_view_span * 0.75):
-                    should_update = True
 
-        # 3. Apply
         if should_update:
             state["init"] = True
             state["min"] = ideal_min
@@ -2073,106 +2171,61 @@ class TelemetryPlotter(QWidget):
     @staticmethod
     @register_warmup(weight=13.0)
     def warmup(helper: "NumbaWarmupHelper"):
-        """Triggers compilation for telemetry discovery and extraction (nb_slice_and_downsample,
-        nb_downsample_inplace). Requires data in the pool, provided by
-        NumbaWarmupHelper.exercise_logging_kernels()."""
+        """Compiles the raw-ring downsamplers (nb_slice_and_downsample, nb_downsample_inplace)
+        and the REPLAY window fetch. The store's worker kernels and the pyramid render are
+        TelemetryHistoryStore.warmup's. Needs CircularLogPool.warmup's rows."""
 
         dev_print("[Warmup] TelemetryPlotter ...")
 
-        discovery_ws = allocate_discovery_workspace()
-        warmup_max_points = 50000
-
-        # Trigger: Anchor discovery
-        start_seq, num_channels = get_telemetry_anchor(helper.log_pool, helper.floats_mod.id, SEQ_NONE, discovery_ws)
-        warmup_channels_total = num_channels if num_channels > 0 else 1
-
         # ~13 s cold as one callback, so report each phase: the ring would otherwise sit still for
         # that long. 1-channel and multi-channel buffers compile separate 'C'/'F' specializations
-        # (a single-column array counts as C-contiguous), so later iterations compile again too.
-        steps = 1 + 3 * warmup_channels_total
-        helper.report_substep(1, steps)
+        # (a single-column array counts as C-contiguous).
+        histories = warmup_histories(helper)
+        steps = 2 * len(histories)
+        for index, history in enumerate(histories):
+            helper.report_substep(2 * index, steps)
+            # Playback-scrub window extraction (nb_extract_telemetry_segment_window_backward/
+            # forward), a separate path from the worker's forward fetch, so REPLAY scrubbing
+            # doesn't compile on the GUI thread the first time. plus_one=True like the real call
+            # sites, and needed to reach the forward kernel at all: the warmup rows all sit before
+            # anchor_ts_ns, so without an edge row to look for, the after-loop never calls it.
+            with fetch_telemetry_window(
+                helper.array_pool,
+                helper.log_pool,
+                helper.floats_mod.id,
+                num_channels=history.num_channels,
+                temp_floats=history.temp_floats,
+                anchor_ts_ns=helper.time_ns(),
+                before_span_ns=60_000_000_000,
+                after_span_ns=60_000_000_000,
+                before_cap=64,
+                after_cap=64,
+                plus_one=True,
+            ):
+                pass
 
-        for warmup_channels in range(warmup_channels_total):
-            # The store's ring and fetch arguments, as its worker passes them
-            history = ModuleHistory(helper.floats_mod.id, max_points=1024, generation=0)
-            history.allocate(warmup_channels)
-            temp_floats = history.temp_floats
-
-            start_seq = dtypes.SEQ_TYPE(start_seq)
-
-            helper.report_substep(1 + 3 * warmup_channels, steps)
-            if warmup_channels > 0:
-                with fetch_telemetry_arrays(
-                    helper.array_pool,
-                    helper.log_pool,
-                    helper.floats_mod.id,
-                    start_seq,
-                    warmup_channels,
-                    temp_floats,
-                    warmup_max_points,
-                    history.effective_mask,
-                ) as batch:
-                    with history.lock:
-                        history.fold(batch)
-
-                helper.report_substep(2 + 3 * warmup_channels, steps)
-                # Trigger: playback-scrub window extraction (nb_extract_telemetry_segment_window_
-                # backward/forward, via fetch_telemetry_window) - separate code path from the
-                # forward-watermark fetch above, exercised here so REPLAY-mode scrubbing doesn't
-                # hit a live JIT compile on the GUI thread the first time a user scrubs.
-                # plus_one=True like the real call sites - also required to reach the forward
-                # kernel at all: the warmup data all sits before anchor_ts_ns, so without an edge
-                # row to look for, the after-loop's no-overlap skip never calls it.
-                with fetch_telemetry_window(
-                    helper.array_pool,
-                    helper.log_pool,
-                    helper.floats_mod.id,
-                    num_channels=warmup_channels,
-                    temp_floats=temp_floats,
-                    anchor_ts_ns=helper.time_ns(),
-                    before_span_ns=60_000_000_000,
-                    after_span_ns=60_000_000_000,
-                    before_cap=64,
-                    after_cap=64,
-                    plus_one=True,
-                ):
-                    pass
-
-            helper.report_substep(3 + 3 * warmup_channels, steps)
+            helper.report_substep(2 * index + 1, steps)
             buf_bundle = history.bundle()
 
             t_now = helper.time_ns() / 1e9
             t_min, t_max = t_now - 60, t_now
-            num_bins = 200  # Small bin count is fine for warmup
-
-            # Pre-allocate scratchpads for output
-            # Note: size is usually num_bins * 2 to account for min-max pairs or extra points
+            num_bins = 200
             out_x = np.zeros(num_bins * 8, dtype=dtypes.PLOT_TS_TYPE)
             out_y = np.zeros(num_bins * 8, dtype=dtypes.PLOT_VAL_TYPE)
 
-            # Exercise Main Plot Downsampler (Linear)
-            _ = nb_slice_and_downsample(
-                buf_bundle,
-                col_idx=0,
-                out_x=out_x,
-                out_y=out_y,
-                t_min_s=t_min,
-                t_max_s=t_max,
-                num_bins=num_bins,
-                mode=PLOT_INTERPOLATION_MODE_LINEAR,
-            )
-
-            _ = nb_downsample_inplace(
-                x_plot=buf_bundle.x_data,
-                x_ts=buf_bundle.x_data_int64,
-                y_2d=buf_bundle.y_data,
-                col_idx=0,
-                start_idx=buf_bundle.data_start,
-                count=buf_bundle.data_size,
-                out_x=out_x,
-                out_y=out_y,
-                num_bins=num_bins,
-                mode=PLOT_INTERPOLATION_MODE_LINEAR,
-            )
+            for mode in (PLOT_INTERPOLATION_MODE_LINEAR, PLOT_INTERPOLATION_MODE_DISCRETE):
+                nb_slice_and_downsample(buf_bundle, 0, out_x, out_y, t_min, t_max, num_bins, mode)
+                nb_downsample_inplace(
+                    buf_bundle.x_data,
+                    buf_bundle.x_data_int64,
+                    buf_bundle.y_data,
+                    0,
+                    buf_bundle.data_start,
+                    buf_bundle.data_size,
+                    out_x,
+                    out_y,
+                    num_bins,
+                    mode,
+                )
 
         dev_print("[Warmup] TelemetryPlotter ... done")

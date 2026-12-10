@@ -4,9 +4,9 @@
 #
 # Copyright (c) 2026 Roland Uuesoo
 
-"""TelemetryHistoryStore (core/telemetry_history.py, wiki:plans/plot-history-pyramid.md phase 1):
-the shared per-module raw ring, its worker pass, the lock between the worker and a plot's render,
-and the whole chain from a real source to a drawn plot."""
+"""TelemetryHistoryStore (core/telemetry_history.py, wiki:plans/plot-history-pyramid.md phases 1-2):
+the shared per-module raw ring and min/max pyramid, their worker pass, the lock between the worker
+and a plot's render, and the whole chain from a real source to a drawn plot."""
 
 import json
 import threading
@@ -21,6 +21,7 @@ from blinkview.core.numpy_batch_manager import PooledLogBatch
 from blinkview.core.task_manager import TaskManager
 from blinkview.core.telemetry_history import TelemetryHistoryStore
 from blinkview.ops.telemetry import PLOT_INTERPOLATION_MODE_LINEAR, nb_slice_and_downsample
+from blinkview.ops.telemetry_pyramid import PYRAMID_EMPTY_ID
 from tests.fakes.real_registry import make_real_gui_context, make_real_registry
 
 BASE_NS = 1_700_000_000_000_000_000
@@ -40,27 +41,37 @@ def module(registry):
     return device.get_module("cells")
 
 
-def _push(registry, module, first, count, channels=2, message=None):
-    """Rows `first`..`first + count - 1`: row k at BASE_NS + k * SPACING_NS, every channel = k."""
+def _push(registry, module, first, count, channels=2, message=None, spacing_ns=SPACING_NS):
+    """Rows `first`..`first + count - 1`: row k at BASE_NS + k * spacing_ns, every channel = k."""
     device = registry.id_registry.get_device("board")
     src = registry.system_ctx.array_pool.create(
         PooledLogBatch, count, max(4096, count * 16 * channels), has_levels=True, has_modules=True, has_devices=True
     )
     with src:
         for k in range(first, first + count):
-            ts = BASE_NS + k * SPACING_NS
+            ts = BASE_NS + k * spacing_ns
             text = message if message is not None else " ".join([f"{float(k)}"] * channels)
             src.insert_any(ts, ts, text.encode("ascii"), level=0, module=module.id, device=device.id)
         registry.central.log_pool.batch_append(src)
 
 
-def _store(registry, max_points=50_000, generation=None):
+def _store(registry, max_points=50_000, generation=None, pyramid_buckets=8192):
     return TelemetryHistoryStore(
         registry.central.log_pool,
         registry.system_ctx.array_pool,
         max_points=max_points,
         generation_fn=(lambda: generation[0]) if generation is not None else (lambda: 0),
+        pyramid_buckets=pyramid_buckets,
     )
+
+
+def _render_whole(history, col=0, num_px=800, floor_ns=0, discrete=False):
+    out_x = np.zeros(10_000)
+    out_y = np.zeros(10_000)
+    with history.lock:
+        lo = max(history.covered_from_ns(), floor_ns)
+        n, y_min, y_max = history.render(col, out_x, out_y, lo, history.newest_ns(), num_px, floor_ns, discrete)
+    return out_x[:n].copy(), out_y[:n].copy(), y_min, y_max
 
 
 def _rows(history, floor_ns=0):
@@ -245,6 +256,80 @@ class TestBundleFloor:
         assert _rows(history, floor_ns=BASE_NS + 10 * SPACING_NS)[0].size == 0
 
 
+MS = 1_000_000
+
+
+class TestPyramid:
+    def test_the_pyramid_keeps_what_the_ring_has_dropped(self, registry, module):
+        store = _store(registry, max_points=500)
+        history = store.acquire(module.id)
+        for first in range(0, 3000, 500):
+            _push(registry, module, first, 500, spacing_ns=MS)
+            store.poll()
+
+        assert _rows(history)[1][:, 0].tolist() == [float(k) for k in range(2500, 3000)]
+        with history.lock:
+            assert history.covered_from_ns() == BASE_NS
+            assert history.ring_oldest_ns() == BASE_NS + 2500 * MS
+        x, y, y_min, y_max = _render_whole(history)
+        assert x[0] * 1e9 == pytest.approx(BASE_NS, abs=1_000)
+        assert (y_min, y_max) == (0.0, 2999.0)
+        assert y[0] == 0.0 and y[-1] == 2999.0
+        assert np.all(np.diff(y) >= 0)
+        assert history.gaps == ()
+
+    def test_levels_join_as_the_history_grows(self, registry, module):
+        store = _store(registry, pyramid_buckets=16)
+        history = store.acquire(module.id)
+        _push(registry, module, 0, 5, spacing_ns=MS)
+        store.poll()
+        assert history.pyramid.n_levels == 1
+        _push(registry, module, 5, 95, spacing_ns=MS)  # 99 ms: past 16 buckets of levels 0 and 1
+        store.poll()
+        assert history.pyramid.n_levels == 3
+        _, y, y_min, y_max = _render_whole(history, num_px=50)
+        assert (y_min, y_max) == (0.0, 99.0)
+        assert y[0] == 0.0 and y[-1] == 99.0
+
+    def test_a_pass_that_fell_behind_records_the_rows_it_skipped_as_a_gap(self, registry, module):
+        store = _store(registry, max_points=100)
+        history = store.acquire(module.id)
+        _push(registry, module, 0, 10, spacing_ns=MS)
+        store.poll()
+        _push(registry, module, 10, 500, spacing_ns=MS)
+        store.poll()
+        # The fetch got the newest 101 rows: 409..509
+        assert history.gaps == ((BASE_NS + 9 * MS + 1, BASE_NS + 409 * MS),)
+        with history.lock:
+            assert history.covered_from_ns() == BASE_NS
+
+    def test_a_new_session_empties_the_pyramid(self, registry, module):
+        generation = [0]
+        store = _store(registry, generation=generation)
+        history = store.acquire(module.id)
+        _push(registry, module, 0, 50, spacing_ns=MS)
+        store.poll()
+        registry.central.rotate_session()
+        _push(registry, module, 100, 3, spacing_ns=MS)
+        generation[0] = 1
+        store.poll()
+        with history.lock:
+            assert history.covered_from_ns() == BASE_NS + 100 * MS
+        _, y, _, _ = _render_whole(history, num_px=2)
+        assert set(y.tolist()) <= {100.0, 101.0, 102.0}
+
+    def test_a_clear_floor_hides_the_bucket_it_splits_and_everything_before(self, registry, module):
+        store = _store(registry)
+        history = store.acquire(module.id)
+        _push(registry, module, 0, 400, spacing_ns=MS // 4)  # ~4 rows per finest bucket
+        store.poll()
+        floor = BASE_NS + 201 * (MS // 4)
+        _, y, y_min, _ = _render_whole(history, num_px=50, floor_ns=floor)
+        # The first bucket shown starts at or after the floor: no row before it, maybe a few after
+        assert y_min >= 201.0
+        assert y_min <= 201.0 + 4 * 2
+
+
 class TestWorker:
     def test_the_periodic_worker_fills_a_held_module_and_stops(self, registry, module):
         tasks = TaskManager(max_workers=1)
@@ -329,6 +414,79 @@ class TestConcurrentFoldAndRender:
         assert history.version > 50
 
 
+def _row_ns(k):
+    """Time of row k (as _push writes it)."""
+    return BASE_NS + k * SPACING_NS
+
+
+class TestConcurrentFoldAndPyramidRender:
+    def test_a_reader_rendering_the_pyramid_never_sees_a_torn_bucket(self, registry, module, monkeypatch):
+        """As the ring test above, for the pyramid: small rings so levels join and wrap while the
+        reader renders. Row k holds k at BASE_NS + k * SPACING_NS, so every held bucket must have
+        min = first = its first row's k, max = last = its last row's k, and a count matching
+        them; any bucket caught half-written breaks one of those."""
+        monkeypatch.setattr(history_module, "FOLD_CHUNK_ROWS", 97)
+        store = _store(registry, max_points=4096, pyramid_buckets=64)
+        history = store.acquire(module.id)
+        tasks = TaskManager(max_workers=1)
+        store.start(tasks, interval_s=0.002)
+
+        stop = threading.Event()
+
+        def writer():
+            k = 0
+            while not stop.is_set():
+                _push(registry, module, k, 500)
+                k += 500
+                time.sleep(0.001)
+
+        renders = 0
+        levels_seen = set()
+        thread = threading.Thread(target=writer, daemon=True)
+        thread.start()
+        try:
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline:
+                if history.num_channels == 0:
+                    time.sleep(0.001)
+                    continue
+                with history.lock:
+                    pyr = history.pyramid
+                    rows = pyr.n_levels * pyr.buckets
+                    held = np.nonzero(pyr.ids[:rows] != PYRAMID_EMPTY_ID)[0]
+                    counts = pyr.counts[held].copy()
+                    k_first = (pyr.t_first[held] - BASE_NS) // SPACING_NS
+                    k_last = (pyr.t_last[held] - BASE_NS) // SPACING_NS
+                    stats = [getattr(pyr, name)[held, :].copy() for name in ("mn", "first", "mx", "last")]
+                    levels_seen.add(pyr.n_levels)
+                x, y, y_min, y_max = _render_whole(history)
+                if held.size == 0:
+                    continue
+                renders += 1
+                # A bucket across rows the worker skipped (a pass that fell behind) holds fewer
+                k_span = k_last - k_first + 1
+                for gap_lo, gap_hi in history.gaps:
+                    across = (_row_ns(k_first) < gap_hi) & (_row_ns(k_last) >= gap_lo)
+                    k_span[across] = counts[across]
+                np.testing.assert_array_equal(counts, k_span)
+                for col in range(2):
+                    np.testing.assert_array_equal(stats[0][:, col], k_first.astype(np.float64))
+                    np.testing.assert_array_equal(stats[1][:, col], k_first.astype(np.float64))
+                    np.testing.assert_array_equal(stats[2][:, col], k_last.astype(np.float64))
+                    np.testing.assert_array_equal(stats[3][:, col], k_last.astype(np.float64))
+                if y.size:
+                    assert np.all(np.diff(y) >= 0), "an increasing signal drawn going down"
+                    assert np.all(np.diff(x) >= 0)
+        finally:
+            stop.set()
+            thread.join(5)
+            store.stop()
+            tasks.shutdown()
+
+        assert renders > 50
+        assert max(levels_seen) >= 3
+
+
 def _write_e2e_profile(tmp_path, log_file):
     (tmp_path / "test_config.json").write_text(
         json.dumps(
@@ -401,5 +559,73 @@ def test_end_to_end_source_to_drawn_plot(qapp, qtbot, tmp_path):
 
         plotter.close()
         assert reg.telemetry_history.held_module_ids() == []
+    finally:
+        reg.stop()
+
+
+def test_end_to_end_a_fast_module_longer_than_the_ring_is_drawn_whole(qapp, qtbot, tmp_path):
+    """A module whose history outgrows max_points: the overview and the zoomed-out main view draw
+    all of it (from the pyramid), with the time before it shaded as not loaded. Real kernels
+    chained: file_tail source -> pipeline -> central storage -> the store's worker -> plotter."""
+    from blinkview.ui.widgets.plotter import TelemetryPlotter
+
+    log_file = tmp_path / "app.log"
+    log_file.write_bytes(b"prime\n")
+    _write_e2e_profile(tmp_path, log_file)
+
+    reg = make_real_registry(tmp_path, "telemetry_history_e2e_long", start=True)
+    reg.telemetry_history.max_points = 200
+    try:
+        module = reg.id_registry.get_device("demo").get_module("sensor")
+        plotter = TelemetryPlotter(make_real_gui_context(reg))
+        qtbot.addWidget(plotter)
+        plotter.resize(900, 600)
+        plotter.modules = [module]
+        plotter.show()
+        qtbot.waitExposed(plotter)
+
+        total = 1000
+        burst = 50
+        history = plotter.histories[module]
+        for first in range(0, total, burst):
+            with log_file.open("ab") as f:
+                f.write("".join(f"sensor: {float(k)} {float(2 * k)}\n" for k in range(first, first + burst)).encode())
+            if first == 0:
+                # Loaded from its first rows on: a module found later starts at its newest
+                # max_points rows (phase 3 backfills the older ones)
+                qtbot.waitUntil(lambda: history.num_channels > 0, timeout=10_000)
+            time.sleep(0.1)
+
+        def folded():
+            values = _rows(history)[1] if history.num_channels else None
+            return values is not None and values.size > 0 and values[-1, 0] == total - 1
+
+        qtbot.waitUntil(folded, timeout=20_000)
+        assert history.gaps == ()
+        with history.lock:
+            covered = history.covered_from_ns()
+            ring_oldest = history.ring_oldest_ns()
+            assert history.size == 200
+        assert ring_oldest - covered > 1_000_000_000  # the ring dropped over a second of rows
+
+        def drawn():
+            plotter.apply_updates(force=True)
+            ov = plotter.series_list[0].overview_curve.getData() if plotter.series_list else (None, None)
+            return ov[1] is not None and ov[1].size and ov[1][-1] == total - 1
+
+        qtbot.waitUntil(drawn, timeout=10_000)
+        series = plotter.series_list[0]
+        for curve in (series.overview_curve, series.curve):
+            x, y = curve.getData()
+            assert x[0] * 1e9 == pytest.approx(covered, abs=2_000)
+            assert y.min() == 0.0 and y.max() == total - 1
+
+        # Left of the history: shaded as not loaded, up to where it starts
+        for plot_item in (plotter.overview_plot, series.plot_item):
+            items = [item for item in plotter._no_data_items[plot_item] if item.isVisible()]
+            assert len(items) == 1
+            assert items[0].getRegion()[1] == pytest.approx(covered / 1e9, abs=1e-6)
+
+        plotter.close()
     finally:
         reg.stop()
