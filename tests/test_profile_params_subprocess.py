@@ -19,6 +19,8 @@ from pathlib import Path
 
 import pytest
 
+from tests.shared_numba_cache import child_env_numba_cache
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
 STARTUP_MARKER = "[Registry] Starting central storage..."
 TIMEOUT_SECONDS = 60
@@ -64,9 +66,7 @@ def blink(tmp_path):
         PYTHONUNBUFFERED="1",
         BLINKVIEW_DEV="1",  # the startup marker is a trace line, only printed in dev mode
     )
-    # The child must resolve its own Numba cache (update.path above -> this repo's warm cache);
-    # an inherited value may point at another test's tmp dir and force a >60s cold compile.
-    env.pop("NUMBA_CACHE_DIR", None)
+    child_env_numba_cache(env)
 
     def start(*extra):
         return subprocess.Popen(

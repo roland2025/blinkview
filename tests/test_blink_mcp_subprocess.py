@@ -23,6 +23,8 @@ from pathlib import Path
 import pytest
 import zstandard
 
+from tests.shared_numba_cache import child_env_numba_cache
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
 STARTUP_TIMEOUT_SECONDS = 120
@@ -116,7 +118,7 @@ def test_agent_sends_to_a_source_and_rotates_the_session_of_a_running_blink(tmp_
     env["USERPROFILE"] = str(fake_home)
     env["BLINK_PROJECT_ROOT"] = str(tmp_path / "fake_project_root")
     env["PYTHONUNBUFFERED"] = "1"
-    env.pop("NUMBA_CACHE_DIR", None)
+    child_env_numba_cache(env)
 
     gui_log_path = tmp_path / "gui.log"
     conn = None
