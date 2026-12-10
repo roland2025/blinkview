@@ -149,6 +149,9 @@ class SeriesContainer:
     _last_t_min: float = 0.0
     _last_t_max: float = 0.0
     _last_bins: int = 0
+    # Newest sample time when the curve was last drawn: rows after it can only land in a view
+    # that ends past it.
+    _last_drawn_newest: float = float("-inf")
 
     _last_y_min: float = 0.0
     _last_y_max: float = 0.0
@@ -713,8 +716,10 @@ class TelemetryPlotter(QWidget):
         # 1. Global High-Watermark (Quickest check to see if log moved at all)
         global_latest_seq = log_pool.latest_sequence()
 
-        # Determine fetch throttle (0 delay if scrolling, 500ms if looking at history)
-        fetch_throttle_ns = 0 if self.is_auto_scroll else 500_000_000
+        # Not following, a module whose newest row is already past the view's right edge gets
+        # rows nobody sees: fetch those at 2 Hz. Rows that land in the view are fetched every tick.
+        fetch_throttle_ns = 500_000_000
+        still_view = None if self.is_auto_scroll else self._current_view_range_s()
 
         max_points = self.max_points
 
@@ -734,7 +739,7 @@ class TelemetryPlotter(QWidget):
                 continue
 
             # --- GATE 3: History Throttling ---
-            if buf and not self.is_auto_scroll:
+            if buf and still_view is not None and buf.size > 0 and buf.x_data[buf.head - 1] >= still_view[1]:
                 if (now_ns - buf.last_fetch_ns) < fetch_throttle_ns:
                     continue
 
@@ -857,9 +862,10 @@ class TelemetryPlotter(QWidget):
             # full _update_plots() pass entirely rather than repainting the same frame at 10Hz.
             if following:
                 should_redraw = force or playhead_active or replay_pending_drawn
-            elif self.is_auto_scroll and self.follow_mode == PLOT_FOLLOW_STEP and not in_replay:
-                # A still view has no scroll to bring new rows in, and the buffers' dirty flags
-                # are cleared every tick: draw them on the tick they arrive. Cheap when none did.
+            elif not in_replay and (not self.is_auto_scroll or self.follow_mode == PLOT_FOLLOW_STEP):
+                # A still view (a step follow, or none) has no scroll to bring new rows in, and the
+                # buffers' dirty flags are cleared every tick: draw them on the tick they arrive.
+                # _update_plots skips the series with nothing new in view.
                 should_redraw = True
             else:
                 should_redraw = force or replay_pending_drawn or time_since_data >= self.data_update_interval_ns
@@ -1244,6 +1250,7 @@ class TelemetryPlotter(QWidget):
         for s in self.series_list:
             s._last_t_min = -1.0
             s._last_t_max = -1.0
+            s._last_drawn_newest = float("-inf")
 
         self._update_playhead_lines()
         self._update_axis_visibility()
@@ -1336,7 +1343,8 @@ class TelemetryPlotter(QWidget):
                         continue
 
                     view_moved = s._last_t_min != t_min or s._last_t_max != t_max or s._last_bins != num_bins
-                    data_visible = self.is_auto_scroll or buf_newest_ts >= t_min
+                    # Not following, new rows show only if the last drawn ones ended inside the view
+                    data_visible = self.is_auto_scroll or s._last_drawn_newest < t_max
 
                     # 1. Update data and cache the bounds ONLY if moved or dirty
                     if view_moved or (buf.is_dirty and data_visible):
@@ -1355,6 +1363,7 @@ class TelemetryPlotter(QWidget):
                         s.curve.setData(s.main_x[s.buf_idx][:n], s.main_y[s.buf_idx][:n])
 
                         s._last_t_min, s._last_t_max, s._last_bins = t_min, t_max, num_bins
+                        s._last_drawn_newest = buf_newest_ts
 
                         # CACHE THE LIMITS FOR THIS SERIES
                         if n > 0:

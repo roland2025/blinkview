@@ -470,6 +470,64 @@ class TestAutoscroll:
         assert plotter.is_auto_scroll is False
 
 
+class TestFollowOff:
+    """Not following, the view holds still. Rows that land in it are fetched and drawn on the
+    tick they arrive, at the plot's rate. Rows past its right edge, which nobody sees, are
+    fetched at 2 Hz. Before, every row waited for both: fetches at 2 Hz and redraws at 4 Hz, and
+    a fetch on a tick without a redraw was not drawn at all."""
+
+    @pytest.fixture
+    def still(self, qtbot, plotter, registry):
+        plotter.show()
+        qtbot.waitExposed(plotter)
+        plotter._on_freq_changed("60 Hz")
+        plotter.apply_updates(force=True)
+        plotter.set_autoscroll(False)
+        newest_s = plotter._get_latest_timestamp()
+        plotter.series_list[0].plot_item.setXRange(newest_s - 5.0, newest_s + 5.0, padding=0)
+        plotter.apply_updates(force=True)
+        return plotter, int(newest_s * 1_000_000_000)
+
+    @staticmethod
+    def _push_at(plotter, registry, ts_ns, value):
+        device = plotter.device
+        src = registry.system_ctx.array_pool.create(
+            PooledLogBatch, 1, 4096, has_levels=True, has_modules=True, has_devices=True
+        )
+        with src:
+            src.insert_any(ts_ns, ts_ns, f"{value}".encode("ascii"), level=0, module=plotter.module.id, device=device.id)
+            registry.central.log_pool.batch_append(src)
+
+    @staticmethod
+    def _tick(plotter):
+        plotter._last_update_ns = 0  # past the frame-rate gate, without force
+        plotter.apply_updates()
+
+    @staticmethod
+    def _drawn_newest_y(plotter):
+        _, y = plotter.series_list[0].curve.getData()
+        return float(y[-1])
+
+    def test_rows_in_view_are_drawn_on_the_tick_they_arrive(self, still, registry):
+        plotter, newest_ns = still
+        for k in range(1, 4):
+            self._push_at(plotter, registry, newest_ns + k * 100_000_000, 100.0 + k)
+            self._tick(plotter)
+            assert self._drawn_newest_y(plotter) == 100.0 + k
+
+    def test_rows_past_the_view_wait_for_the_slow_fetch(self, still, registry):
+        plotter, newest_ns = still
+        buf = plotter.buffers[plotter.module]
+        self._push_at(plotter, registry, newest_ns + 6_000_000_000, 1.0)
+        self._tick(plotter)  # the newest row now lies past the view
+        seq = buf.last_seq
+
+        self._push_at(plotter, registry, newest_ns + 7_000_000_000, 2.0)
+        self._tick(plotter)
+
+        assert buf.last_seq == seq
+
+
 class TestAxisVisibility:
     def test_update_axis_visibility_does_not_raise_without_series(self, plotter):
         plotter.series_list = []
