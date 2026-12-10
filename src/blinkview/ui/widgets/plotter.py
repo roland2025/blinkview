@@ -5,23 +5,24 @@
 # Copyright (c) 2026 Roland Uuesoo
 
 import math
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, List, Optional
 
 import numpy as np
 
 from blinkview.core import dtypes
-from blinkview.core.buffers import ModuleBuffer, ReplayWindowBuffer
+from blinkview.core.buffers import ReplayWindowBuffer
 from blinkview.core.dtypes import SEQ_NONE
 from blinkview.core.numpy_log import (
     allocate_discovery_workspace,
-    allocate_telemetry_workspace,
     fetch_telemetry_arrays,
     fetch_telemetry_window,
     get_telemetry_anchor,
 )
 from blinkview.core.playback_clock import PlaybackMode
 from blinkview.core.session_generation import session_generation_of
+from blinkview.core.telemetry_history import ModuleHistory
 from blinkview.core.warmup_registry import register_warmup
 from blinkview.ops.telemetry import (
     PLOT_INTERPOLATION_MODE_DISCRETE,
@@ -89,6 +90,21 @@ FOLLOW_LABELS = {PLOT_FOLLOW_SCROLL: "Scroll", PLOT_FOLLOW_STEP: "Step"}
 # refits: with a 10 min buffer it refits every ~6 s instead of every redraw (_fit_overview_x).
 OVERVIEW_X_MARGIN = 0.01
 
+# A REPLAY window buffer is the plot's own: its reads need no lock. nullcontext keeps no state,
+# so one instance serves every read.
+_NO_LOCK = nullcontext()
+
+
+def _release_histories(gui_context, histories: dict):
+    """Gives back a plot's holds on the shared history store; also run from `destroyed`, for a
+    plot deleted without a closeEvent."""
+    registry = gui_context.registry
+    store = getattr(registry, "telemetry_history", None) if registry is not None else None
+    if store is not None:
+        for history in histories.values():
+            store.release(history)
+    histories.clear()
+
 
 def _show_y_grid(plot_item: "pg.PlotItem") -> None:
     """Horizontal grid lines, drawn by the left axis across the whole plot area. Without a
@@ -149,6 +165,8 @@ class SeriesContainer:
     _last_t_min: float = 0.0
     _last_t_max: float = 0.0
     _last_bins: int = 0
+    # ModuleHistory.version the curve was drawn from; -1 when drawn from elsewhere or cleared.
+    _drawn_version: int = -1
     # Newest sample time when the curve was last drawn: rows after it can only land in a view
     # that ends past it.
     _last_drawn_newest: float = float("-inf")
@@ -220,24 +238,26 @@ class TelemetryPlotter(QWidget):
         self.logger_update = None
         # self.logger = gui_context.logger.child(f"plotter_{id(self):x}")
 
-        self.max_points = self.gui_context.settings.get("plot.max_points", 50000)
-
         self.tab_name: str = ""
         self.is_split: bool = False
 
-        self.log_seq = SEQ_NONE
-        self.latest_seq = SEQ_NONE
-
         self.plot_data_changed = False
-
-        self._discovery_workspace = allocate_discovery_workspace()
 
         self._last_overview_update_ns = 0
         self._overview_update_interval_ns = 1_000_000_000  # in nanoseconds
 
-        # Buffers
         self.modules: List[ModuleIdentity] = []
-        self.buffers: dict[ModuleIdentity, ModuleBuffer] = {}
+        # LIVE data comes from the registry's shared TelemetryHistoryStore
+        # (wiki:plans/plot-history-pyramid.md): one hold per module shown, fed by its worker.
+        # Mutated in place only: the `destroyed` fallback below holds this dict.
+        self.histories: dict[ModuleIdentity, ModuleHistory] = {}
+        # Modules whose series exist; a module's channel count comes from the store's discovery.
+        self._channels_ready: set[ModuleIdentity] = set()
+        # A Clear hides rows older than this per module, without emptying the ring other plots share.
+        self._clear_floor_ns: dict[ModuleIdentity, int] = {}
+        # ModuleHistory.version the overview last drew, per module
+        self._ov_drawn_versions: dict[ModuleIdentity, int] = {}
+        self.destroyed.connect(lambda *_args, ctx=gui_context, held=self.histories: _release_histories(ctx, held))
 
         # Playback-clock following state (mirrors log_viewer.py's follow_playback/_clock
         # pattern). replay_buffers holds one ReplayWindowBuffer per module, populated only
@@ -466,10 +486,9 @@ class TelemetryPlotter(QWidget):
         #     self.logger_apply = self.logger.child("apply")
         #     self.logger_update = self.logger.child("update")
 
-        self.clear()
-
-        self.log_seq = SEQ_NONE
-        self.latest_seq = SEQ_NONE
+        # A restored or newly applied setup shows the module's whole history, not since a Clear
+        self._clear_floor_ns.clear()
+        self._reset_view_data()
 
         self.series_list = []
         series = state.get("series", [])
@@ -567,17 +586,10 @@ class TelemetryPlotter(QWidget):
             # Force redraw for the new duration
             self._update_plots()
 
-    def _init_module_channels(self, module: ModuleIdentity, num_channels: int, anchor_seq: dtypes.SEQ_TYPE):
-        """Called exactly once per module when data first arrives."""
-        # 1. Handle the buffer creation here so it's centralized
-        buf = ModuleBuffer(
-            max_points=self.max_points,
-            num_channels=num_channels,
-            last_seq=anchor_seq,
-        )
-        self.buffers[module] = buf
+    def _init_module_channels(self, module: ModuleIdentity, num_channels: int):
+        """Called once per module, when the store has found its channel count."""
+        self._channels_ready.add(module)
 
-        # 2. Setup the UI series list
         # Restored (persisted-layout) series can reference channel indices that
         # no longer exist if the discovered channel count for this module has
         # since shrunk (e.g. variable-arity telemetry lines) - drop those so we
@@ -600,7 +612,6 @@ class TelemetryPlotter(QWidget):
                 )
 
         self.set_split_mode(self.is_split)
-        return buf  # Return it so apply_updates can use it immediately
 
     def get_color(self, i: int) -> QColor:
         return QColor.fromHsv((120 + i * 80) % 360, 255, 255)
@@ -618,16 +629,69 @@ class TelemetryPlotter(QWidget):
         return registry.playback_clock if registry is not None else None
 
     def _active_buffer(self, module: ModuleIdentity):
-        """Whichever buffer the render/downsample path should read for this module: the
-        live-tailing ModuleBuffer ring normally, or this module's ReplayWindowBuffer while the
-        global playback clock is in REPLAY. A pure function of clock.mode each call - unlike
+        """Whichever buffer the render/downsample path should read for this module: the shared
+        ModuleHistory ring normally, or this module's ReplayWindowBuffer while the global
+        playback clock is in REPLAY. A pure function of clock.mode each call - unlike
         LogViewerWidget's `_playback_anchored` bookkeeping, pyqtgraph's .setData() has no
         equivalent of a text-widget rebuild to guard against re-doing every tick, so there's
         nothing to cache here."""
         clock = self._clock()
         if clock is not None and clock.mode is PlaybackMode.REPLAY:
             return self.replay_buffers.get(module)
-        return self.buffers.get(module)
+        return self._live_history(module)
+
+    def _store(self):
+        registry = self.gui_context.registry
+        return getattr(registry, "telemetry_history", None) if registry is not None else None
+
+    def _sync_histories(self):
+        """Holds the store's history of exactly the modules this plot shows. Runs while hidden
+        too: the worker keeps a held module fed, so a plot in a background tab has no gap."""
+        histories = self.histories
+        modules = self.modules
+        if len(histories) == len(modules) and all(m in histories for m in modules):
+            return
+        store = self._store()
+        if store is None:
+            return
+        for module in [m for m in histories if m not in modules]:
+            store.release(histories.pop(module))
+            self._channels_ready.discard(module)
+            self._clear_floor_ns.pop(module, None)
+            self._ov_drawn_versions.pop(module, None)
+        for module in modules:
+            if module not in histories:
+                histories[module] = store.acquire(module.id)
+
+    def _live_history(self, module: ModuleIdentity) -> Optional[ModuleHistory]:
+        """The module's shared ring, or None before its series exist or while it still holds the
+        previous session's rows (the worker resets it on its next pass)."""
+        history = self.histories.get(module)
+        if history is None or module not in self._channels_ready or history.generation != self._session_generation:
+            return None
+        return history
+
+    def _render_source(self, module: ModuleIdentity, in_replay: bool):
+        """(buffer, lock, clear floor in ns, version) the renderer reads for `module`, or None
+        when there is nothing to draw. Version is None for a REPLAY window, which keeps its own
+        dirty flags."""
+        if in_replay:
+            buf = self.replay_buffers.get(module)
+            if buf is None or buf.size == 0:
+                return None
+            return buf, _NO_LOCK, 0, None
+        history = self._live_history(module)
+        if history is None or history.size == 0:
+            return None
+        return history, history.lock, self._clear_floor_ns.get(module, 0), history.version
+
+    def _release_histories(self):
+        _release_histories(self.gui_context, self.histories)
+        self._channels_ready.clear()
+
+    def _in_replay(self) -> bool:
+        clock = self._clock()
+        return clock is not None and clock.mode is PlaybackMode.REPLAY
 
     def _make_playhead_line(self) -> "pg.InfiniteLine":
         """A vertical marker for registry.playback_clock.current_ts_ns, added to a plot at
@@ -663,21 +727,30 @@ class TelemetryPlotter(QWidget):
                     line.hide()
 
     def apply_updates(self, force: bool = False):
-        # A plot in a background tab would still fetch and redraw every tick, and several open
-        # plots add up; showEvent catches up.
+        self._sync_histories()
+        # A plot in a background tab would still redraw every tick, and several open plots add
+        # up; showEvent catches up.
         if not force and not self.isVisible():
             return
         registry = self.gui_context.registry
         now_ns_func = registry.now_ns
         now_ns = now_ns_func()
 
-        # After a session rotation the pool holds only the new session's rows - re-seed every
-        # buffer from scratch (SEQ_NONE refetches the newest max_points) and redraw.
+        # After a session rotation the store refills each ring from the new session; what this
+        # plot drew, its Clear floors and its REPLAY windows belong to the old one.
         generation = session_generation_of(registry)
         if generation != self._session_generation:
             self._session_generation = generation
-            self._reset_buffers(SEQ_NONE)
+            self._clear_floor_ns.clear()
+            self._reset_view_data()
             force = True
+
+        # A module's first data is drawn at once, not at the next redraw (1 s at the default rate)
+        if not force:
+            for module, history in self.histories.items():
+                if history.num_channels and module not in self._channels_ready:
+                    force = True
+                    break
 
         clock = self._clock()
         if clock is not None and clock.mode is PlaybackMode.LIVE:
@@ -710,79 +783,23 @@ class TelemetryPlotter(QWidget):
         self._last_update_ns = now_ns
 
         updated = force
-        log_pool = registry.central.log_pool
-        array_pool = registry.system_ctx.array_pool
 
-        # 1. Global High-Watermark (Quickest check to see if log moved at all)
-        global_latest_seq = log_pool.latest_sequence()
-
-        # Not following, a module whose newest row is already past the view's right edge gets
-        # rows nobody sees: fetch those at 2 Hz. Rows that land in the view are fetched every tick.
-        fetch_throttle_ns = 500_000_000
-        still_view = None if self.is_auto_scroll else self._current_view_range_s()
-
-        max_points = self.max_points
-
+        # The store's worker found these modules' channel counts: make their series. Never
+        # fetched here; the worker does every LIVE read.
         for module in self.modules:
-            buf = self.buffers.get(module)
-
-            # --- GATE 1: Visibility ---
-            # If we have a buffer and series list, but nothing is visible, skip.
-            # If buf is None, we must proceed to discovery.
-            if buf is not None and len(self.series_list) > 0:
-                if not any(s.visible for s in self.series_list if s.module == module):
-                    continue
-
-            # --- GATE 2: Sequence & Freshness Gate ---
-            # Skip ONLY if we've fetched before AND the log hasn't advanced.
-            if buf and buf.last_fetch_ns > 0 and buf.last_seq >= global_latest_seq:
+            if module in self._channels_ready:
                 continue
-
-            # --- GATE 3: History Throttling ---
-            if buf and still_view is not None and buf.size > 0 and buf.x_data[buf.head - 1] >= still_view[1]:
-                if (now_ns - buf.last_fetch_ns) < fetch_throttle_ns:
-                    continue
-
-            # Prepare for fetch/discovery
-            current_module_seq = buf.last_seq if buf else self.log_seq
-            target_cols = buf.num_channels if buf else 0
-
-            # === PEEK LOGIC (Discovery) ===
-            if target_cols == 0:
-                anchor_seq, channels = get_telemetry_anchor(
-                    log_pool, module.id, current_module_seq, self._discovery_workspace, max_points
-                )
-                if channels > 0:
-                    # This initializes buf and updates self.buffers[module]
-                    initial_watermark = dtypes.SEQ_TYPE(anchor_seq - 1) if anchor_seq > 0 else dtypes.SEQ_NONE
-                    buf = self._init_module_channels(module, channels, initial_watermark)
-                    target_cols = channels
-                    current_module_seq = buf.last_seq
-                else:
-                    continue
-            # === FETCH LOGIC ===
-            # No effective_mask passed - fetch_telemetry_arrays defaults to a permissive
-            # (unfiltered) mask, matching this call's pre-existing behavior exactly. The
-            # underlying kernels support level/module filtering identical to the log views'
-            # (ops/telemetry.py), but wiring a real filter source (shared with a log view tab? a
-            # dedicated plotter filter?) into this call is a deliberately separate follow-up.
-            with fetch_telemetry_arrays(
-                array_pool, log_pool, module.id, current_module_seq, target_cols, buf.temp_floats, max_points
-            ) as batch:
-                # Advance the log watermark
-                buf.last_seq = batch.watermark
-                buf.last_fetch_ns = now_ns
-                if buf.update(batch):
-                    updated = True
+            history = self.histories.get(module)
+            if history is not None and history.num_channels > 0:
+                self._init_module_channels(module, history.num_channels)
+                updated = True
 
         # === REPLAY-FOLLOW FETCH ===
-        # Runs independently of the LIVE loop above (which keeps running regardless of clock
-        # mode - it's the only path that discovers a never-before-seen module's num_channels,
-        # and keeps the live ring warm for a quick return to LIVE). Populates replay_buffers
-        # (never `buffers`, so scrubbing the past can never corrupt the live ring's forward
-        # watermark) with a window centered on the clock's current virtual time. clock/following/
-        # current_ts_ns/playhead_active were already computed above (needed there for the
-        # throttle gate itself) - just latch the watermark used for next tick's comparison here.
+        # Populates replay_buffers (never the shared LIVE ring, which the store's worker keeps
+        # filling in any clock mode, so a return to LIVE is instant) with a window centered on
+        # the clock's current virtual time. clock/following/current_ts_ns/playhead_active were
+        # already computed above (needed there for the throttle gate itself) - just latch the
+        # watermark used for next tick's comparison here.
         if following:
             self._last_followed_ts_ns = current_ts_ns
 
@@ -815,7 +832,7 @@ class TelemetryPlotter(QWidget):
             # or while browsing a manually-panned window) would otherwise never get a replay
             # window - the follow fetch above only runs while the playhead moves, and the browse
             # fetch only on pan/zoom. One-shot fetch just those modules for the current view.
-            pending = [m for m in self.modules if m in self.buffers and m not in self.replay_buffers]
+            pending = [m for m in self.modules if m in self._channels_ready and m not in self.replay_buffers]
             if pending:
                 view_range = None if following else self._current_view_range_s()
                 if view_range is not None:
@@ -826,11 +843,6 @@ class TelemetryPlotter(QWidget):
                 self._fetch_replay_windows(pending, anchor_ts_ns, half_span_ns, now_ns)
                 replay_pending_drawn = True
                 updated = True
-
-        # 1. Handle Auto-Scroll (Moves the camera)
-
-        # 2. Main Plot Update (Viewport clipped, high frequency)
-        # We call this if data arrived OR if the view moved (Auto-scroll/Manual)
 
         # No setUpdatesEnabled(False/True) around this: Qt doesn't paint before it returns anyway,
         # and turning updates back on repainted the whole view, overview included, every tick.
@@ -863,9 +875,9 @@ class TelemetryPlotter(QWidget):
             if following:
                 should_redraw = force or playhead_active or replay_pending_drawn
             elif not in_replay and (not self.is_auto_scroll or self.follow_mode == PLOT_FOLLOW_STEP):
-                # A still view (a step follow, or none) has no scroll to bring new rows in, and the
-                # buffers' dirty flags are cleared every tick: draw them on the tick they arrive.
-                # _update_plots skips the series with nothing new in view.
+                # A still view (a step follow, or none) has no scroll to bring new rows in: draw
+                # them on the tick they arrive. _update_plots skips the series with nothing new in
+                # view.
                 should_redraw = True
             else:
                 should_redraw = force or replay_pending_drawn or time_since_data >= self.data_update_interval_ns
@@ -873,7 +885,7 @@ class TelemetryPlotter(QWidget):
                 self._update_plots()
                 self._last_data_update_ns = now_ns
 
-            # 3. Overview Update (Full buffer, low frequency)
+            # The overview covers the whole ring, at a low rate
             if self.show_overview:
                 time_since_ov = now_ns - self._last_overview_update_ns
 
@@ -883,24 +895,21 @@ class TelemetryPlotter(QWidget):
                 main_is_slower = self._update_interval_ns >= self._overview_update_interval_ns
 
                 if force or is_ov_due or main_is_slower:
-                    has_new_data = any(
-                        buf.is_dirty_overview for buf in (*self.buffers.values(), *self.replay_buffers.values())
+                    has_new_data = any(buf.is_dirty_overview for buf in self.replay_buffers.values()) or any(
+                        history.version != self._ov_drawn_versions.get(module)
+                        for module, history in self.histories.items()
                     )
                     # Only draw if there's actually something new to show
                     if force or has_new_data or self.is_auto_scroll:
                         self._update_overview()
                         self._last_overview_update_ns = now_ns
 
-                    for buf in self.buffers.values():
-                        buf.is_dirty_overview = False
                     for buf in self.replay_buffers.values():
                         buf.is_dirty_overview = False
         finally:
             self._apply_view_transforms()
 
-        # 4. Final Cleanup: Clear dirty flags only after both consumers had their turn
-        for buf in self.buffers.values():
-            buf.is_dirty = False
+        # Cleared only after both consumers had their turn
         for buf in self.replay_buffers.values():
             buf.is_dirty = False
 
@@ -978,8 +987,9 @@ class TelemetryPlotter(QWidget):
         changed elsewhere: Claude, another window, Reload)."""
         self._applying_view = True
         try:
-            # Series rediscover their channels and refetch their history (log_seq is SEQ_NONE).
-            self.buffers = {}
+            # Series are made again from each module's channel count; the shared rings keep their
+            # history, so the plot shows it at once.
+            self._channels_ready.clear()
             self.replay_buffers = {}
             self._restore_setup(setup)
 
@@ -1328,15 +1338,15 @@ class TelemetryPlotter(QWidget):
         # Format: { plot_object: [current_min, current_max, has_data_flag] }
         frame_bounds = {}
 
+        in_replay = self._in_replay()
+
         self.graph_view.blockSignals(True)
         try:
             for module in self.modules:
-                buf = self._active_buffer(module)
-                if not buf or buf.size == 0:
+                source = self._render_source(module, in_replay)
+                if source is None:
                     continue
-
-                bundle = buf.bundle()
-                buf_newest_ts = buf.x_data[buf.head - 1] if buf.size > 0 else 0
+                buf, lock, floor_ns, version = source
 
                 for s in series_list:
                     if s.module != module or not s.visible:
@@ -1345,27 +1355,34 @@ class TelemetryPlotter(QWidget):
                     view_moved = s._last_t_min != t_min or s._last_t_max != t_max or s._last_bins != num_bins
                     # Not following, new rows show only if the last drawn ones ended inside the view
                     data_visible = self.is_auto_scroll or s._last_drawn_newest < t_max
+                    is_dirty = buf.is_dirty if version is None else s._drawn_version != version
 
-                    # 1. Update data and cache the bounds ONLY if moved or dirty
-                    if view_moved or (buf.is_dirty and data_visible):
+                    # Redraw and cache the bounds only if the view moved or new data arrived
+                    if view_moved or (is_dirty and data_visible):
                         s.buf_idx = 1 - s.buf_idx
 
-                        n, y_min, y_max = nb_slice_and_downsample(
-                            bundle,
-                            s.index,
-                            s.main_x[s.buf_idx],
-                            s.main_y[s.buf_idx],
-                            t_min,
-                            t_max,
-                            num_bins,
-                            PLOT_INTERPOLATION_MODE_DISCRETE if s.is_discrete else PLOT_INTERPOLATION_MODE_LINEAR,
-                        )
+                        # The worker folds into the shared ring under this lock: held for the
+                        # kernel only, never for setData.
+                        with lock:
+                            bundle = buf.bundle(floor_ns) if floor_ns else buf.bundle()
+                            buf_newest_ts = buf.x_data[buf.head - 1] if buf.size > 0 else 0
+                            drawn_version = -1 if version is None else buf.version
+                            n, y_min, y_max = nb_slice_and_downsample(
+                                bundle,
+                                s.index,
+                                s.main_x[s.buf_idx],
+                                s.main_y[s.buf_idx],
+                                t_min,
+                                t_max,
+                                num_bins,
+                                PLOT_INTERPOLATION_MODE_DISCRETE if s.is_discrete else PLOT_INTERPOLATION_MODE_LINEAR,
+                            )
                         s.curve.setData(s.main_x[s.buf_idx][:n], s.main_y[s.buf_idx][:n])
 
                         s._last_t_min, s._last_t_max, s._last_bins = t_min, t_max, num_bins
                         s._last_drawn_newest = buf_newest_ts
+                        s._drawn_version = drawn_version
 
-                        # CACHE THE LIMITS FOR THIS SERIES
                         if n > 0:
                             s._last_y_min = y_min
                             s._last_y_max = y_max
@@ -1373,8 +1390,7 @@ class TelemetryPlotter(QWidget):
                             s._last_y_min = None
                             s._last_y_max = None
 
-                    # 2. AGGREGATION: ALWAYS contribute cached bounds to the frame,
-                    # even if the series didn't physically update this frame.
+                    # Cached bounds count for the frame even when the series wasn't redrawn now
                     if getattr(s, "_last_y_min", None) is not None:
                         if s.plot_item not in frame_bounds:
                             frame_bounds[s.plot_item] = [s._last_y_min, s._last_y_max, True]
@@ -1385,7 +1401,6 @@ class TelemetryPlotter(QWidget):
                             if s._last_y_max > b[1]:
                                 b[1] = s._last_y_max
 
-            # 3. Apply Hysteresis
             for p_item, (y_min, y_max, _) in frame_bounds.items():
                 self._apply_hysteresis_to_plot(p_item, y_min, y_max)
 
@@ -1410,36 +1425,38 @@ class TelemetryPlotter(QWidget):
         x_first = float("inf")
         x_last = float("-inf")
         has_data = False
+        in_replay = self._in_replay()
+        # Read before the draws: a fold landing during them only causes one more redraw
+        for module, history in self.histories.items():
+            self._ov_drawn_versions[module] = history.version
 
         for module in self.modules:
-            buf = self._active_buffer(module)
-            # We only skip the DRAW if not dirty, but we still need
-            # the range if we're going to scale correctly.
-            if not buf or buf.size == 0:
+            source = self._render_source(module, in_replay)
+            if source is None:
                 continue
-
-            # buf.bundle().data_start already encodes each buffer type's own wraparound rule
-            # correctly (ModuleBuffer's ring head vs. ReplayWindowBuffer's always-0) - reusing
-            # it here instead of recomputing inline avoids baking in a ring-specific assumption.
-            data_start = buf.bundle().data_start
+            buf, lock, floor_ns, _version = source
 
             for s in series_list:
                 if s.module != module or not s.overview_curve or not s.visible:
                     continue
 
-                # Capture the n, y_min, y_max from Numba
-                n_ov, y_min, y_max = nb_downsample_inplace(
-                    buf.x_data,
-                    buf.x_data_int64,
-                    buf.y_data,
-                    s.index,
-                    data_start,
-                    buf.size,
-                    s.ov_x[s.buf_idx],
-                    s.ov_y[s.buf_idx],
-                    ov_bins,
-                    PLOT_INTERPOLATION_MODE_DISCRETE if s.is_discrete else PLOT_INTERPOLATION_MODE_LINEAR,
-                )
+                # bundle() encodes each buffer's own wraparound rule (the ring's head vs. a
+                # REPLAY window's 0) and the Clear floor; held for the kernel only, like
+                # _update_plots.
+                with lock:
+                    bundle = buf.bundle(floor_ns) if floor_ns else buf.bundle()
+                    n_ov, y_min, y_max = nb_downsample_inplace(
+                        bundle.x_data,
+                        bundle.x_data_int64,
+                        bundle.y_data,
+                        s.index,
+                        bundle.data_start,
+                        bundle.data_size,
+                        s.ov_x[s.buf_idx],
+                        s.ov_y[s.buf_idx],
+                        ov_bins,
+                        PLOT_INTERPOLATION_MODE_DISCRETE if s.is_discrete else PLOT_INTERPOLATION_MODE_LINEAR,
+                    )
 
                 if n_ov > 0:
                     ov_x = s.ov_x[s.buf_idx]
@@ -1532,29 +1549,23 @@ class TelemetryPlotter(QWidget):
         self._apply_view_range(now_sec - self.view_duration, now_sec)
 
     def clear(self):
-        # Reset every buffer to the absolute latest sequence in the pool - only newer rows show.
-        log_pool = self.gui_context.registry.central.log_pool
-        self._reset_buffers(log_pool.latest_sequence())
+        """Only rows newer than the ones shown now are drawn. The ring is shared with other plots
+        of the module, so the plot keeps a time floor per module instead of emptying it."""
+        now_ns = self.gui_context.registry.now_ns()
+        for module, history in self.histories.items():
+            newest_ns = 0
+            if self._live_history(module) is not None:
+                with history.lock:
+                    newest_ns = history.newest_ns()
+            # Nothing drawn yet: rows already in the pool but not yet in the ring stay hidden too
+            self._clear_floor_ns[module] = newest_ns + 1 if newest_ns else now_ns
+        self._reset_view_data()
 
-    def _reset_buffers(self, floor_seq: int):
-        """Empties every live and REPLAY buffer, with `floor_seq` as the new forward-fetch
-        watermark: the pool's latest sequence for a Clear (only newer rows show), SEQ_NONE after
-        a session rotation (refetch everything the new session already has)."""
-        # 1. Synchronize the plotter's global pointer
-        self.log_seq = floor_seq
-        self.latest_seq = floor_seq
-
-        # 2. Reset all individual module buffers to this new watermark
-        for buf in self.buffers.values():
-            buf.last_seq = floor_seq
-            buf.head = 0
-            buf.size = 0
-            buf.ptr = 0
-            buf.is_dirty = True  # Force a redraw of the empty state
-
-        # 2b. Also reset any REPLAY scrub windows - otherwise, while clock.mode is REPLAY,
-        # _active_buffer() would keep serving the untouched ReplayWindowBuffer and a Clear click
-        # would appear to do nothing.
+    def _reset_view_data(self):
+        """Forgets what the plot drew and empties its REPLAY windows: after a Clear, a session
+        rotation or a new setup."""
+        # Without this, while clock.mode is REPLAY, _active_buffer() would keep serving the
+        # untouched ReplayWindowBuffer and a Clear click would appear to do nothing.
         for replay_buf in self.replay_buffers.values():
             replay_buf.size = 0
             replay_buf.is_dirty = True  # Force a redraw of the empty state
@@ -1562,16 +1573,16 @@ class TelemetryPlotter(QWidget):
         self._last_followed_ts_ns = None  # force the next follow tick to re-fetch, not skip
         self._replay_prev_fetch_ns = 0  # ...and don't let the follow-fetch throttle swallow it
 
-        # 3. Clear visual curves
         for series in self.series_list:
+            series._drawn_version = -1
             if series.curve:
                 series.curve.setData([], [])
             if series.overview_curve:
                 series.overview_curve.setData([], [])
+        self._ov_drawn_versions.clear()
 
         self.plot_range_states.clear()
 
-        # 4. Refresh both components
         self._update_plots()
         self._update_overview()
 
@@ -1589,6 +1600,7 @@ class TelemetryPlotter(QWidget):
                 self._view_save_timer.stop()
                 self._flush_view_save()
             self.node.deregister()
+        self._release_histories()
         self.gui_context.deregister_log_target(self)
         self.gui_context.remove_updatable(self)
         super().closeEvent(event)
@@ -1810,13 +1822,17 @@ class TelemetryPlotter(QWidget):
             self._is_system_updating = False
 
     def _get_latest_timestamp(self) -> float:
-        """Finds the most recent timestamp across all active module buffers."""
+        """Finds the most recent timestamp across the modules' shared rings (seconds)."""
         latest = 0.0
-        for buf in self.buffers.values():
-            if buf.size > 0:
-                ts = buf.x_data[buf.head - 1]
-                if ts > latest:
-                    latest = ts
+        for module in self.histories:
+            history = self._live_history(module)
+            if history is None:
+                continue
+            with history.lock:
+                newest_ns = history.newest_ns()
+                ts = float(history.x_data[history.head - 1]) if newest_ns else 0.0
+            if newest_ns >= self._clear_floor_ns.get(module, 0) and ts > latest:
+                latest = ts
         return latest
 
     def dragEnterEvent(self, event):
@@ -1899,9 +1915,10 @@ class TelemetryPlotter(QWidget):
         updated = False
 
         for module in modules:
-            live_buf = self.buffers.get(module)
-            if live_buf is None:
-                continue  # not yet discovered on the live edge - nothing to fetch/plot
+            history = self.histories.get(module)
+            if history is None or module not in self._channels_ready:
+                continue  # channel count not found yet - nothing to fetch/plot
+            num_channels = history.num_channels
             if len(self.series_list) > 0 and not any(s.visible for s in self.series_list if s.module == module):
                 continue
 
@@ -1911,7 +1928,7 @@ class TelemetryPlotter(QWidget):
                     # +2: room for fetch_telemetry_window's plus_one edge samples, on top of
                     # the before_cap+after_cap budget - see plus_one's docstring for why.
                     capacity=self.REPLAY_FETCH_CAP * 2 + 2,
-                    num_channels=live_buf.num_channels,
+                    num_channels=num_channels,
                 )
                 self.replay_buffers[module] = replay_buf
 
@@ -1923,7 +1940,7 @@ class TelemetryPlotter(QWidget):
                 array_pool,
                 log_pool,
                 module.id,
-                num_channels=live_buf.num_channels,
+                num_channels=num_channels,
                 temp_floats=replay_buf.temp_floats,
                 anchor_ts_ns=anchor_ts_ns,
                 before_span_ns=half_span_ns,
@@ -2076,8 +2093,10 @@ class TelemetryPlotter(QWidget):
         helper.report_substep(1, steps)
 
         for warmup_channels in range(warmup_channels_total):
-            temp_floats = allocate_telemetry_workspace(warmup_channels)
-            module_buffer = ModuleBuffer(max_points=1024, num_channels=warmup_channels)
+            # The store's ring and fetch arguments, as its worker passes them
+            history = ModuleHistory(helper.floats_mod.id, max_points=1024, generation=0)
+            history.allocate(warmup_channels)
+            temp_floats = history.temp_floats
 
             start_seq = dtypes.SEQ_TYPE(start_seq)
 
@@ -2091,8 +2110,10 @@ class TelemetryPlotter(QWidget):
                     warmup_channels,
                     temp_floats,
                     warmup_max_points,
+                    history.effective_mask,
                 ) as batch:
-                    module_buffer.update(batch)
+                    with history.lock:
+                        history.fold(batch)
 
                 helper.report_substep(2 + 3 * warmup_channels, steps)
                 # Trigger: playback-scrub window extraction (nb_extract_telemetry_segment_window_
@@ -2118,7 +2139,7 @@ class TelemetryPlotter(QWidget):
                     pass
 
             helper.report_substep(3 + 3 * warmup_channels, steps)
-            buf_bundle = module_buffer.bundle()
+            buf_bundle = history.bundle()
 
             t_now = helper.time_ns() / 1e9
             t_min, t_max = t_now - 60, t_now
@@ -2142,12 +2163,12 @@ class TelemetryPlotter(QWidget):
             )
 
             _ = nb_downsample_inplace(
-                x_plot=module_buffer.x_data,
-                x_ts=module_buffer.x_data_int64,
-                y_2d=module_buffer.y_data,
+                x_plot=buf_bundle.x_data,
+                x_ts=buf_bundle.x_data_int64,
+                y_2d=buf_bundle.y_data,
                 col_idx=0,
-                start_idx=0,
-                count=module_buffer.size,
+                start_idx=buf_bundle.data_start,
+                count=buf_bundle.data_size,
                 out_x=out_x,
                 out_y=out_y,
                 num_bins=num_bins,

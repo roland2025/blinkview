@@ -30,6 +30,13 @@ def _push_samples(registry, module, device, count=20, spacing_ns=100_000_000):
         log_pool.batch_append(src)
 
 
+def _fill(plotter):
+    """The plot takes hold of its modules, then one pass of the history store's worker reads
+    them (the registry isn't started here, so its periodic worker doesn't run)."""
+    plotter._sync_histories()
+    plotter.gui_context.registry.telemetry_history.poll()
+
+
 @pytest.fixture
 def plotter(qapp, qtbot, registry):
     gui_context = make_real_gui_context(registry)
@@ -43,6 +50,7 @@ def plotter(qapp, qtbot, registry):
     w.resize(800, 600)
     w.module = module
     w.device = device
+    _fill(w)
     yield w
 
 
@@ -471,10 +479,9 @@ class TestAutoscroll:
 
 
 class TestFollowOff:
-    """Not following, the view holds still. Rows that land in it are fetched and drawn on the
-    tick they arrive, at the plot's rate. Rows past its right edge, which nobody sees, are
-    fetched at 2 Hz. Before, every row waited for both: fetches at 2 Hz and redraws at 4 Hz, and
-    a fetch on a tick without a redraw was not drawn at all."""
+    """Not following, the view holds still. Rows that land in it are drawn on the tick after
+    the store's worker folded them in, at the plot's rate. Rows past its right edge, which
+    nobody sees, cause no redraw."""
 
     @pytest.fixture
     def still(self, qtbot, plotter, registry):
@@ -500,6 +507,7 @@ class TestFollowOff:
 
     @staticmethod
     def _tick(plotter):
+        _fill(plotter)
         plotter._last_update_ns = 0  # past the frame-rate gate, without force
         plotter.apply_updates()
 
@@ -515,17 +523,18 @@ class TestFollowOff:
             self._tick(plotter)
             assert self._drawn_newest_y(plotter) == 100.0 + k
 
-    def test_rows_past_the_view_wait_for_the_slow_fetch(self, still, registry):
+    def test_rows_past_the_view_are_not_redrawn(self, still, registry):
         plotter, newest_ns = still
-        buf = plotter.buffers[plotter.module]
+        series = plotter.series_list[0]
         self._push_at(plotter, registry, newest_ns + 6_000_000_000, 1.0)
-        self._tick(plotter)  # the newest row now lies past the view
-        seq = buf.last_seq
+        self._tick(plotter)  # the newest drawn row now lies past the view
+        drawn = series._drawn_version
 
         self._push_at(plotter, registry, newest_ns + 7_000_000_000, 2.0)
         self._tick(plotter)
 
-        assert buf.last_seq == seq
+        assert plotter.histories[plotter.module].version > drawn
+        assert series._drawn_version == drawn
 
 
 class TestAxisVisibility:
@@ -751,6 +760,7 @@ class TestDragAndDrop:
         assert drop.isAccepted()
         assert module in plotter.modules
 
+        _fill(plotter)
         plotter.apply_updates(force=True)
         assert any(s.module == module for s in plotter.series_list)
 
@@ -800,18 +810,28 @@ class TestApplyHysteresisToPlot:
 
 
 class TestClearLiveMode:
-    def test_clear_resets_buffers_and_curves(self, plotter):
+    def test_clear_empties_the_curves_and_shows_only_newer_rows(self, plotter, registry):
         plotter.apply_updates(force=True)
-        buf = plotter.buffers[plotter.module]
-        assert buf.size > 0
+        history = plotter.histories[plotter.module]
+        assert history.size > 0
+        newest_s = plotter._get_latest_timestamp()
+        plotter.set_autoscroll(False)
+        plotter.series_list[0].plot_item.setXRange(newest_s - 5.0, newest_s + 5.0, padding=0)
 
         plotter.clear()
 
-        assert buf.size == 0
-        assert buf.is_dirty is True
+        # The ring is shared with other plots of the module: Clear hides its rows, keeps them
+        assert history.size > 0
         for s in plotter.series_list:
             if s.curve:
                 assert s.curve.xData is None or len(s.curve.xData) == 0
+
+        TestFollowOff._push_at(plotter, registry, int((newest_s + 1.0) * 1e9), 42.0)
+        _fill(plotter)
+        plotter.apply_updates(force=True)
+
+        _, y = plotter.series_list[0].curve.getData()
+        assert y is not None and set(y.tolist()) == {42.0}
 
 
 class TestOnRegionChanged:
@@ -837,14 +857,13 @@ class TestOnRegionChanged:
 class TestInitModuleChannelsDropsStaleSeries:
     def test_stale_series_referencing_removed_channels_are_dropped(self, plotter):
         plotter.apply_updates(force=True)
-        buf = plotter.buffers[plotter.module]
-        num_channels = buf.num_channels
+        num_channels = plotter.histories[plotter.module].num_channels
 
         # Simulate a persisted series referencing a channel index that no longer exists.
         plotter.series_list.append(
             SeriesContainer(module=plotter.module, index=num_channels + 5, name="stale", color="#123456")
         )
 
-        plotter._init_module_channels(plotter.module, num_channels, buf.last_seq)
+        plotter._init_module_channels(plotter.module, num_channels)
 
         assert all(s.index < num_channels for s in plotter.series_list if s.module == plotter.module)

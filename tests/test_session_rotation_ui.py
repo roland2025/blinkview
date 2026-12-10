@@ -339,16 +339,22 @@ def test_plotter_live_ring_holds_only_the_new_session(qtbot, gui_context, regist
     qtbot.addWidget(w)
     w.resize(800, 600)
     w.modules = [module]
-    for _ in range(3):
-        w.apply_updates(force=True)
-    assert w.buffers[module].size == 3
+    store = registry.telemetry_history
+    w.apply_updates(force=True)
+    store.poll()  # the worker's pass; the registry isn't started here
+    w.apply_updates(force=True)
+    assert w._active_buffer(module).size == 3
 
     registry.rotate_session()
     _push(registry, ["7.0", "8.0"], module_name="floats")
-    for _ in range(3):
-        w.apply_updates(force=True)
+    w.apply_updates(force=True)
+    # Until the worker has reset it, the old session's ring isn't drawn
+    assert w._active_buffer(module) is None
 
-    buf = w.buffers[module]
+    store.poll()
+    w.apply_updates(force=True)
+
+    buf = w._active_buffer(module)
     bundle = buf.bundle()
     values = bundle.y_data[bundle.data_start : bundle.data_start + bundle.data_size, 0].tolist()
     assert sorted(values) == [7.0, 8.0]

@@ -55,16 +55,28 @@ def plotter(qapp, qtbot, registry):
     w.modules = [module]
     w.resize(800, 600)
     w.module = module  # stash for tests
+    _fill(w)
     yield w
 
 
-def test_live_fetch_discovers_and_populates_the_module_buffer(plotter):
+def _fill(plotter):
+    """The plot takes hold of its modules, then one pass of the history store's worker reads
+    them (the registry isn't started here, so its periodic worker doesn't run)."""
+    plotter._sync_histories()
+    plotter.gui_context.registry.telemetry_history.poll()
+
+
+def test_live_data_comes_from_the_shared_history_store(plotter):
     for _ in range(3):
         plotter.apply_updates(force=True)
 
-    buf = plotter.buffers.get(plotter.module)
-    assert buf is not None
-    assert buf.size > 0
+    history = plotter._active_buffer(plotter.module)
+    store = plotter.gui_context.registry.telemetry_history
+    shared = store.acquire(plotter.module.id)
+    store.release(shared)
+    assert history is shared
+    assert history.size > 0
+    assert any(s.module == plotter.module for s in plotter.series_list)
 
 
 def test_background_tab_skips_the_regular_tick_and_catches_up_when_shown(plotter, qtbot):
@@ -80,11 +92,14 @@ def test_background_tab_skips_the_regular_tick_and_catches_up_when_shown(plotter
     for _ in range(3):
         plotter._last_update_ns = 0  # past the throttle gate, so only visibility can skip
         plotter.apply_updates()
-    assert plotter.module not in plotter.buffers
+    assert not plotter.series_list
+    # Hidden, the plot still holds its module: the store keeps feeding it
+    assert plotter.module in plotter.histories
 
     tabs.setCurrentWidget(plotter)
-    buf = plotter.buffers.get(plotter.module)
-    assert buf is not None and buf.size > 0
+    assert any(s.module == plotter.module for s in plotter.series_list)
+    _, y = plotter.series_list[0].curve.getData()
+    assert y is not None and len(y) > 0
 
     # The fixture's qtbot teardown owns the plotter; the tab widget would delete it first
     tabs.removeTab(tabs.indexOf(plotter))
@@ -94,13 +109,13 @@ def test_background_tab_skips_the_regular_tick_and_catches_up_when_shown(plotter
 def test_forced_update_runs_while_hidden(plotter):
     assert not plotter.isVisible()
     plotter.apply_updates(force=True)
-    assert plotter.module in plotter.buffers
+    assert plotter.module in plotter._channels_ready
 
 
 def test_replay_follow_populates_a_separate_replay_buffer_without_touching_the_live_ring(plotter):
     for _ in range(3):
         plotter.apply_updates(force=True)
-    live_buf = plotter.buffers.get(plotter.module)
+    live_buf = plotter.histories[plotter.module]
     live_size_before = live_buf.size
 
     clock = plotter.gui_context.registry.playback_clock
@@ -438,6 +453,7 @@ def test_module_dropped_during_stationary_replay_gets_replay_data(plotter, brows
     for _ in range(2):
         plotter._last_update_ns = 0  # let each tick past the throttle gate, clock untouched
         plotter.apply_updates(force=False)
+        _fill(plotter)
 
     assert any(s.module == module for s in plotter.series_list)
     replay_buf = plotter._active_buffer(module)

@@ -10,7 +10,6 @@ from typing import TYPE_CHECKING
 import numpy as np
 
 from blinkview.core import dtypes
-from blinkview.core.dtypes import SEQ_NONE
 from blinkview.core.types.telemetry import TelemetryBufferBundle
 
 if TYPE_CHECKING:
@@ -20,91 +19,17 @@ if TYPE_CHECKING:
 
 
 @dataclass
-class ModuleBuffer:
-    """Holds the rolling buffers for a specific module."""
-
-    max_points: int
-    num_channels: int
-    last_seq: dtypes.SEQ_TYPE = SEQ_NONE
-
-    # Arrays initialized internally
-    x_data: np.ndarray = field(init=False)
-    x_data_int64: np.ndarray = field(init=False)
-    y_data: np.ndarray = field(init=False)
-    temp_floats: np.ndarray = field(init=False)
-
-    # State tracking
-    head: int = 0
-    size: int = 0
-    ptr: int = 0
-    is_dirty: bool = False
-    is_dirty_overview: bool = False
-    last_fetch_ns: int = 0
-
-    def __post_init__(self):
-        total_capacity = self.max_points * 2
-
-        from blinkview.core import dtypes
-
-        self.x_data = np.zeros(total_capacity, dtype=dtypes.PLOT_TS_TYPE)
-        self.x_data_int64 = np.zeros(total_capacity, dtype=dtypes.TS_TYPE)
-
-        self.y_data = np.zeros((total_capacity, self.num_channels), order="F", dtype=dtypes.PLOT_VAL_TYPE)
-
-        from blinkview.core.numpy_log import allocate_telemetry_workspace
-
-        self.temp_floats = allocate_telemetry_workspace(self.num_channels)
-
-    def update(self, batch: "TelemetryBatch") -> bool:
-        """Entry point that updates state using the JITed logic."""
-        if batch.times.size == 0:
-            return False
-
-        from blinkview.ops.telemetry import nb_fast_insert_mirrored_buffer
-
-        new_head, new_size = nb_fast_insert_mirrored_buffer(
-            self.x_data,
-            self.x_data_int64,
-            self.y_data,
-            self.head,
-            self.size,
-            batch,
-            self.max_points,
-        )
-
-        self.head = new_head
-        self.size = new_size
-        self.is_dirty = True
-        self.is_dirty_overview = True
-        return True
-
-    def bundle(self) -> TelemetryBufferBundle:
-        """Returns a lightweight bundle for Numba downsampling kernels."""
-        # In the mirrored buffer, if we haven't wrapped, start at 0.
-        # Once full, the start of the valid window is at 'head'.
-        start_idx = self.head if self.size >= self.max_points else 0
-
-        return TelemetryBufferBundle(
-            x_data=self.x_data,
-            x_data_int64=self.x_data_int64,
-            y_data=self.y_data,
-            data_start=start_idx,
-            data_size=self.size,
-        )
-
-
-@dataclass
 class ReplayWindowBuffer:
     """Holds a single playback-scrub window of telemetry for one module - populated by
     fetch_telemetry_window (core/numpy_log.py), re-centered on the global playback clock's
-    current_ts_ns, as opposed to ModuleBuffer's forward-accumulating ring keyed off a live-fetch
-    sequence watermark.
+    current_ts_ns, as opposed to the shared LIVE ring (core/telemetry_history.py's ModuleHistory)
+    that the history store's worker appends to.
 
     Deliberately NOT a ring buffer: REPLAY re-centers rather than appends, so there's no
     wraparound/head/watermark bookkeeping to maintain - each update() call is a flat overwrite
     of however many samples fetch_telemetry_window actually returned that tick.
 
-    Exposes the exact same .bundle() -> TelemetryBufferBundle contract as ModuleBuffer, so
+    Exposes the same .bundle() -> TelemetryBufferBundle contract as ModuleHistory, so
     TelemetryPlotter._update_plots/_update_overview/nb_slice_and_downsample need no changes to
     consume either buffer type interchangeably.
     """
@@ -174,7 +99,7 @@ class ReplayWindowBuffer:
 
     @property
     def head(self) -> int:
-        """Matches ModuleBuffer.head's meaning (index right after the newest valid sample) for
+        """Matches ModuleHistory.head's meaning (index right after the newest valid sample) for
         code in plotter.py that reads either buffer type interchangeably via
         TelemetryPlotter._active_buffer - a flat, non-wrapping buffer's "newest" index is simply
         its size."""

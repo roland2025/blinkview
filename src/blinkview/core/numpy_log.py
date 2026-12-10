@@ -930,7 +930,7 @@ class CircularLogPool:
 def allocate_telemetry_workspace(num_channels: int) -> np.ndarray:
     """
     Allocates a persistent scratchpad for the telemetry extractor.
-    This should be stored in the ModuleBuffer to avoid mid-loop allocations.
+    This should be stored in the ModuleHistory to avoid mid-loop allocations.
     """
     return np.empty(num_channels, dtype=dtypes.PLOT_VAL_TYPE)
 
@@ -1050,7 +1050,7 @@ def fetch_telemetry_window(
     """Playback-scrub counterpart to fetch_telemetry_arrays: extracts a bounded time window of
     telemetry samples for one module around anchor_ts_ns, independent of any forward-fetch
     sequence watermark. Used to populate a ReplayWindowBuffer (core/buffers.py) while following
-    registry.playback_clock, rather than a ModuleBuffer ring's forward-only accumulation.
+    registry.playback_clock, rather than a ModuleHistory ring's forward-only accumulation.
 
     before_span_ns/after_span_ns bound the ts range considered on each side of the anchor;
     before_cap/after_cap additionally cap the sample count per side - kept small while actively
@@ -1075,7 +1075,7 @@ def fetch_telemetry_window(
 
     The returned TelemetryBatch's `watermark` field is meaningless here (no forward-fetch
     watermark concept applies to an arbitrary-time-anchored window) and is always SEQ_NONE -
-    ReplayWindowBuffer.update() does not read it, unlike ModuleBuffer.update()'s use of
+    ReplayWindowBuffer.update() does not read it, unlike the history store worker's use of
     fetch_telemetry_arrays' watermark.
     """
     if effective_mask is None:
