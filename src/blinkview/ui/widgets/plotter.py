@@ -4,6 +4,7 @@
 #
 # Copyright (c) 2026 Roland Uuesoo
 
+import math
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, List, Optional
 
@@ -80,6 +81,10 @@ _PYQTGRAPH_MAX_HZ = 60
 # A bound plot writes its setup this long after the last change, so a drop of several modules
 # or a quick run through the duration combo is one write.
 VIEW_SAVE_DELAY_MS = 300
+
+# Room, as a share of its span, the overview's x range leaves right of the newest data when it
+# refits: with a 10 min buffer it refits every ~6 s instead of every redraw (_fit_overview_x).
+OVERVIEW_X_MARGIN = 0.01
 
 
 def _freq_items(renderer: str) -> list:
@@ -260,6 +265,8 @@ class TelemetryPlotter(QWidget):
         self.plot_range_states = {}
 
         self.overview_plot: Optional["pg.PlotItem"] = None
+        # (first, last) x of what the overview curves drew, for _fit_overview_x
+        self._overview_data_x: Optional[tuple] = None
         self.region: Optional["pg.LinearRegionItem"] = None
         self.is_auto_scroll = True  # Keep window on the "last 10 mins"
         self._is_system_updating = False
@@ -1261,6 +1268,7 @@ class TelemetryPlotter(QWidget):
             )
             self.overview_plot.setMaximumHeight(200)
             self.overview_plot.enableAutoRange(axis="y", enable=False)
+            self._overview_data_x = None
             self.overview_plot.getAxis("left").setWidth(LEFT_AXIS_WIDTH)
 
             # Setup Region/Slider
@@ -1387,11 +1395,46 @@ class TelemetryPlotter(QWidget):
         wiki:plans/implot-plotter.md)."""
         if self._canvas is not None:
             return
+        self._fit_overview_x()
         items = {s.plot_item for s in self.series_list if s.plot_item is not None}
         if self.overview_plot is not None:
             items.add(self.overview_plot)
         for item in items:
             item.getViewBox().prepareForPaint()
+
+    def _fit_overview_x(self):
+        """Keeps the overview's x range until the data, the region or the playhead reaches its
+        edge, then refits it with OVERVIEW_X_MARGIN to spare on the right, where data arrives. Auto-ranged, it moved with every
+        new sample, and each move rebuilt its date axis labels: ~1 ms a redraw, a fifth of a
+        1 Hz plot's cost (wiki:findings/blinkview/py-pyqtgraph-plot-paints-are-now-dominated-by-the-two-dateaxisi.md).
+        It also refits once it is a third wider than a refit would make it, as after a session
+        rotation."""
+        plot = self.overview_plot
+        if plot is None or self._overview_data_x is None:
+            return
+        lo, hi = self._overview_data_x
+        if self.region is not None:
+            region_lo, region_hi = self.region.getRegion()
+            lo, hi = min(lo, region_lo), max(hi, region_hi)
+        line = self._overview_playhead_line
+        if line is not None and line.isVisible():
+            x = line.value()
+            lo, hi = min(lo, x), max(hi, x)
+        if not (math.isfinite(lo) and math.isfinite(hi)):
+            return
+
+        vb = plot.getViewBox()
+        (view_lo, view_hi), _ = vb.viewRange()
+        span = hi - lo
+        margin = span * OVERVIEW_X_MARGIN if span > 0 else 1.0
+        if (
+            not vb.state["autoRange"][0]
+            and view_lo <= lo
+            and hi <= view_hi
+            and 0.75 * (view_hi - view_lo) <= span + margin
+        ):
+            return
+        vb.setXRange(lo, hi + margin, padding=0)
 
     def _update_plots(self):
         if self._canvas is not None:
@@ -1497,6 +1540,8 @@ class TelemetryPlotter(QWidget):
         # Aggregator for the overview's Y-axis
         ov_min = float("inf")
         ov_max = float("-inf")
+        x_first = float("inf")
+        x_last = float("-inf")
         has_data = False
 
         for module in self.modules:
@@ -1530,18 +1575,22 @@ class TelemetryPlotter(QWidget):
                 )
 
                 if n_ov > 0:
-                    s.overview_curve.setData(s.ov_x[s.buf_idx][:n_ov], s.ov_y[s.buf_idx][:n_ov])
+                    ov_x = s.ov_x[s.buf_idx]
+                    s.overview_curve.setData(ov_x[:n_ov], s.ov_y[s.buf_idx][:n_ov])
 
                     # Aggregate bounds
                     if y_min < ov_min:
                         ov_min = y_min
                     if y_max > ov_max:
                         ov_max = y_max
+                    x_first = min(x_first, float(ov_x[0]))
+                    x_last = max(x_last, float(ov_x[n_ov - 1]))
                     has_data = True
 
         # 🚀 Apply hysteresis to the Overview Plot
         if has_data:
             self._apply_hysteresis_to_plot(self.overview_plot, ov_min, ov_max)
+            self._overview_data_x = (x_first, x_last)
 
         if self.region and self.series_list and self.series_list[0].plot_item:
             v_range = self.series_list[0].plot_item.viewRange()
@@ -2006,6 +2055,7 @@ class TelemetryPlotter(QWidget):
 
             # 4. ALWAYS update the plots to fill the new X-range with data
             self._update_plots()
+            self._apply_view_transforms()
 
         except Exception as e:
             print(f"Range change error: {e}")

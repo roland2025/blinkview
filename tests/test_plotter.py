@@ -214,6 +214,50 @@ class TestOnePaintPerTick:
         assert len(paints) == 1, paints
 
 
+class TestOverviewXRange:
+    """The overview keeps its x range until its content reaches an edge: each move rebuilt its
+    date axis labels, ~1 ms a redraw (_fit_overview_x)."""
+
+    @pytest.fixture
+    def fit(self, qtbot, plotter):
+        plotter.show()
+        qtbot.waitExposed(plotter)
+        plotter.apply_updates(force=True)
+        assert plotter.overview_plot is not None
+
+        def fit(data, region):
+            plotter._overview_data_x = data
+            plotter.region.blockSignals(True)
+            plotter.region.setRegion(region)
+            plotter.region.blockSignals(False)
+            plotter._fit_overview_x()
+            return tuple(plotter.overview_plot.getViewBox().viewRange()[0])
+
+        return fit
+
+    def test_content_inside_the_range_keeps_it(self, fit):
+        first = fit((100.0, 200.0), (150.0, 200.0))
+        assert first == pytest.approx((100.0, 201.0))
+
+        assert fit((100.0, 200.5), (150.5, 200.5)) == first
+
+    def test_content_past_the_edge_refits_with_a_margin_on_the_right(self, fit):
+        fit((100.0, 200.0), (150.0, 200.0))
+
+        assert fit((100.0, 202.0), (152.0, 202.0)) == pytest.approx((100.0, 203.02))
+
+    def test_the_region_counts_as_content(self, fit):
+        fit((100.0, 200.0), (150.0, 200.0))
+
+        assert fit((100.0, 200.0), (40.0, 100.0)) == pytest.approx((40.0, 201.6))
+
+    def test_content_that_shrank_refits(self, fit):
+        # A session rotation: the new session's data is a sliver at the right
+        fit((100.0, 200.0), (150.0, 200.0))
+
+        assert fit((190.0, 200.0), (195.0, 200.0)) == pytest.approx((190.0, 200.1))
+
+
 class TestToggleSeries:
     def test_toggle_series_hides_curve_and_overview_curve(self, plotter):
         plotter.apply_updates(force=True)
