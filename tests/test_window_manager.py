@@ -9,9 +9,15 @@ restore helpers and the WindowManager class that tracks floating (detached) tool
 save/restore across sessions."""
 
 import shiboken6
+from qtpy.QtCore import Qt
 from qtpy.QtWidgets import QWidget
 
-from blinkview.ui.utils.window_manager import WindowManager, get_window_geometry_data, restore_window_geometry_safe
+from blinkview.ui.utils import window_manager
+from blinkview.ui.utils.window_manager import (
+    WindowManager,
+    get_window_geometry_data,
+    restore_window_geometry_safe,
+)
 
 
 class FakeContent(QWidget):
@@ -302,3 +308,173 @@ class TestCloseAll:
         wm.close_all()  # must not raise
 
         assert wm._windows == {}
+
+
+class RecordingWindow(QWidget):
+    """Records the hide/show of a re-map, so it can be told apart from a plain raise."""
+
+    def __init__(self):
+        super().__init__()
+        self.calls = []
+
+    def hide(self):
+        self.calls.append("hide")
+        super().hide()
+
+    def show(self):
+        self.calls.append("show")
+        super().show()
+
+
+class PlainWindow:
+    """A non-Qt stand-in, as the UI-state tests use: raise_/activateWindow and nothing else."""
+
+    def __init__(self):
+        self.raised = False
+        self.activated = False
+
+    def raise_(self):
+        self.raised = True
+
+    def activateWindow(self):
+        self.activated = True
+
+
+class TestBringToFrontAll:
+    """bring_to_front_all(): the startup reveal, bottom-to-top. Where the window manager ignores
+    raise/activate requests (window_manager_may_refuse_requests()) each window is re-mapped, which
+    is what measurably lands it in front; see that function's docstring."""
+
+    def test_every_window_is_raised_and_activated(self, qapp, monkeypatch):
+        monkeypatch.setattr("blinkview.ui.utils.window_manager.window_manager_may_refuse_requests", lambda: False)
+        windows = [PlainWindow(), PlainWindow()]
+
+        window_manager.bring_to_front_all(windows)
+
+        assert all(w.raised and w.activated for w in windows)
+
+    def test_no_remap_where_requests_are_honored(self, qapp, qtbot, monkeypatch):
+        monkeypatch.setattr("blinkview.ui.utils.window_manager.window_manager_may_refuse_requests", lambda: False)
+        window = RecordingWindow()
+        qtbot.addWidget(window)
+        window.show()
+        window.calls.clear()
+
+        window_manager.bring_to_front_all([window])
+
+        assert window.calls == []
+        assert window.isVisible()
+
+    def test_each_window_is_remapped_in_order_main_window_last(self, qapp, qtbot, monkeypatch):
+        monkeypatch.setattr("blinkview.ui.utils.window_manager.window_manager_may_refuse_requests", lambda: True)
+        order = []
+        monkeypatch.setattr("blinkview.ui.utils.window_manager.remap_to_front", lambda w: order.append(w.windowTitle()))
+        floating, main = RecordingWindow(), RecordingWindow()
+        floating.setWindowTitle("floating")
+        main.setWindowTitle("main")
+        for window in (floating, main):
+            qtbot.addWidget(window)
+            window.show()
+
+        window_manager.bring_to_front_all([floating, main])
+
+        assert order == ["floating", "main"]
+
+    def test_the_last_window_gets_the_taskbar_alert(self, qapp, qtbot, monkeypatch):
+        monkeypatch.setattr("blinkview.ui.utils.window_manager.window_manager_may_refuse_requests", lambda: True)
+        alerted = []
+        monkeypatch.setattr(window_manager.QApplication, "alert", staticmethod(lambda w, *a: alerted.append(w)))
+        floating, main = RecordingWindow(), RecordingWindow()
+        for window in (floating, main):
+            qtbot.addWidget(window)
+            window.show()
+
+        window_manager.bring_to_front_all([floating, main])
+
+        assert alerted == [main]
+
+    def test_an_invisible_or_non_qt_window_is_not_remapped(self, qapp, qtbot, monkeypatch):
+        monkeypatch.setattr("blinkview.ui.utils.window_manager.window_manager_may_refuse_requests", lambda: True)
+        remapped = []
+        monkeypatch.setattr("blinkview.ui.utils.window_manager.remap_to_front", remapped.append)
+        hidden = RecordingWindow()
+        qtbot.addWidget(hidden)  # never shown
+        stand_in = PlainWindow()
+
+        window_manager.bring_to_front_all([hidden, stand_in])
+
+        assert remapped == []
+        assert stand_in.raised and stand_in.activated
+
+    def test_no_windows_at_all_is_a_no_op(self, qapp, monkeypatch):
+        monkeypatch.setattr("blinkview.ui.utils.window_manager.window_manager_may_refuse_requests", lambda: True)
+
+        window_manager.bring_to_front_all([])  # a start with neither floating nor main window
+
+
+class TestRemapToFront:
+    """remap_to_front(): hide + show, which gives the window manager a new native window to place,
+    and re-applies the geometry that new window starts without."""
+
+    def test_the_window_is_re_mapped_and_stays_visible(self, qapp, qtbot):
+        window = RecordingWindow()
+        qtbot.addWidget(window)
+        window.show()
+        window.calls.clear()
+
+        window_manager.remap_to_front(window)
+
+        assert window.calls == ["hide", "show"]
+        assert window.isVisible()
+
+    def test_the_last_saved_geometry_is_re_applied(self, qapp, qtbot):
+        window = QWidget()
+        qtbot.addWidget(window)
+        window.setGeometry(40, 50, 320, 240)
+        window.show()
+        saved = get_window_geometry_data(window)
+        window.setGeometry(400, 500, 100, 100)
+
+        window_manager.remap_to_front(window)
+
+        assert window.frameGeometry().x() == saved["frame_pos"][0]
+        assert window.frameGeometry().y() == saved["frame_pos"][1]
+        assert [window.width(), window.height()] == saved["client_size"]
+
+    def test_a_window_without_saved_geometry_is_just_re_mapped(self, qapp, qtbot):
+        window = QWidget()
+        qtbot.addWidget(window)
+        window.setGeometry(40, 50, 320, 240)
+        window.show()
+        assert not hasattr(window, "_last_saved_geo")
+
+        window_manager.remap_to_front(window)
+
+        assert window.isVisible()
+        assert [window.width(), window.height()] == [320, 240]
+
+
+class TestStartupSplashFlags:
+    """plans/startup-splash.md + window_manager.keep_above_while_starting(): the splash can only
+    be a Qt.SplashScreen where the window manager honors raise/activate requests."""
+
+    def test_where_requests_may_be_refused_it_is_a_normal_keep_above_window(self, qapp, monkeypatch):
+        monkeypatch.setattr("blinkview.ui.windows.startup_splash.keep_above_while_starting", lambda: True)
+        from blinkview.ui.windows.startup_splash import StartupSplash
+
+        flags = StartupSplash().windowFlags()
+
+        assert flags & Qt.WindowStaysOnTopHint
+        assert flags & Qt.FramelessWindowHint
+        # The window TYPE is what KWin layers by, and a splash type ignores the keep-above hint.
+        assert flags & Qt.WindowType_Mask == Qt.Window
+
+    def test_otherwise_it_stays_a_splash_screen_without_its_own_taskbar_button(self, qapp, monkeypatch):
+        monkeypatch.setattr("blinkview.ui.windows.startup_splash.keep_above_while_starting", lambda: False)
+        from blinkview.ui.windows.startup_splash import StartupSplash
+
+        flags = StartupSplash().windowFlags()
+
+        assert flags & Qt.WindowType_Mask == Qt.SplashScreen
+        assert flags & Qt.FramelessWindowHint
+        assert not flags & Qt.WindowStaysOnTopHint

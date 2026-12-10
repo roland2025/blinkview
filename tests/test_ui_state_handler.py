@@ -379,13 +379,14 @@ class TestLoadUiStateKeepHidden:
         assert restored.calls == [True]
         assert all(w.shown and w.opacity == 0.0 for w in restored.created)
 
-    def test_reveal_makes_every_window_visible_once(self, restored):
-        restored.handler.reveal_hidden_windows()
+    def test_reveal_makes_every_window_visible_once_and_returns_them(self, restored):
+        revealed = restored.handler.reveal_hidden_windows()
 
-        assert all(w.opacity == 1.0 and w.raised for w in restored.created)
+        assert revealed == restored.created  # the caller brings the whole reveal to the front
+        assert all(w.opacity == 1.0 for w in restored.created)
         for w in restored.created:
             w.opacity = None
-        restored.handler.reveal_hidden_windows()
+        assert restored.handler.reveal_hidden_windows() == []
         assert all(w.opacity is None for w in restored.created)
 
 

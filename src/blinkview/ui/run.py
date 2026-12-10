@@ -109,7 +109,7 @@ def run(args, replay_mode: bool = False, replay_session_info=None):
         app = QApplication(sys.argv)
 
         app.setApplicationName(__app_name__)
-        app.setDesktopFileName(f"{__app_id__}.desktop")
+        app.setDesktopFileName(__app_id__)  # no .desktop suffix: Qt strips it and warns
 
         app.setStyle("Fusion")
         use_qdarktheme = True

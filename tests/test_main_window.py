@@ -682,6 +682,19 @@ class TestStartupReveal:
         assert hidden_startup.starts == []  # not in the same tick as the reveal
         qtbot.waitUntil(lambda: hidden_startup.starts == [True], timeout=5000)
 
+    def test_the_reveal_asks_for_the_front_with_the_main_window_last(
+        self, main_window, splash, qtbot, hidden_startup, monkeypatch
+    ):
+        """bring_to_front_all() takes the windows bottom-to-top and judges the window manager's
+        answer by the last one, so the main window has to come last or a floating window ends up
+        on top - and a floating window's focus would be read as "the reveal worked"."""
+        asked = []
+        monkeypatch.setattr("blinkview.ui.main_window.bring_to_front_all", asked.extend)
+
+        main_window._reveal()
+
+        assert asked == [hidden_startup.floating, main_window]
+
     def test_watchdog_reveals_a_stuck_restore_without_starting_the_devices(
         self, main_window, splash, qtbot, hidden_startup
     ):

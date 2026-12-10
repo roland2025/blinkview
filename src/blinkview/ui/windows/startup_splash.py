@@ -11,6 +11,7 @@ from qtpy.QtGui import QCursor, QGuiApplication
 from qtpy.QtWidgets import QFrame, QHBoxLayout, QLabel, QProgressBar, QVBoxLayout, QWidget
 
 from blinkview import __app_name__
+from blinkview.ui.utils.window_manager import keep_above_while_starting
 from blinkview.ui.windows.setup_window import PROGRESS_STEPS, app_header
 
 # The status line while the warmup is compiling rather than loading (BlinkMainWindow decides).
@@ -28,9 +29,18 @@ class StartupSplash(QFrame):
         self.close_requested: Optional[Callable[[], None]] = None
         self._finished = False
 
-        # A splash screen has no taskbar button of its own; the (still invisible) main window's
-        # raises it again (BlinkMainWindow.changeEvent).
-        self.setWindowFlags(Qt.SplashScreen | Qt.FramelessWindowHint)
+        if keep_above_while_starting():
+            # A Qt.SplashScreen can't win here: it can never be activated, and KWin puts splash
+            # windows in the normal layer and ignores their keep-above hint, so it comes up under
+            # whatever the user was working in. A normal frameless window that keeps itself above
+            # does get seen (window_manager.keep_above_while_starting). The cost is a taskbar
+            # button of its own next to the main window's, for the length of the start.
+            flags = Qt.Window | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint
+        else:
+            # A splash screen has no taskbar button of its own; the (still invisible) main
+            # window's raises it again (BlinkMainWindow.changeEvent).
+            flags = Qt.SplashScreen | Qt.FramelessWindowHint
+        self.setWindowFlags(flags)
         self.setWindowTitle(__app_name__)
         self.setObjectName("StartupSplash")
         self.setStyleSheet("#StartupSplash { border: 1px solid #4e5157; }")

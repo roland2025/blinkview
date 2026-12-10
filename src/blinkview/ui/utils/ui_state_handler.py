@@ -234,14 +234,15 @@ class UIStateHandler:
             self.window.action_view_playback.setChecked(bool(data["playback_visible"] or replay_mode))
 
     def reveal_hidden_windows(self):
-        """Makes the floating windows load_ui_state(keep_hidden=True) left invisible visible."""
+        """Makes the floating windows load_ui_state(keep_hidden=True) left invisible visible, and
+        returns them in that order - BlinkMainWindow._reveal brings the whole reveal to the front
+        in one go (window_manager.bring_to_front_all), so this only turns them visible."""
         windows, self._hidden_windows = self._hidden_windows, []
-        for win in windows:
-            # A WA_DeleteOnClose window may have been closed while invisible.
-            if _is_alive(win):
-                win.raise_()
-                win.activateWindow()
-                win.setWindowOpacity(1.0)
+        # A WA_DeleteOnClose window may have been closed while invisible.
+        revealed = [win for win in windows if _is_alive(win)]
+        for win in revealed:
+            win.setWindowOpacity(1.0)
+        return revealed
 
     @staticmethod
     def _place_floating_windows(placements, on_complete, reveal=True):

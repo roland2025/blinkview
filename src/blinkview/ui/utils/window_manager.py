@@ -4,12 +4,86 @@
 #
 # Copyright (c) 2026 Roland Uuesoo
 
+import sys
 from base64 import b64decode, b64encode
 
 from qtpy.QtCore import QByteArray, Qt, QTimer
 from qtpy.QtGui import QGuiApplication
+from qtpy.QtWidgets import QApplication, QWidget
 
 from blinkview.utils.dev_mode import dev_print
+
+
+def window_manager_may_refuse_requests() -> bool:
+    """True where the window manager can simply ignore a raise/activate request.
+
+    Measured on KDE Plasma (Wayland session, XWayland client - run.py forces QT_QPA_PLATFORM=xcb
+    on Linux), with KWin's own stacking order read back through its scripting interface:
+
+    - A freshly mapped plain window lands BELOW the windows the user has been using. KWin stacks a
+      new window from a non-active app under the active one, and `blink` + Enter in a terminal
+      makes that terminal the active, just-used window. A shell passes no activation token for the
+      command it runs, so nothing tells KWin the window was asked for.
+    - raise_() / activateWindow() do not fix it, and Qt's isActiveWindow() cannot even be used to
+      detect the refusal: it reported True on a window KWin never activated.
+    - What does work: re-mapping a window the app already had mapped (remap_to_front) lands it
+      above the active window, and a normal window with the keep-above hint goes to the top.
+
+    Windows is the platform the startup reveal was verified on (plans/startup-splash.md) and needs
+    none of this.
+    """
+    return sys.platform == "linux"
+
+
+def keep_above_while_starting() -> bool:
+    """Whether the splash has to keep itself above the other windows to be seen at all.
+
+    It cannot do it as a Qt.SplashScreen: KWin assigns splash windows to the normal layer and
+    ignores their keep-above hint (measured - a splash with keepAbove=true sat below the user's
+    editor), so where this is true the splash is a normal frameless window instead.
+    """
+    return window_manager_may_refuse_requests()
+
+
+def bring_to_front(window):
+    """Asks the window manager to put `window` on top and give it the focus. It may ignore both -
+    see window_manager_may_refuse_requests() - so a startup reveal uses bring_to_front_all()."""
+    window.raise_()
+    window.activateWindow()
+
+
+def remap_to_front(window):
+    """Re-maps an already-mapped window, which is what actually gets it in front of the windows
+    the user has been working in.
+
+    Qt tears the native window down on hide() and builds a new one on show(), and the window
+    manager places that one like a window of an app that is already on screen - above the active
+    window - rather than like the unannounced newcomer it refused to raise at startup. The new
+    native window loses the restored geometry, so the last saved one is re-applied.
+
+    This costs nothing visually during a startup reveal: the window was sitting at opacity 0 until
+    now, so its first appearance to the user *is* this mapping.
+    """
+    geo = getattr(window, "_last_saved_geo", None)
+    window.hide()
+    window.show()
+    if geo:
+        restore_window_geometry_safe(window, geo)
+
+
+def bring_to_front_all(windows):
+    """Brings a whole startup reveal to the front: `windows` bottom-to-top, so the last one ends
+    up on top (the main window, see BlinkMainWindow._reveal)."""
+    for window in windows:
+        if isinstance(window, QWidget) and window.isVisible() and window_manager_may_refuse_requests():
+            remap_to_front(window)
+        bring_to_front(window)
+
+    target = windows[-1] if windows else None
+    if isinstance(target, QWidget):
+        # If the window manager still kept it back, at least its taskbar entry says so.
+        QApplication.alert(target)
+        dev_print(f"[Front] reveal brought {len(windows)} window(s) up, {target.windowTitle()!r} last")
 
 
 def get_window_geometry_data(window, threshold=15) -> dict:
@@ -51,8 +125,6 @@ def restore_window_geometry_safe(window, geo_dict: dict):
     """Atomic geometry restore to prevent Windows DWM from re-calculating margins."""
     if not geo_dict:
         return
-
-    from qtpy.QtCore import QRect
 
     window._last_saved_geo = geo_dict
 
