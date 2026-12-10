@@ -23,6 +23,7 @@ from blinkview.core.warmup_registry import register_warmup
 from blinkview.ops.segments import nb_copy_batch_to_segment
 from blinkview.ops.telemetry import (
     nb_count_module_occurrences_backwards,
+    nb_extract_telemetry_segment_before,
     nb_extract_telemetry_segment_to_end,
     nb_extract_telemetry_segment_window_backward,
     nb_extract_telemetry_segment_window_forward,
@@ -1030,6 +1031,85 @@ def fetch_telemetry_arrays(
         )
 
         # When the caller's 'with' block ends, ExitStack finishes and releases all handles.
+
+
+@contextmanager
+def fetch_telemetry_before(
+    array_pool: "NumpyArrayPool",
+    log_pool: "CircularLogPool",
+    target_module_int: int,
+    start_seq: int,
+    end_seq: int,
+    num_channels: int,
+    temp_floats: np.ndarray,
+    max_rows: int,
+    scan_budget: int,
+    effective_mask: np.ndarray,
+):
+    """The newest `max_rows` telemetry rows of a module with start_seq < seq <= end_seq
+    (start_seq SEQ_NONE: down to the oldest row held), examining at most `scan_budget` rows of
+    the pool. Yields (batch, next_end_seq), the batch oldest first: the rows up to next_end_seq
+    were not examined, so a later call with end_seq=next_end_seq goes on where this one stopped;
+    next_end_seq <= start_seq once nothing in the range is left.
+
+    The history store's fetch (core/telemetry_history.py): its live fetch (end_seq = the pool's
+    latest sequence), which learns from next_end_seq exactly which rows a pass that fell behind
+    skipped, and the backfill that walks a module's history backwards in bounded chunks. Sequence
+    bounds rather than fetch_telemetry_window's time windows: rows with equal or out-of-order
+    timestamps at a chunk edge are neither lost nor folded twice, and the edge between the live
+    fetch and the backfill is exact."""
+    start = dtypes.SEQ_TYPE(start_seq)
+    next_end = dtypes.SEQ_TYPE(end_seq)
+    budget = int(scan_budget)
+
+    with ExitStack() as stack:
+        segments = stack.enter_context(log_pool.get_reversed_snapshot())
+        times_handle = stack.enter_context(array_pool.get(max_rows, dtype=dtypes.PLOT_TS_TYPE))
+        times_int64_handle = stack.enter_context(array_pool.get(max_rows, dtype=np.int64))
+        values_handle = stack.enter_context(array_pool.get(max_rows * num_channels, dtype=dtypes.PLOT_VAL_TYPE))
+        out_times = times_handle.array[:max_rows]
+        out_times_int64 = times_int64_handle.array[:max_rows]
+        out_values = values_handle.array[: max_rows * num_channels].reshape((max_rows, num_channels))
+
+        write_idx = max_rows
+        scanned_total = 0
+        if next_end > start:
+            for segment in segments:
+                if segment.size == 0 or segment.first_sequence_id > next_end:
+                    continue
+                if start != SEQ_NONE and segment.last_sequence_id <= start:
+                    next_end = start
+                    break
+                write_idx, next_end, scanned = nb_extract_telemetry_segment_before(
+                    segment.bundle,
+                    target_module_int,
+                    start,
+                    next_end,
+                    num_channels,
+                    out_times,
+                    out_times_int64,
+                    out_values,
+                    temp_floats,
+                    write_idx,
+                    effective_mask,
+                    budget - scanned_total,
+                )
+                scanned_total += scanned
+                if next_end <= start or write_idx <= 0 or scanned_total >= budget:
+                    break
+            else:
+                # Every segment was examined: no row older than these is held
+                next_end = start
+
+        yield (
+            TelemetryBatch(
+                times=out_times[write_idx:],
+                times_int64=out_times_int64[write_idx:],
+                values=out_values[write_idx:],
+                watermark=SEQ_NONE,
+            ),
+            int(next_end),
+        )
 
 
 @contextmanager

@@ -190,6 +190,72 @@ def nb_extract_telemetry_segment_to_end(
 
 
 @app_njit()
+def nb_extract_telemetry_segment_before(
+    segment: LogBundle,
+    target_module: int,
+    start_seq: dtypes.SEQ_TYPE,  # exclusive; SEQ_NONE for no lower bound
+    end_seq: dtypes.SEQ_TYPE,  # inclusive
+    num_channels: int,
+    out_times: np.ndarray,
+    out_times_int64: np.ndarray,
+    out_values: np.ndarray,
+    temp_floats: np.ndarray,
+    write_idx: int,  # moves backward
+    effective_mask: np.ndarray,
+    scan_budget: int,
+):
+    """The module's rows with start_seq < seq <= end_seq, newest first, written backward from
+    write_idx, examining at most scan_budget rows of the segment. Returns (write_idx,
+    next_end_seq, scanned): rows up to next_end_seq were not examined, so the next (older) call
+    goes on from there; next_end_seq <= start_seq once the lower bound was reached.
+
+    Unlike nb_extract_telemetry_segment_to_end, the newest rows can be left for a later call
+    (the history store's backfill walks a module's history backwards in bounded chunks), and the
+    upper bound is found by a binary search on the segment's ascending sequences: a chunk deep in
+    a big segment doesn't rescan the rows above it."""
+    count = segment.size[0]
+    seqs = segment.sequences
+    if count == 0:
+        return write_idx, end_seq, 0
+    hi = nb_fast_find_first_gt(seqs, count, end_seq)
+    if hi == 0:
+        return write_idx, end_seq, 0
+
+    timestamps = segment.timestamps
+    modules = segment.modules
+    levels = segment.levels
+    msg_offsets = segment.offsets
+    msg_lens = segment.lengths
+    msg_buffer = segment.buffer
+
+    scanned = 0
+    for i in range(hi - 1, -1, -1):
+        seq = seqs[i]
+        if start_seq != SEQ_NONE and seq <= start_seq:
+            return write_idx, start_seq, scanned
+        if write_idx <= 0 or scanned >= scan_budget:
+            return write_idx, seq, scanned
+        scanned += 1
+
+        if modules[i] != target_module:
+            continue
+        if levels[i] < effective_mask[modules[i]]:
+            continue
+
+        extracted_count = nb_extract_floats_from_bytes(msg_buffer, msg_offsets[i], msg_lens[i], temp_floats)
+        if extracted_count >= num_channels:
+            write_idx -= 1
+            ts_int = timestamps[i]
+            out_times[write_idx] = ts_int / 1_000_000_000.0
+            out_times_int64[write_idx] = ts_int
+            for c in range(num_channels):
+                out_values[write_idx, c] = temp_floats[c]
+
+    first = seqs[0]
+    return write_idx, first - np.uint64(1) if first > 0 else first, scanned
+
+
+@app_njit()
 def nb_extract_telemetry_segment_window_backward(
     segment: LogBundle,
     target_module: int,

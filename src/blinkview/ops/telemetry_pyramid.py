@@ -90,6 +90,16 @@ def grow_pyramid(pyr: TelemetryPyramid, n_levels: int) -> TelemetryPyramid:
     return grown
 
 
+def copy_pyramid(src: TelemetryPyramid, dst=None) -> TelemetryPyramid:
+    """`src`'s contents in `dst` when it has the same shape, else in a new pyramid; returns the
+    copy."""
+    if dst is None or dst.n_levels != src.n_levels or dst.buckets != src.buckets or dst.mn.shape != src.mn.shape:
+        return grow_pyramid(src, src.n_levels)
+    for name in ("ids", "counts", "t_first", "t_last", "mn", "mx", "first", "last", "min_first", "level_max", "bounds"):
+        np.copyto(getattr(dst, name), getattr(src, name))
+    return dst
+
+
 def reset_pyramid(pyr: TelemetryPyramid):
     """Empties every level (a new session); the arrays and level count stay."""
     pyr.ids[:] = PYRAMID_EMPTY_ID

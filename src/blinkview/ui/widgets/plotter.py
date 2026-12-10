@@ -93,6 +93,10 @@ _NO_LOCK = nullcontext()
 # shaded, so it doesn't read as a stretch where the device sent nothing.
 NO_DATA_BRUSH = (128, 128, 128, 48)
 NO_DATA_Z = -100
+# The same while the store is still loading that time (its backfill): it fills in from the right.
+LOADING_BRUSH = (70, 130, 200, 48)
+NO_DATA_TOOLTIP = "No data loaded for this time"
+LOADING_TOOLTIP = "Loading older data for this time"
 
 
 def _release_histories(gui_context, histories: dict):
@@ -169,6 +173,10 @@ class SeriesContainer:
     _drawn_version: int = -1
     # Oldest time the history the curve was drawn from holds (0: a REPLAY window or nothing)
     _covered_ns: int = 0
+    # ModuleHistory.history_version the curve was drawn from: older rows loaded since redraw it
+    _drawn_history_version: int = -1
+    # Drawn from the pyramid, whose not-yet-loaded time shows as loading (not from the raw ring)
+    _drawn_from_pyramid: bool = False
     # Newest sample time when the curve was last drawn: rows after it can only land in a view
     # that ends past it.
     _last_drawn_newest: float = float("-inf")
@@ -1373,9 +1381,11 @@ class TelemetryPlotter(QWidget):
                     # Not following, new rows show only if the last drawn ones ended inside the view
                     data_visible = self.is_auto_scroll or s._last_drawn_newest < t_max
                     is_dirty = buf.is_dirty if version is None else s._drawn_version != version
+                    # Older rows can land anywhere in the view, not only after the newest drawn
+                    backfilled = version is not None and s._drawn_history_version != buf.history_version
 
                     # Redraw and cache the bounds only if the view moved or new data arrived
-                    if view_moved or (is_dirty and data_visible):
+                    if view_moved or (is_dirty and data_visible) or backfilled:
                         s.buf_idx = 1 - s.buf_idx
                         out_x = s.main_x[s.buf_idx]
                         out_y = s.main_y[s.buf_idx]
@@ -1386,12 +1396,14 @@ class TelemetryPlotter(QWidget):
                             if version is None:
                                 buf_newest_ts = buf.x_data[buf.head - 1] if buf.size > 0 else 0
                                 drawn_version = -1
+                                drawn_history_version = -1
                                 covered_ns = 0
                                 use_ring = True
                             else:
                                 newest_ns = buf.newest_ns()
                                 buf_newest_ts = newest_ns / 1e9
                                 drawn_version = buf.version
+                                drawn_history_version = buf.history_version
                                 use_ring = not use_pyramid
                                 covered_ns = buf.ring_oldest_ns() if use_ring else buf.covered_from_ns()
                             if use_ring:
@@ -1417,7 +1429,9 @@ class TelemetryPlotter(QWidget):
                         s._last_t_min, s._last_t_max, s._last_bins = t_min, t_max, num_bins
                         s._last_drawn_newest = buf_newest_ts
                         s._drawn_version = drawn_version
+                        s._drawn_history_version = drawn_history_version
                         s._covered_ns = covered_ns
+                        s._drawn_from_pyramid = not use_ring
 
                         if n > 0:
                             s._last_y_min = y_min
@@ -1427,8 +1441,12 @@ class TelemetryPlotter(QWidget):
                             s._last_y_max = None
 
                     if version is not None and s._covered_ns:
-                        covered, gaps = no_data.get(s.plot_item, (0, ()))
-                        no_data[s.plot_item] = (max(covered, s._covered_ns), gaps + buf.gaps)
+                        covered, gaps, loading = no_data.get(s.plot_item, (0, (), False))
+                        no_data[s.plot_item] = (
+                            max(covered, s._covered_ns),
+                            gaps + buf.gaps,
+                            loading or (s._drawn_from_pyramid and buf.loading),
+                        )
 
                     # Cached bounds count for the frame even when the series wasn't redrawn now
                     if getattr(s, "_last_y_min", None) is not None:
@@ -1445,17 +1463,18 @@ class TelemetryPlotter(QWidget):
                 self._apply_hysteresis_to_plot(p_item, y_min, y_max)
 
             for p_item in {s.plot_item for s in series_list if s.plot_item is not None}:
-                covered, gaps = no_data.get(p_item, (0, ()))
-                self._shade_no_data(p_item, covered, gaps)
+                covered, gaps, loading = no_data.get(p_item, (0, (), False))
+                self._shade_no_data(p_item, covered, gaps, loading)
 
         finally:
             self.graph_view.blockSignals(False)
 
-    def _shade_no_data(self, plot_item, covered_ns: int, gaps: tuple):
+    def _shade_no_data(self, plot_item, covered_ns: int, gaps: tuple, loading: bool = False):
         """Shades the time a plot's LIVE data doesn't reach: before `covered_ns`, the newest time
         one of its series is drawn from (rows the store never loaded, or older than the raw ring
         when zoomed in), and the `gaps` the worker skipped. A blank stretch outside them is time
-        the device sent nothing."""
+        the device sent nothing. With `loading`, the store is still backfilling that time, and it
+        is shaded so, rather than as never loaded."""
         regions = []
         if covered_ns > 0:
             (view_lo, view_hi), _ = plot_item.getViewBox().viewRange()
@@ -1476,12 +1495,17 @@ class TelemetryPlotter(QWidget):
             )
             item.setZValue(NO_DATA_Z)
             item.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
-            item.setToolTip("No data loaded for this time")
+            item.setToolTip(NO_DATA_TOOLTIP)
+            item._loading = False
             plot_item.addItem(item, ignoreBounds=True)
             items.append(item)
         for item, region in zip(items, regions):
             if tuple(item.getRegion()) != region:
                 item.setRegion(region)
+            if item._loading != loading:
+                item._loading = loading
+                item.setBrush(pg.mkBrush(LOADING_BRUSH if loading else NO_DATA_BRUSH))
+                item.setToolTip(LOADING_TOOLTIP if loading else NO_DATA_TOOLTIP)
             if not item.isVisible():
                 item.show()
         for item in items[len(regions) :]:
@@ -1508,6 +1532,7 @@ class TelemetryPlotter(QWidget):
         has_data = False
         covered_max = 0
         gaps = ()
+        loading = False
         in_replay = self._in_replay()
         # Read before the draws: a fold landing during them only causes one more redraw
         for module, history in self.histories.items():
@@ -1545,6 +1570,7 @@ class TelemetryPlotter(QWidget):
                         if covered_ns > covered_max:
                             covered_max = covered_ns
                         gaps += buf.gaps
+                        loading = loading or buf.loading
                     if n_ov < 0:
                         # bundle() encodes each buffer's own wraparound rule (the ring's head vs.
                         # a REPLAY window's 0) and the Clear floor
@@ -1577,7 +1603,7 @@ class TelemetryPlotter(QWidget):
         if has_data:
             self._apply_hysteresis_to_plot(self.overview_plot, ov_min, ov_max, track_view=True)
             self._overview_data_x = (x_first, x_last)
-        self._shade_no_data(self.overview_plot, covered_max, gaps)
+        self._shade_no_data(self.overview_plot, covered_max, gaps, loading)
 
         if self.region and self.series_list and self.series_list[0].plot_item:
             v_range = self.series_list[0].plot_item.viewRange()

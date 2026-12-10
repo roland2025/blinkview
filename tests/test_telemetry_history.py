@@ -4,10 +4,11 @@
 #
 # Copyright (c) 2026 Roland Uuesoo
 
-"""TelemetryHistoryStore (core/telemetry_history.py, wiki:plans/plot-history-pyramid.md phases 1-2):
+"""TelemetryHistoryStore (core/telemetry_history.py, wiki:plans/plot-history-pyramid.md phases 1-3):
 the shared per-module raw ring and min/max pyramid, their worker pass, the lock between the worker
 and a plot's render, and the whole chain from a real source to a drawn plot."""
 
+import contextlib
 import json
 import threading
 import time
@@ -17,9 +18,11 @@ import pytest
 
 import blinkview.core.telemetry_history as history_module
 from blinkview.core import dtypes
+from blinkview.core.dtypes import SEQ_NONE
 from blinkview.core.numpy_batch_manager import PooledLogBatch
 from blinkview.core.task_manager import TaskManager
-from blinkview.core.telemetry_history import TelemetryHistoryStore
+from blinkview.core.telemetry_history import ModuleHistory, TelemetryHistoryStore
+from blinkview.core.types.log_batch import TelemetryBatch
 from blinkview.ops.telemetry import PLOT_INTERPOLATION_MODE_LINEAR, nb_slice_and_downsample
 from blinkview.ops.telemetry_pyramid import PYRAMID_EMPTY_ID
 from tests.fakes.real_registry import make_real_gui_context, make_real_registry
@@ -293,6 +296,7 @@ class TestPyramid:
 
     def test_a_pass_that_fell_behind_records_the_rows_it_skipped_as_a_gap(self, registry, module):
         store = _store(registry, max_points=100)
+        store.backfill_budget_s = 0  # TestBackfill fills it
         history = store.acquire(module.id)
         _push(registry, module, 0, 10, spacing_ns=MS)
         store.poll()
@@ -300,6 +304,7 @@ class TestPyramid:
         store.poll()
         # The fetch got the newest 101 rows: 409..509
         assert history.gaps == ((BASE_NS + 9 * MS + 1, BASE_NS + 409 * MS),)
+        assert history.loading
         with history.lock:
             assert history.covered_from_ns() == BASE_NS
 
@@ -328,6 +333,311 @@ class TestPyramid:
         # The first bucket shown starts at or after the floor: no row before it, maybe a few after
         assert y_min >= 201.0
         assert y_min <= 201.0 + 4 * 2
+
+
+_PYRAMID_ROWS = ("ids", "counts", "t_first", "t_last", "mn", "mx", "first", "last", "min_first")
+
+
+def _assert_same_pyramid(a, b):
+    """Bucket for bucket, as tests/test_telemetry_pyramid.py's TestFoldOrder compares them."""
+    assert a.n_levels == b.n_levels
+    rows = a.n_levels * a.buckets  # past them: scratch rows, whatever the last fold left there
+    for name in _PYRAMID_ROWS:
+        np.testing.assert_array_equal(getattr(a, name)[:rows], getattr(b, name)[:rows], err_msg=name)
+    for name in ("level_max", "bounds"):
+        np.testing.assert_array_equal(getattr(a, name), getattr(b, name), err_msg=name)
+
+
+def _in_order_reference(total, spacing_ns=MS, pyramid_buckets=8192, channels=2, chunk=97):
+    """The pyramid of rows 0..total-1 as _push writes them, appended in time order."""
+    reference = ModuleHistory(0, 50_000, 0, pyramid_buckets)
+    reference.allocate(channels)
+    for first in range(0, total, chunk):
+        k = np.arange(first, min(first + chunk, total), dtype=np.int64)
+        times = BASE_NS + k * spacing_ns
+        values = np.repeat(k.astype(np.float64)[:, None], channels, axis=1)
+        reference.fold(TelemetryBatch(times / 1e9, times, values, SEQ_NONE))
+    return reference
+
+
+def _backfill_to_the_end(store, history, max_polls=1000):
+    for _ in range(max_polls):
+        if not history.loading:
+            return
+        store.poll()
+    raise AssertionError("the backfill never finished")
+
+
+class TestBackfill:
+    def test_a_module_acquired_late_loads_its_history_newest_first_back_to_the_start(
+        self, registry, module, monkeypatch
+    ):
+        monkeypatch.setattr(history_module, "BACKFILL_FETCH_ROWS", 700)
+        _push(registry, module, 0, 5000, spacing_ns=MS)
+        reference = _in_order_reference(5000, pyramid_buckets=16)
+
+        store = _store(registry, max_points=500, pyramid_buckets=16)
+        store.backfill_max_fetches = 1
+        history = store.acquire(module.id)
+        store.poll()
+        # The first fetch: the newest 501 rows; one backfill fetch: the 700 before them
+        assert history.loading
+        with history.lock:
+            assert history.pyramid.bounds[0] == BASE_NS + (5000 - 501 - 700) * MS
+        assert _rows(history)[1][:, 0].tolist() == [float(k) for k in range(4500, 5000)]
+
+        covered = []
+        while history.loading:
+            with history.lock:
+                covered.append(int(history.pyramid.bounds[0]))
+            store.poll()
+        with history.lock:
+            covered.append(int(history.pyramid.bounds[0]))
+        assert covered == sorted(covered, reverse=True) and len(set(covered)) == len(covered)
+        assert covered[-1] == BASE_NS
+        assert len(covered) == -(-(5000 - 501) // 700)  # one fetch a pass
+        assert history.spare_pyramid is None and history.fills == []
+
+        _assert_same_pyramid(history.pyramid, reference.pyramid)
+        _, _, y_min, y_max = _render_whole(history, num_px=200)
+        assert (y_min, y_max) == (0.0, 4999.0)
+
+    def test_backfilled_buckets_equal_appended_ones_with_rows_interleaved(self, registry, module, monkeypatch):
+        """New rows keep arriving between backfill fetches: the pyramid still ends up as if every
+        row had been appended in order."""
+        monkeypatch.setattr(history_module, "BACKFILL_FETCH_ROWS", 333)
+        total = 6000
+        _push(registry, module, 0, 4000, spacing_ns=MS // 3)
+        store = _store(registry, max_points=256, pyramid_buckets=64)
+        store.backfill_max_fetches = 1
+        history = store.acquire(module.id)
+        for first in range(4000, total, 100):
+            store.poll()
+            _push(registry, module, first, 100, spacing_ns=MS // 3)
+        store.poll()
+        _backfill_to_the_end(store, history)
+        assert history.newest_ns() == BASE_NS + (total - 1) * (MS // 3)
+        reference = _in_order_reference(total, spacing_ns=MS // 3, pyramid_buckets=64)
+
+        _assert_same_pyramid(history.pyramid, reference.pyramid)
+        assert history.gaps == ()
+
+    def test_a_gap_a_pass_skipped_is_filled_and_then_dropped(self, registry, module, monkeypatch):
+        monkeypatch.setattr(history_module, "BACKFILL_FETCH_ROWS", 150)
+        store = _store(registry, max_points=100)
+        store.backfill_budget_s = 0
+        history = store.acquire(module.id)
+        # The pass that fell behind: it sees rows 0..9, then 10..509 at once
+        _push(registry, module, 0, 10, spacing_ns=MS)
+        store.poll()
+        _push(registry, module, 10, 500, spacing_ns=MS)
+        store.poll()
+        gap = (BASE_NS + 9 * MS + 1, BASE_NS + 409 * MS)
+        assert history.gaps == (gap,)
+        assert history.loading
+
+        store.backfill_budget_s = history_module.BACKFILL_PASS_BUDGET_S
+        store.backfill_max_fetches = 1
+        version = history.history_version
+        store.poll()
+        # Filled newest first: what is left ends where the fetched rows begin
+        assert history.gaps == ((gap[0], BASE_NS + (409 - 150) * MS),)
+        assert history.history_version > version
+        assert history.loading
+
+        _backfill_to_the_end(store, history)
+        assert history.gaps == ()
+        _assert_same_pyramid(history.pyramid, _in_order_reference(510).pyramid)
+
+    def test_a_new_session_mid_backfill_starts_over_without_the_old_rows(self, registry, module, monkeypatch):
+        monkeypatch.setattr(history_module, "BACKFILL_FETCH_ROWS", 200)
+        generation = [0]
+        _push(registry, module, 0, 3000, spacing_ns=MS)
+        store = _store(registry, max_points=500, generation=generation)
+        store.backfill_max_fetches = 1
+        history = store.acquire(module.id)
+        store.poll()
+        store.poll()
+        assert history.loading and history.fills
+
+        registry.central.rotate_session()
+        _push(registry, module, 10_000, 2000, spacing_ns=MS)
+        generation[0] = 1
+        store.poll()
+        assert history.generation == 1
+        _backfill_to_the_end(store, history)
+
+        with history.lock:
+            assert history.pyramid.bounds[0] == BASE_NS + 10_000 * MS
+            assert history.covered_from_ns() == BASE_NS + 10_000 * MS
+            assert int(history.pyramid.counts[: history.pyramid.buckets].sum()) == 2000
+        _, y, y_min, y_max = _render_whole(history, num_px=100)
+        assert (y_min, y_max) == (10_000.0, 11_999.0)
+
+    def test_a_session_rotating_during_a_backfill_fetch_leaves_no_old_row(self, registry, module, monkeypatch):
+        """The rotation lands between a backfill fetch's snapshot (old rows) and its fold: those
+        rows reach the old session's pyramid only, which the next pass empties."""
+        monkeypatch.setattr(history_module, "BACKFILL_FETCH_ROWS", 200)
+        generation = [0]
+        _push(registry, module, 0, 3000, spacing_ns=MS)
+        store = _store(registry, max_points=500, generation=generation)
+        store.backfill_max_fetches = 1
+        history = store.acquire(module.id)
+        store.poll()
+
+        real_fetch = history_module.fetch_telemetry_before
+        rotated = []
+
+        @contextlib.contextmanager
+        def rotating_fetch(*args, **kwargs):
+            with real_fetch(*args, **kwargs) as result:
+                if not rotated and args[7] == history_module.BACKFILL_FETCH_ROWS:
+                    rotated.append(1)
+                    registry.central.rotate_session()
+                    _push(registry, module, 10_000, 1000, spacing_ns=MS)
+                    generation[0] = 1
+                yield result
+
+        monkeypatch.setattr(history_module, "fetch_telemetry_before", rotating_fetch)
+        store.poll()
+        assert rotated
+        assert history.generation == 0  # the plot draws none of it: not its session
+
+        _backfill_to_the_end(store, history)
+        assert history.generation == 1
+        with history.lock:
+            assert history.pyramid.bounds[0] == BASE_NS + 10_000 * MS
+        _, _, y_min, y_max = _render_whole(history, num_px=100)
+        assert (y_min, y_max) == (10_000.0, 10_999.0)
+
+    def test_a_release_mid_backfill_stops_it_and_a_new_hold_loads_again(self, registry, module, monkeypatch):
+        monkeypatch.setattr(history_module, "BACKFILL_FETCH_ROWS", 100)
+        _push(registry, module, 0, 2000, spacing_ns=MS)
+        store = _store(registry, max_points=200)
+        history = store.acquire(module.id)
+
+        real_fetch = history_module.fetch_telemetry_before
+        backfill_fetches = []
+
+        @contextlib.contextmanager
+        def releasing_fetch(*args, **kwargs):
+            if args[7] == history_module.BACKFILL_FETCH_ROWS:
+                backfill_fetches.append(1)
+                if len(backfill_fetches) == 2:
+                    store.release(history)
+            with real_fetch(*args, **kwargs) as result:
+                yield result
+
+        monkeypatch.setattr(history_module, "fetch_telemetry_before", releasing_fetch)
+        store.poll()
+        assert len(backfill_fetches) == 2  # the budget allowed all 18; the release ended it
+        assert store.held_module_ids() == []
+        store.poll()
+        assert len(backfill_fetches) == 2
+
+        monkeypatch.setattr(history_module, "fetch_telemetry_before", real_fetch)
+        again = store.acquire(module.id)
+        assert again is not history and again.loading
+        _backfill_to_the_end(store, again)
+        with again.lock:
+            assert again.covered_from_ns() == BASE_NS
+        assert _render_whole(again)[2:] == (0.0, 1999.0)
+
+    def test_several_modules_each_get_backfilled(self, registry, module, monkeypatch):
+        monkeypatch.setattr(history_module, "BACKFILL_FETCH_ROWS", 100)
+        other = registry.id_registry.get_device("board").get_module("other")
+        _push(registry, module, 0, 1000, spacing_ns=MS)
+        _push(registry, other, 0, 1000, spacing_ns=MS)
+        store = _store(registry, max_points=100)
+        store.backfill_max_fetches = 1
+        histories = [store.acquire(module.id), store.acquire(other.id)]
+        store.poll()
+        with histories[0].lock, histories[1].lock:
+            # One fetch each in the same pass
+            assert [int(h.pyramid.bounds[0]) for h in histories] == [BASE_NS + (1000 - 101 - 100) * MS] * 2
+        for _ in range(100):
+            store.poll()
+        assert not any(h.loading for h in histories)
+        for h in histories:
+            with h.lock:
+                assert h.covered_from_ns() == BASE_NS
+
+    def test_a_sparse_module_among_many_rows_is_found_within_the_scan_budget(self, registry, module, monkeypatch):
+        """Each backfill fetch examines a bounded number of pool rows, so a fetch for a module
+        that is a small share of them returns before it has found a full chunk."""
+        monkeypatch.setattr(history_module, "BACKFILL_SCAN_ROWS", 500)
+        other = registry.id_registry.get_device("board").get_module("other")
+        for first in range(0, 100):
+            _push(registry, module, first, 1, spacing_ns=MS)
+            _push(registry, other, first * 100, 100, spacing_ns=MS // 100)
+        store = _store(registry, max_points=10)
+        store.backfill_max_fetches = 1
+        history = store.acquire(module.id)
+        store.poll()
+        passes = 1
+        while history.loading:
+            store.poll()
+            passes += 1
+        # About 10 000 pool rows below the first fetch, 500 a fetch
+        assert 15 <= passes <= 25
+        assert _render_whole(history)[2:] == (0.0, 99.0)
+
+
+class TestBackfillFromColdSegments:
+    def test_a_history_held_mostly_in_cold_segments_is_backfilled_whole(self, tmp_path, monkeypatch):
+        from blinkview.core.array_pool import NumpyArrayPool
+        from blinkview.core.numpy_log import CircularLogPool
+
+        monkeypatch.setattr(history_module, "BACKFILL_FETCH_ROWS", 1000)
+        array_pool = NumpyArrayPool()
+        log_pool = CircularLogPool(
+            array_pool, max_pieces=2, cold_max_pieces=64, cold_storage_dir=str(tmp_path), final_buffer_bytes=64 * 1024
+        )
+        log_pool.segment_capacity = 2000
+        log_pool._optimized = True
+        log_pool.clear()
+        module_id, other_id = 7, 8
+        total = 20_000
+        try:
+            for first in range(0, total, 500):
+                src = array_pool.create(
+                    PooledLogBatch, 1000, 64 * 1024, has_levels=True, has_modules=True, has_devices=True
+                )
+                with src:
+                    for k in range(first, first + 500):
+                        ts = BASE_NS + k * MS
+                        src.insert_any(ts, ts, f"{float(k)} {float(-k)}".encode(), level=0, module=module_id, device=0)
+                        src.insert_any(ts, ts, b"noise 1 2 3", level=0, module=other_id, device=0)
+                    log_pool.batch_append(src)
+                time.sleep(0.005)  # lets the archiver's writer keep up
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                with log_pool._lock:
+                    if not log_pool._archiving:
+                        break
+                time.sleep(0.02)
+            with log_pool._lock:
+                cold = len(log_pool.cold_segments)
+                assert log_pool.cold_segments[0].first_sequence_id == 1
+            assert cold >= 10
+
+            store = TelemetryHistoryStore(log_pool, array_pool, max_points=500)
+            history = store.acquire(module_id)
+            store.poll()
+            _backfill_to_the_end(store, history)
+            with history.lock:
+                pyr = history.pyramid
+                assert history.covered_from_ns() == BASE_NS
+                # Every row once: the coarsest level holds the whole history
+                top = slice((pyr.n_levels - 1) * pyr.buckets, pyr.n_levels * pyr.buckets)
+                held = pyr.ids[top] != PYRAMID_EMPTY_ID
+                assert int(pyr.counts[top][held].sum()) == total
+            x, y, y_min, y_max = _render_whole(history, num_px=400)
+            assert (y_min, y_max) == (0.0, total - 1.0)
+            _, _, y1_min, y1_max = _render_whole(history, col=1, num_px=400)
+            assert (y1_min, y1_max) == (-(total - 1.0), 0.0)
+        finally:
+            log_pool.release_all()
 
 
 class TestWorker:
@@ -419,72 +729,112 @@ def _row_ns(k):
     return BASE_NS + k * SPACING_NS
 
 
+def _check_held_buckets(history):
+    """Renders `history` and checks every held bucket, as a plot would see them: row k holds k at
+    BASE_NS + k * SPACING_NS, so a bucket must have min = first = its first row's k, max = last =
+    its last row's k, and a count matching them unless it spans rows not loaded (yet). Returns
+    (buckets held, pyramid levels)."""
+    with history.lock:
+        pyr = history.pyramid
+        rows = pyr.n_levels * pyr.buckets
+        held = np.nonzero(pyr.ids[:rows] != PYRAMID_EMPTY_ID)[0]
+        counts = pyr.counts[held].copy()
+        k_first = (pyr.t_first[held] - BASE_NS) // SPACING_NS
+        k_last = (pyr.t_last[held] - BASE_NS) // SPACING_NS
+        stats = [getattr(pyr, name)[held, :].copy() for name in ("mn", "first", "mx", "last")]
+        # Under the lock: the backfill narrows and drops gaps in the same hold as it swaps in
+        # the rows that fill them
+        gaps = history.gaps
+        levels = pyr.n_levels
+    x, y, _, _ = _render_whole(history)
+    if held.size == 0:
+        return 0, levels
+    k_span = k_last - k_first + 1
+    for gap_lo, gap_hi in gaps:
+        across = (_row_ns(k_first) < gap_hi) & (_row_ns(k_last) >= gap_lo)
+        k_span[across] = counts[across]
+    np.testing.assert_array_equal(counts, k_span)
+    for col in range(2):
+        np.testing.assert_array_equal(stats[0][:, col], k_first.astype(np.float64))
+        np.testing.assert_array_equal(stats[1][:, col], k_first.astype(np.float64))
+        np.testing.assert_array_equal(stats[2][:, col], k_last.astype(np.float64))
+        np.testing.assert_array_equal(stats[3][:, col], k_last.astype(np.float64))
+    if y.size:
+        assert np.all(np.diff(y) >= 0), "an increasing signal drawn going down"
+        assert np.all(np.diff(x) >= 0)
+    return held.size, levels
+
+
+def _stress(registry, module, store, history, seconds, first_k=0):
+    """The store's periodic worker folds while a writer appends rows from first_k on and this
+    thread renders and checks the pyramid in a loop. Returns (renders, levels seen)."""
+    tasks = TaskManager(max_workers=1)
+    store.start(tasks, interval_s=0.002)
+    stop = threading.Event()
+
+    def writer():
+        k = first_k
+        while not stop.is_set():
+            _push(registry, module, k, 500)
+            k += 500
+            time.sleep(0.001)
+
+    renders = 0
+    levels_seen = set()
+    thread = threading.Thread(target=writer, daemon=True)
+    thread.start()
+    try:
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            if history.num_channels == 0:
+                time.sleep(0.001)
+                continue
+            held, levels = _check_held_buckets(history)
+            levels_seen.add(levels)
+            renders += held > 0
+    finally:
+        stop.set()
+        thread.join(5)
+        store.stop()
+        tasks.shutdown()
+    return renders, levels_seen
+
+
 class TestConcurrentFoldAndPyramidRender:
     def test_a_reader_rendering_the_pyramid_never_sees_a_torn_bucket(self, registry, module, monkeypatch):
         """As the ring test above, for the pyramid: small rings so levels join and wrap while the
-        reader renders. Row k holds k at BASE_NS + k * SPACING_NS, so every held bucket must have
-        min = first = its first row's k, max = last = its last row's k, and a count matching
-        them; any bucket caught half-written breaks one of those."""
+        reader renders, and any bucket caught half-written fails _check_held_buckets."""
         monkeypatch.setattr(history_module, "FOLD_CHUNK_ROWS", 97)
         store = _store(registry, max_points=4096, pyramid_buckets=64)
         history = store.acquire(module.id)
-        tasks = TaskManager(max_workers=1)
-        store.start(tasks, interval_s=0.002)
-
-        stop = threading.Event()
-
-        def writer():
-            k = 0
-            while not stop.is_set():
-                _push(registry, module, k, 500)
-                k += 500
-                time.sleep(0.001)
-
-        renders = 0
-        levels_seen = set()
-        thread = threading.Thread(target=writer, daemon=True)
-        thread.start()
-        try:
-            deadline = time.monotonic() + 3.0
-            while time.monotonic() < deadline:
-                if history.num_channels == 0:
-                    time.sleep(0.001)
-                    continue
-                with history.lock:
-                    pyr = history.pyramid
-                    rows = pyr.n_levels * pyr.buckets
-                    held = np.nonzero(pyr.ids[:rows] != PYRAMID_EMPTY_ID)[0]
-                    counts = pyr.counts[held].copy()
-                    k_first = (pyr.t_first[held] - BASE_NS) // SPACING_NS
-                    k_last = (pyr.t_last[held] - BASE_NS) // SPACING_NS
-                    stats = [getattr(pyr, name)[held, :].copy() for name in ("mn", "first", "mx", "last")]
-                    levels_seen.add(pyr.n_levels)
-                x, y, y_min, y_max = _render_whole(history)
-                if held.size == 0:
-                    continue
-                renders += 1
-                # A bucket across rows the worker skipped (a pass that fell behind) holds fewer
-                k_span = k_last - k_first + 1
-                for gap_lo, gap_hi in history.gaps:
-                    across = (_row_ns(k_first) < gap_hi) & (_row_ns(k_last) >= gap_lo)
-                    k_span[across] = counts[across]
-                np.testing.assert_array_equal(counts, k_span)
-                for col in range(2):
-                    np.testing.assert_array_equal(stats[0][:, col], k_first.astype(np.float64))
-                    np.testing.assert_array_equal(stats[1][:, col], k_first.astype(np.float64))
-                    np.testing.assert_array_equal(stats[2][:, col], k_last.astype(np.float64))
-                    np.testing.assert_array_equal(stats[3][:, col], k_last.astype(np.float64))
-                if y.size:
-                    assert np.all(np.diff(y) >= 0), "an increasing signal drawn going down"
-                    assert np.all(np.diff(x) >= 0)
-        finally:
-            stop.set()
-            thread.join(5)
-            store.stop()
-            tasks.shutdown()
-
+        renders, levels_seen = _stress(registry, module, store, history, 3.0)
         assert renders > 50
         assert max(levels_seen) >= 3
+
+    def test_backfill_live_fold_and_render_together(self, registry, module, monkeypatch):
+        """A module with a long history acquired late: the worker backfills it in small fetches
+        (and fills the gaps its live fetch leaves at this rate) while it folds new rows and the
+        reader renders. Every pass swaps a backfilled copy in; no reader sees a torn bucket, and
+        the backfill reaches the first row."""
+        monkeypatch.setattr(history_module, "FOLD_CHUNK_ROWS", 97)
+        monkeypatch.setattr(history_module, "BACKFILL_FETCH_ROWS", 997)
+        history_rows = 300_000
+        for first in range(0, history_rows, 50_000):
+            _push(registry, module, first, 50_000)
+        store = _store(registry, max_points=4096, pyramid_buckets=64)
+        store.backfill_budget_s = 0.0005  # a few fetches a pass: many passes, many swaps
+        history = store.acquire(module.id)
+        renders, levels_seen = _stress(registry, module, store, history, 4.0, first_k=history_rows)
+        assert renders > 50
+        assert max(levels_seen) >= 3
+        assert history.history_version > 20
+
+        store.backfill_budget_s = 1.0
+        _backfill_to_the_end(store, history)
+        assert history.gaps == ()
+        _check_held_buckets(history)
+        with history.lock:
+            assert history.pyramid.bounds[0] == BASE_NS
 
 
 def _write_e2e_profile(tmp_path, log_file):
@@ -625,6 +975,83 @@ def test_end_to_end_a_fast_module_longer_than_the_ring_is_drawn_whole(qapp, qtbo
             items = [item for item in plotter._no_data_items[plot_item] if item.isVisible()]
             assert len(items) == 1
             assert items[0].getRegion()[1] == pytest.approx(covered / 1e9, abs=1e-6)
+
+        plotter.close()
+    finally:
+        reg.stop()
+
+
+def test_end_to_end_a_plot_opened_late_shows_the_whole_session(qapp, qtbot, tmp_path, monkeypatch):
+    """Rows arrive long before any plot holds the module; a plot opened then loads the newest
+    max_points rows first and backfills the rest, so its overview ends up drawing the session
+    from its first row, shaded as loading meanwhile. Real kernels chained: file_tail source ->
+    pipeline -> central storage -> the store's periodic worker -> plotter."""
+    from blinkview.ui.widgets import plotter as plotter_module
+    from blinkview.ui.widgets.plotter import TelemetryPlotter
+
+    # Small fetches, one a pass: the backfill takes several passes, so the loading state shows
+    monkeypatch.setattr(history_module, "BACKFILL_FETCH_ROWS", 100)
+
+    total = 1000
+    burst = 50
+    log_file = tmp_path / "app.log"
+    log_file.write_bytes(b"prime\n")
+    _write_e2e_profile(tmp_path, log_file)
+
+    reg = make_real_registry(tmp_path, "telemetry_history_e2e_late", start=True)
+    store = reg.telemetry_history
+    store.max_points = 100
+    store.backfill_max_fetches = 1
+    try:
+        module = reg.id_registry.get_device("demo").get_module("sensor")
+        log_pool = reg.central.log_pool
+        # In bursts, so the rows' timestamps (taken as the source reads them) span seconds
+        for first in range(0, total, burst):
+            with log_file.open("ab") as f:
+                f.write("".join(f"sensor: {float(k)} {float(-k)}\n" for k in range(first, first + burst)).encode())
+            time.sleep(0.1)
+        qtbot.waitUntil(lambda: log_pool.latest_sequence() >= total, timeout=15_000)
+
+        plotter = TelemetryPlotter(make_real_gui_context(reg))
+        qtbot.addWidget(plotter)
+        plotter.resize(900, 600)
+        plotter.modules = [module]
+        plotter.show()
+        qtbot.waitExposed(plotter)
+        history = plotter.histories[module]
+
+        loading_seen = []
+
+        def complete():
+            plotter.apply_updates(force=True)
+            if not plotter.series_list:
+                return False
+            shading = [i for i in plotter._no_data_items.get(plotter.overview_plot, []) if i.isVisible()]
+            if history.loading and shading:
+                loading_seen.append(shading[0].toolTip() == plotter_module.LOADING_TOOLTIP)
+            _, y = plotter.series_list[0].overview_curve.getData()
+            return not history.loading and y is not None and y.size and y.min() == 0.0
+
+        qtbot.waitUntil(complete, timeout=30_000)
+        assert loading_seen and all(loading_seen)
+
+        series = plotter.series_list
+        x, y = series[0].overview_curve.getData()
+        assert (y.min(), y.max()) == (0.0, total - 1.0)
+        _, y1 = series[1].overview_curve.getData()
+        assert (y1.min(), y1.max()) == (-(total - 1.0), 0.0)
+        with history.lock:
+            covered = history.covered_from_ns()
+            assert history.size == 100
+            assert history.ring_oldest_ns() - covered > 1_000_000_000
+        assert x[0] * 1e9 == pytest.approx(covered, abs=2_000)
+        assert history.gaps == ()
+
+        # Done: what lies before the session's first row is shaded as never loaded
+        items = [item for item in plotter._no_data_items[plotter.overview_plot] if item.isVisible()]
+        assert len(items) == 1
+        assert items[0].toolTip() == plotter_module.NO_DATA_TOOLTIP
+        assert items[0].getRegion()[1] == pytest.approx(covered / 1e9, abs=1e-6)
 
         plotter.close()
     finally:
