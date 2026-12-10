@@ -17,7 +17,12 @@ from blinkview.core.dtypes import SEQ_NONE
 from blinkview.core.numpy_log import fetch_telemetry_window
 from blinkview.core.playback_clock import PlaybackMode
 from blinkview.core.session_generation import session_generation_of
-from blinkview.core.telemetry_history import PYRAMID_MIN_NS_PER_PIXEL, ModuleHistory, warmup_histories
+from blinkview.core.telemetry_history import (
+    HIDDEN_HOLD_INTERVAL_NS,
+    PYRAMID_MIN_NS_PER_PIXEL,
+    ModuleHistory,
+    warmup_histories,
+)
 from blinkview.core.warmup_registry import register_warmup
 from blinkview.ops.telemetry import (
     PLOT_INTERPOLATION_MODE_DISCRETE,
@@ -99,14 +104,14 @@ NO_DATA_TOOLTIP = "No data loaded for this time"
 LOADING_TOOLTIP = "Loading older data for this time"
 
 
-def _release_histories(gui_context, histories: dict):
-    """Gives back a plot's holds on the shared history store; also run from `destroyed`, for a
-    plot deleted without a closeEvent."""
+def _release_histories(gui_context, histories: dict, hold_interval: list):
+    """Gives back a plot's holds on the shared history store (made at hold_interval[0]); also run
+    from `destroyed`, for a plot deleted without a closeEvent."""
     registry = gui_context.registry
     store = getattr(registry, "telemetry_history", None) if registry is not None else None
     if store is not None:
         for history in histories.values():
-            store.release(history)
+            store.release(history, hold_interval[0])
     histories.clear()
 
 
@@ -267,7 +272,15 @@ class TelemetryPlotter(QWidget):
         self._clear_floor_ns: dict[ModuleIdentity, int] = {}
         # ModuleHistory.version the overview last drew, per module
         self._ov_drawn_versions: dict[ModuleIdentity, int] = {}
-        self.destroyed.connect(lambda *_args, ctx=gui_context, held=self.histories: _release_histories(ctx, held))
+        # The fetch interval every hold in `histories` asked the store for: the redraw interval
+        # while shown, a slow one while hidden. A list, mutated in place, for the `destroyed`
+        # fallback below.
+        self._hold_interval: list[int] = [HIDDEN_HOLD_INTERVAL_NS]
+        self.destroyed.connect(
+            lambda *_args, ctx=gui_context, held=self.histories, interval=self._hold_interval: _release_histories(
+                ctx, held, interval
+            )
+        )
 
         # Playback-clock following state (mirrors log_viewer.py's follow_playback/_clock
         # pattern). replay_buffers holds one ReplayWindowBuffer per module, populated only
@@ -656,24 +669,41 @@ class TelemetryPlotter(QWidget):
         registry = self.gui_context.registry
         return getattr(registry, "telemetry_history", None) if registry is not None else None
 
-    def _sync_histories(self):
-        """Holds the store's history of exactly the modules this plot shows. Runs while hidden
-        too: the worker keeps a held module fed, so a plot in a background tab has no gap."""
+    def _hold_interval_ns(self, visible: bool) -> int:
+        """How often this plot needs its modules fetched: at its redraw rate while shown. While
+        hidden it draws nothing, but the worker keeps its modules fed slowly, so the pyramid has
+        no gap when it is shown again."""
+        if visible:
+            return self._update_interval_ns
+        return max(self._update_interval_ns, HIDDEN_HOLD_INTERVAL_NS)
+
+    def _sync_histories(self, visible: Optional[bool] = None):
+        """Holds the store's history of exactly the modules this plot shows, at the interval it
+        needs them fetched at. Runs while hidden too."""
         histories = self.histories
         modules = self.modules
-        if len(histories) == len(modules) and all(m in histories for m in modules):
+        interval = self._hold_interval_ns(self.isVisible() if visible is None else visible)
+        same_modules = len(histories) == len(modules) and all(m in histories for m in modules)
+        if same_modules and interval == self._hold_interval[0]:
             return
         store = self._store()
         if store is None:
             return
+        held_interval = self._hold_interval[0]
+        if interval != held_interval:
+            for history in histories.values():
+                store.set_hold_interval(history, held_interval, interval)
+            self._hold_interval[0] = interval
+        if same_modules:
+            return
         for module in [m for m in histories if m not in modules]:
-            store.release(histories.pop(module))
+            store.release(histories.pop(module), interval)
             self._channels_ready.discard(module)
             self._clear_floor_ns.pop(module, None)
             self._ov_drawn_versions.pop(module, None)
         for module in modules:
             if module not in histories:
-                histories[module] = store.acquire(module.id)
+                histories[module] = store.acquire(module.id, interval)
 
     def _live_history(self, module: ModuleIdentity) -> Optional[ModuleHistory]:
         """The module's shared ring, or None before its series exist or while it still holds the
@@ -698,7 +728,7 @@ class TelemetryPlotter(QWidget):
         return history, history.lock, self._clear_floor_ns.get(module, 0), history.version
 
     def _release_histories(self):
-        _release_histories(self.gui_context, self.histories)
+        _release_histories(self.gui_context, self.histories, self._hold_interval)
         self._channels_ready.clear()
 
     def _in_replay(self) -> bool:
@@ -739,10 +769,11 @@ class TelemetryPlotter(QWidget):
                     line.hide()
 
     def apply_updates(self, force: bool = False):
-        self._sync_histories()
+        visible = self.isVisible()
+        self._sync_histories(visible)
         # A plot in a background tab would still redraw every tick, and several open plots add
         # up; showEvent catches up.
-        if not force and not self.isVisible():
+        if not force and not visible:
             return
         registry = self.gui_context.registry
         now_ns_func = registry.now_ns
@@ -784,13 +815,18 @@ class TelemetryPlotter(QWidget):
         playhead_active = following and (clock.is_playing or current_ts_ns != self._last_followed_ts_ns)
 
         # --- THROTTLE GATE ---
-        # If we are significantly ahead of our target interval, bail early.
-        # The 10ms deadzone ensures we don't miss a cycle due to tiny clock jitters.
+        # Redraws fall on the first tick past each multiple of the interval: the store's worker
+        # fetches the plot's modules just before those multiples (telemetry_history.POLL_LEAD_NS),
+        # so a redraw shows rows a few tens of ms old, not up to a whole interval old. At least
+        # half an interval apart, so a forced redraw just before a multiple isn't followed by
+        # another at once.
         deadzone_ns = 10_000_000
         gate_interval_ns = self.REPLAY_FOLLOW_UPDATE_INTERVAL_NS if playhead_active else self._update_interval_ns
         # BYPASS: Ignore the timer if a manual update was forced
-        if not force and (now_ns - self._last_update_ns) < (gate_interval_ns - deadzone_ns):
-            return
+        if not force:
+            last_ns = self._last_update_ns
+            if now_ns - last_ns < gate_interval_ns // 2 or now_ns // gate_interval_ns == last_ns // gate_interval_ns:
+                return
 
         self._last_update_ns = now_ns
 

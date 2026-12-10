@@ -867,3 +867,104 @@ class TestInitModuleChannelsDropsStaleSeries:
         plotter._init_module_channels(plotter.module, num_channels)
 
         assert all(s.index < num_channels for s in plotter.series_list if s.module == plotter.module)
+
+
+class TestStoreHolds:
+    """A plot asks the history store for its modules at its redraw interval while shown, at a slow
+    one while hidden (wiki:plans/plot-history-pyramid.md, worker cadence)."""
+
+    def _tabs(self, qtbot, registry, rates=("10 Hz", "2 Hz")):
+        from qtpy.QtWidgets import QTabWidget
+
+        device = registry.id_registry.get_device("plottertest")
+        module = device.get_module("floats")
+        tabs = QTabWidget()
+        qtbot.addWidget(tabs)
+        plots = []
+        for rate in rates:
+            plot = TelemetryPlotter(make_real_gui_context(registry))
+            plot.modules = [module]
+            plot._on_freq_changed(rate)
+            tabs.addTab(plot, rate)
+            plots.append(plot)
+        tabs.resize(800, 600)
+        tabs.show()
+        qtbot.waitExposed(tabs)
+        for plot in plots:
+            plot.apply_updates()
+        return tabs, plots, module
+
+    def test_a_shown_plot_holds_at_its_rate_and_a_hidden_one_slowly(self, qtbot, registry):
+        from blinkview.core.telemetry_history import HIDDEN_HOLD_INTERVAL_NS
+
+        tabs, (shown, hidden), module = self._tabs(qtbot, registry)
+        store = registry.telemetry_history
+        history = shown.histories[module]
+        assert hidden.histories[module] is history
+        assert history.hold_intervals == {100_000_000: 1, HIDDEN_HOLD_INTERVAL_NS: 1}
+        assert history.hold_interval_ns == 100_000_000
+
+        tabs.setCurrentIndex(1)
+        for plot in (shown, hidden):
+            plot.apply_updates()
+        assert history.hold_intervals == {500_000_000: 1, HIDDEN_HOLD_INTERVAL_NS: 1}
+        assert history.hold_interval_ns == 500_000_000
+
+        hidden._on_freq_changed("20 Hz")
+        hidden.apply_updates()
+        assert history.hold_intervals == {50_000_000: 1, HIDDEN_HOLD_INTERVAL_NS: 1}
+
+        hidden.close()
+        assert history.hold_intervals == {HIDDEN_HOLD_INTERVAL_NS: 1}
+        shown.close()
+        assert store.held_module_ids() == []
+
+    def test_a_deleted_plot_gives_its_hold_back_at_the_interval_it_held(self, qtbot, registry):
+        import shiboken6
+
+        tabs, (shown, hidden), module = self._tabs(qtbot, registry, rates=("5 Hz", "1 Hz"))
+        history = shown.histories[module]
+        shiboken6.delete(shown)
+        assert history.hold_intervals == {1_000_000_000: 1}
+        assert history.ref_count == 1
+
+    def test_redraws_fall_on_the_first_tick_past_each_multiple_of_the_interval(self, qtbot, plotter, monkeypatch):
+        registry = plotter.gui_context.registry
+        plotter.show()
+        qtbot.waitExposed(plotter)
+        plotter._on_freq_changed("5 Hz")
+        interval = 200_000_000
+        base = (registry.now_ns() // interval + 10) * interval
+        clock = [base + 3_000_000]
+        monkeypatch.setattr(registry, "now_ns", lambda: clock[0])
+        plotter.apply_updates(force=True)
+        assert plotter._last_update_ns == clock[0]
+
+        redraws = []
+        for tick in range(1, 60):  # 16 ms GUI ticks, about 0.95 s
+            clock[0] = base + 3_000_000 + tick * 16_000_000
+            before = plotter._last_update_ns
+            plotter.apply_updates()
+            if plotter._last_update_ns != before:
+                redraws.append(clock[0] - base)
+        # One redraw per interval, each on the first tick past a multiple of it
+        assert [t // interval for t in redraws] == [1, 2, 3, 4]
+        assert all(t % interval < 16_000_000 for t in redraws)
+
+    def test_a_forced_redraw_just_before_a_multiple_is_not_followed_by_another_at_once(
+        self, qtbot, plotter, monkeypatch
+    ):
+        registry = plotter.gui_context.registry
+        plotter.show()
+        qtbot.waitExposed(plotter)
+        plotter._on_freq_changed("1 Hz")
+        base = (registry.now_ns() // 1_000_000_000 + 10) * 1_000_000_000
+        clock = [base - 5_000_000]
+        monkeypatch.setattr(registry, "now_ns", lambda: clock[0])
+        plotter.apply_updates(force=True)
+        clock[0] = base + 11_000_000
+        plotter.apply_updates()
+        assert plotter._last_update_ns == base - 5_000_000
+        clock[0] = base + 1_000_000_000 + 2_000_000
+        plotter.apply_updates()
+        assert plotter._last_update_ns == clock[0]

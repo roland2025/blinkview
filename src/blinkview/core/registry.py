@@ -826,6 +826,8 @@ class Registry:
                         max_points=system_ctx.settings.get("plot.max_points", DEFAULT_MAX_POINTS),
                         generation_fn=lambda: self.session_generation,
                         logger=self.logger,
+                        # The plots' redraw clock: fetches land just before their redraws
+                        now_fn=self.now_ns,
                     )
             except Exception as e:
                 # print(f"[Registry] Error configuring central storage: {e}")

@@ -11,7 +11,9 @@ worker does every log_pool read for them and folds the rows into each module's r
 min/max pyramid, so several plots of one module share one fetch, and the UI thread never fetches.
 The raw ring holds the newest max_points rows; the pyramid the module's whole history in the
 session, at a resolution that falls with age: the worker loads the newest rows first, then
-backfills the older ones (and the spans a pass that fell behind skipped) a bounded amount per pass.
+backfills the older ones (and the spans a pass that fell behind skipped) at a bounded share of its
+time. Each module is fetched as often as the plots holding it redraw, not at a fixed rate: many
+small fetches cost more than a few big ones (plot-history-store-phase-1-cpu-a-b-in-the-real-app).
 """
 
 import threading
@@ -53,8 +55,39 @@ if TYPE_CHECKING:
 
 DEFAULT_MAX_POINTS = 50_000
 
-# Worker cadence; plot redraw rates (1 Hz default) are independent of it.
-WORKER_INTERVAL_S = 0.1
+# How often the worker fetches a module is set by its holders: each hold names the interval it
+# needs the module's rows at (a plot: its redraw interval), and the fastest hold wins. A small
+# fetch costs more per row than a big one, so a module isn't fetched more often than that.
+# A hold that names no interval (a consumer other than a plot) gets the old fixed cadence.
+DEFAULT_HOLD_INTERVAL_NS = 100_000_000
+
+# A plot in a background tab draws nothing, but its module must still be fed: without the rows
+# the pyramid would have a gap. Slow, since nobody waits for them.
+HIDDEN_HOLD_INTERVAL_NS = 1_000_000_000
+
+# Floor for a module's fetch interval: plots redraw at 60 Hz at most, and the GUI ticks no faster.
+MIN_POLL_INTERVAL_NS = 1_000_000_000 // 60
+
+# A module is fetched at least often enough that this share of max_points rows arrives between
+# two fetches (at its observed row rate), so a fast module doesn't outrun the raw ring and leave
+# gaps for the backfill to refill.
+MAX_ROWS_SHARE_PER_FETCH = 0.5
+
+# Fetches are due this long before a multiple of the interval: a plot redraws on those multiples
+# (TelemetryPlotter.apply_updates), so it draws rows at most this old instead of up to a whole
+# interval old. Covers a pass and the scheduler's wake-up lateness (a Windows timer tick).
+POLL_LEAD_NS = 25_000_000
+
+# A pass also fetches modules due within this much: the scheduler can wake a little early on
+# another clock, and a separate pass for each would cost a dispatch each.
+DUE_SLACK_NS = 2_000_000
+
+# The worker's pass interval while nothing is held, nothing is due sooner, or a pass failed.
+IDLE_INTERVAL_S = 1.0
+
+# A module's row rate (for the max_points bound) follows a rise at once and a fall by this share
+# per fetch: one quiet fetch between bursts must not let the next burst outrun the ring.
+ROW_RATE_DECAY = 0.25
 
 # Rows folded per lock hold: the UI thread waits at most one chunk's copy, not a whole backlog.
 FOLD_CHUNK_ROWS = 16_384
@@ -71,10 +104,18 @@ PYRAMID_MIN_NS_PER_PIXEL = 1 << PYRAMID_LEVEL0_SHIFT
 # rows of one module, > 500 k rows/s at the defaults.
 MAX_GAPS = 64
 
-# Worker time per pass spent loading older rows (wiki:plans/plot-history-pyramid.md, "Backfill"):
-# the next pass's live fetch is late by at most about this much, and the worker stays under half
-# a core at the 10 Hz cadence.
+# Share of wall time the worker spends loading older rows (wiki:plans/plot-history-pyramid.md,
+# "Backfill"), however often the plots need passes: a backfill then takes as long with 1 Hz plots
+# as with 60 Hz ones, and the worker stays under half a core.
+BACKFILL_SHARE = 0.4
+
+# The most backfill time one pass gets: a live fetch due during it is late by at most about this
+# much.
 BACKFILL_PASS_BUDGET_S = 0.04
+
+# While a backfill has rows left, passes come at least this often, so it runs at its share when
+# every held module is fetched slowly.
+BACKFILL_TICK_NS = 100_000_000
 
 # Module rows per backfill fetch: big enough that the per-fetch overhead (a pool snapshot, a few
 # array-pool buffers) is small next to the rows, small enough to check the pass budget often.
@@ -156,6 +197,20 @@ class ModuleHistory:
         self.ref_count = 0
         self.error_logged = False
 
+        # Fetch scheduling. hold_intervals counts the holds per interval they asked for (changed
+        # under the store's lock); hold_interval_ns is the fastest of them, read by the worker
+        # without a lock.
+        self.hold_intervals: dict[int, int] = {}
+        self.hold_interval_ns = DEFAULT_HOLD_INTERVAL_NS
+        # Store clock time the next fetch is due at (0: at the next pass), and the hold interval
+        # it was worked out for: the worker alone writes both, and moves the due time forward
+        # when a faster hold has come since.
+        self.next_due_ns = 0
+        self.due_for_interval_ns = 0
+        # Rows per second at the last fetches, and when the last fetch was (0: none yet)
+        self.row_rate = 0.0
+        self.rate_at_ns = 0
+
     def allocate(self, num_channels: int):
         capacity = self.max_points * 2  # mirrored: every window is one contiguous slice
         self.x_data = np.zeros(capacity, dtype=dtypes.PLOT_TS_TYPE)
@@ -193,6 +248,8 @@ class ModuleHistory:
         self.last_seq = SEQ_NONE
         self.fills = []
         self.spare_pyramid = None
+        # The new session's first fetch brings its backlog, not a rate
+        self.rate_at_ns = 0
 
     def _add_fill(self, start_seq: int, end_seq: int, gap):
         """Queues rows start_seq < seq <= end_seq for the backfill. A gap's fill is newer than
@@ -271,8 +328,15 @@ class ModuleHistory:
 
 
 class TelemetryHistoryStore:
-    """Owned by the registry. acquire()/release() are reference counted and called from the UI
-    thread; poll() is the worker pass, run by start()'s periodic task (or directly in tests)."""
+    """Owned by the registry. acquire()/set_hold_interval()/release() are reference counted and
+    called from the UI thread. The worker (start()) runs a pass when a held module's fetch is due
+    and fetches only the modules due; poll() is a whole pass over every held module (tests,
+    warmup).
+
+    A module's fetch interval is the fastest of its holds' intervals, shortened when its row rate
+    would bring more than MAX_ROWS_SHARE_PER_FETCH of max_points rows between two fetches. Fetches
+    fall POLL_LEAD_NS before multiples of the interval on `now_fn`'s clock, where a plot on the
+    same clock redraws."""
 
     def __init__(
         self,
@@ -282,6 +346,7 @@ class TelemetryHistoryStore:
         generation_fn: Callable[[], int] = lambda: 0,
         logger=None,
         pyramid_buckets: int = PYRAMID_BUCKETS,
+        now_fn: Callable[[], int] = time.monotonic_ns,
     ):
         self.log_pool = log_pool
         self.array_pool = array_pool
@@ -290,6 +355,9 @@ class TelemetryHistoryStore:
         self._generation_fn = generation_fn
         self._generation = generation_fn()
         self.logger = logger
+        # The plots' clock (Registry.now_ns): fetches line up with their redraws on it
+        self._now_fn = now_fn
+        self.min_interval_ns = MIN_POLL_INTERVAL_NS
 
         self._entries: dict[int, ModuleHistory] = {}
         # Rebuilt on acquire/release, so the worker iterates without the store lock and without
@@ -303,22 +371,31 @@ class TelemetryHistoryStore:
         self._tasks: Optional["TaskManager"] = None
         self._task_id: Optional[str] = None
 
-        # Backfill work per pass; 0 turns the backfill off. Tests bound it by fetches instead of
-        # time (backfill_max_fetches) to step through a backfill deterministically.
+        # The most backfill time one pass gets; 0 turns the backfill off. Tests bound it by
+        # fetches instead of time (backfill_max_fetches) to step through a backfill
+        # deterministically.
         self.backfill_budget_s = BACKFILL_PASS_BUDGET_S
+        self.backfill_share = BACKFILL_SHARE
         self.backfill_max_fetches: Optional[int] = None
         # Which module's backfill a pass starts with, so several held modules take turns
         self._backfill_turn = 0
+        # Backfill time the scheduled passes may still spend (ns, perf_counter): earned at
+        # backfill_share of the wall time between passes, up to one pass's budget; a pass that
+        # overran its fetch leaves it negative, and the next passes pay that back.
+        self._backfill_credit_ns = 0
+        self._backfill_credit_at_ns = 0
 
     @property
     def generation(self) -> int:
         """The session generation the store last reset to."""
         return self._generation
 
-    def acquire(self, module_id: int) -> ModuleHistory:
+    def acquire(self, module_id: int, interval_ns: int = DEFAULT_HOLD_INTERVAL_NS) -> ModuleHistory:
         """The module's history, created on first acquire; the worker feeds it until the last
-        holder releases it."""
+        holder releases it, at least every `interval_ns` (the holder's redraw interval) while this
+        hold lasts. Give the same interval to release() or set_hold_interval()."""
         module_id = int(module_id)
+        interval_ns = int(interval_ns)
         with self._lock:
             entry = self._entries.get(module_id)
             if entry is None:
@@ -326,26 +403,107 @@ class TelemetryHistoryStore:
                 self._entries[module_id] = entry
                 self._entries_snapshot = tuple(self._entries.values())
             entry.ref_count += 1
-            return entry
+            sooner = self._add_hold(entry, interval_ns)
+        if sooner:
+            self._wake()
+        return entry
 
-    def release(self, entry: ModuleHistory):
+    def set_hold_interval(self, entry: ModuleHistory, old_interval_ns: int, new_interval_ns: int):
+        """Changes one hold's interval (a plot's redraw rate changed, or it was hidden or shown)."""
+        old_interval_ns = int(old_interval_ns)
+        new_interval_ns = int(new_interval_ns)
+        if old_interval_ns == new_interval_ns:
+            return
+        with self._lock:
+            if entry.ref_count <= 0 or self._entries.get(entry.module_id) is not entry:
+                return
+            self._drop_hold(entry, old_interval_ns)
+            sooner = self._add_hold(entry, new_interval_ns)
+        if sooner:
+            self._wake()
+
+    def release(self, entry: ModuleHistory, interval_ns: int = DEFAULT_HOLD_INTERVAL_NS):
         """Drops one hold; the last one drops the module's history (reopening a plot loads it
         again, backfill included)."""
         with self._lock:
             if entry.ref_count <= 0:
                 return
             entry.ref_count -= 1
+            self._drop_hold(entry, int(interval_ns))
             if entry.ref_count == 0 and self._entries.get(entry.module_id) is entry:
                 del self._entries[entry.module_id]
                 self._entries_snapshot = tuple(self._entries.values())
 
+    @staticmethod
+    def _add_hold(entry: ModuleHistory, interval_ns: int) -> bool:
+        """Caller holds self._lock. True when the module needs fetching sooner than the worker,
+        which may be asleep until a later pass, has planned."""
+        holds = entry.hold_intervals
+        first = not holds
+        holds[interval_ns] = holds.get(interval_ns, 0) + 1
+        previous = entry.hold_interval_ns
+        entry.hold_interval_ns = min(holds)
+        return first or entry.hold_interval_ns < previous
+
+    @staticmethod
+    def _drop_hold(entry: ModuleHistory, interval_ns: int):
+        """Caller holds self._lock. A slower fastest hold takes effect from the next fetch on."""
+        holds = entry.hold_intervals
+        if interval_ns not in holds:
+            # A caller that lost track of its interval: drop the slowest, which can only make
+            # fetches more frequent than needed, never too rare
+            if not holds:
+                return
+            interval_ns = max(holds)
+        if holds[interval_ns] <= 1:
+            del holds[interval_ns]
+        else:
+            holds[interval_ns] -= 1
+        if holds:
+            entry.hold_interval_ns = min(holds)
+
     def held_module_ids(self) -> list[int]:
         return [entry.module_id for entry in self._entries_snapshot]
 
-    def start(self, tasks: "TaskManager", interval_s: float = WORKER_INTERVAL_S):
+    def poll_interval_ns(self, entry: ModuleHistory) -> int:
+        """How often the worker fetches `entry`: its fastest hold's interval, split into equal
+        parts while the module's row rate would bring more than MAX_ROWS_SHARE_PER_FETCH of
+        max_points rows in one (the parts keep its multiples, where the plots redraw), never
+        below min_interval_ns."""
+        interval = entry.hold_interval_ns
+        rate = entry.row_rate
+        if rate > 0.0:
+            bound = int(self.max_points * MAX_ROWS_SHARE_PER_FETCH * 1e9 / rate)
+            if bound < interval:
+                parts = -(-interval // max(bound, 1))
+                interval //= parts
+        return max(interval, self.min_interval_ns)
+
+    def _next_due_ns(self, entry: ModuleHistory, now_ns: int) -> int:
+        """The first fetch time after now_ns: POLL_LEAD_NS (at most a quarter interval) before a
+        multiple of the poll interval. A pass that ran late moves on to the next multiple instead
+        of catching up."""
+        interval = self.poll_interval_ns(entry)
+        lead = min(POLL_LEAD_NS, interval // 4)
+        return ((now_ns + lead) // interval + 1) * interval - lead
+
+    def _note_rows(self, entry: ModuleHistory, rows: int, now_ns: int):
+        """Updates entry's row rate from a fetch of `rows` rows at now_ns."""
+        previous = entry.rate_at_ns
+        entry.rate_at_ns = now_ns
+        if previous == 0 or now_ns <= previous:
+            return
+        measured = rows * 1e9 / (now_ns - previous)
+        rate = entry.row_rate
+        entry.row_rate = measured if measured >= rate else rate + (measured - rate) * ROW_RATE_DECAY
+
+    def start(self, tasks: "TaskManager", min_interval_s: Optional[float] = None):
+        """Runs the worker on `tasks`; min_interval_s overrides the fetch interval floor (tests)."""
+        if min_interval_s is not None:
+            self.min_interval_ns = max(1, int(min_interval_s * 1e9))
         if self._task_id is None:
             self._tasks = tasks
-            self._task_id = tasks.run_periodic(interval_s, self._periodic_poll)
+            self._task_id = tasks.run_self_scheduled(self._scheduled_poll, 0.0, IDLE_INTERVAL_S)
 
     def stop(self):
         """Stops the worker and waits out a pass already running."""
@@ -356,19 +514,32 @@ class TelemetryHistoryStore:
         with self._poll_lock:
             pass
 
-    def _periodic_poll(self):
+    def _wake(self):
+        """Has the worker run a pass now: a module was acquired or is due sooner than the pass
+        it sleeps until. Called without the store's lock (the worker's pass may need it)."""
+        tasks, task_id = self._tasks, self._task_id
+        if tasks is not None and task_id is not None:
+            tasks.wake(task_id)
+
+    def _scheduled_poll(self) -> Optional[float]:
+        """The worker's pass; returns the seconds until the next one."""
         # A pass the scheduler handed to the pool just before stop() can reach the lock after
         # stop() has returned; it must not touch the histories then.
         with self._poll_lock:
-            if self._task_id is not None:
-                self._poll_locked()
+            if self._task_id is None:
+                return None
+            return self._poll_locked(due_only=True)
 
     def poll(self):
-        """One worker pass: discovery and fetch for every held module, then backfill."""
+        """One whole worker pass: discovery and fetch for every held module, due or not, then up
+        to one pass's backfill budget."""
         with self._poll_lock:
             self._poll_locked()
 
-    def _poll_locked(self):
+    def _poll_locked(self, due_only: bool = False) -> float:
+        """Fetches the held modules (with due_only, those due), then backfills. Returns the
+        seconds until a module is next due, or until the backfill's next turn."""
+        now_ns = self._now_fn()
         generation = self._generation_fn()
         entries = self._entries_snapshot
         if generation != self._generation:
@@ -377,14 +548,60 @@ class TelemetryHistoryStore:
                 entry._reset(generation)
 
         latest_seq = self.log_pool.latest_sequence()
+        fetch_until_ns = now_ns + DUE_SLACK_NS
+        next_ns = now_ns + int(IDLE_INTERVAL_S * 1e9)
+        backfilling = False
         for entry in entries:
-            try:
-                self._feed(entry, latest_seq)
-            except Exception as e:
-                self._log_error(entry, "fetch", e)
+            hold_interval = entry.hold_interval_ns
+            if hold_interval != entry.due_for_interval_ns:
+                # A hold came or went since the due time was set: a faster one moves it forward
+                entry.due_for_interval_ns = hold_interval
+                sooner = self._next_due_ns(entry, now_ns)
+                if sooner < entry.next_due_ns:
+                    entry.next_due_ns = sooner
+            was_due = entry.next_due_ns <= fetch_until_ns
+            if was_due or not due_only:
+                try:
+                    rows = self._feed(entry, latest_seq, now_ns)
+                    if rows >= 0:
+                        self._note_rows(entry, rows, now_ns)
+                except Exception as e:
+                    self._log_error(entry, "fetch", e)
+                # From the due time this fetch served, when it came a little early (DUE_SLACK_NS):
+                # from now, the same due time would come round again at once
+                due = self._next_due_ns(entry, max(now_ns, entry.next_due_ns) if was_due else now_ns)
+                if entry.num_channels == 0 and entry.next_discovery_ns > due:
+                    due = entry.next_discovery_ns
+                entry.next_due_ns = due
+            if entry.next_due_ns < next_ns:
+                next_ns = entry.next_due_ns
+            if entry.fills:
+                backfilling = True
 
-        if self.backfill_budget_s > 0 and entries:
-            self._backfill(entries, time.perf_counter_ns() + int(self.backfill_budget_s * 1e9))
+        if self.backfill_budget_s > 0 and backfilling:
+            budget_ns = int(self.backfill_budget_s * 1e9)
+            if due_only:
+                self._backfill_scheduled(entries, budget_ns)
+            else:
+                self._backfill(entries, time.perf_counter_ns() + budget_ns)
+            if any(entry.fills for entry in entries):
+                next_ns = min(next_ns, now_ns + BACKFILL_TICK_NS)
+        return max(0, next_ns - self._now_fn()) / 1e9
+
+    def _backfill_scheduled(self, entries: tuple, budget_ns: int):
+        """A scheduled pass's backfill: whatever credit backfill_share of the wall time since the
+        last one earned, so the backfill runs as fast whatever the passes' rate."""
+        clock_ns = time.perf_counter_ns()
+        if self._backfill_credit_at_ns:
+            earned = int((clock_ns - self._backfill_credit_at_ns) * self.backfill_share)
+            self._backfill_credit_ns = min(self._backfill_credit_ns + earned, budget_ns)
+        else:
+            self._backfill_credit_ns = budget_ns
+        self._backfill_credit_at_ns = clock_ns
+        if self._backfill_credit_ns <= 0:
+            return
+        self._backfill(entries, clock_ns + self._backfill_credit_ns)
+        self._backfill_credit_ns -= time.perf_counter_ns() - clock_ns
 
     def _log_error(self, entry: ModuleHistory, what: str, e: Exception):
         # TaskManager drops a periodic task's exception silently; log it once per module instead
@@ -397,21 +614,22 @@ class TelemetryHistoryStore:
         else:
             print(f"[TelemetryHistoryStore] {what} failed for module {entry.module_id}: {e!r}")
 
-    def _feed(self, entry: ModuleHistory, latest_seq: int):
+    def _feed(self, entry: ModuleHistory, latest_seq: int, now_ns: int) -> int:
+        """Folds entry's rows since the last fetch (the newest max_points + 1 of them; older ones
+        go to the backfill). Returns the rows fetched, -1 while its channels are not found yet."""
         num_channels = entry.num_channels
         if num_channels == 0:
-            now_ns = time.monotonic_ns()
             if now_ns < entry.next_discovery_ns:
-                return
+                return -1
             _, num_channels = get_telemetry_anchor(
                 self.log_pool, entry.module_id, SEQ_NONE, self._discovery_workspace, 1
             )
             if num_channels <= 0:
                 entry.next_discovery_ns = now_ns + DISCOVERY_RETRY_NS
-                return
+                return -1
             entry.allocate(num_channels)
         elif entry.last_seq != SEQ_NONE and entry.last_seq >= latest_seq:
-            return
+            return 0
 
         start_seq = int(entry.last_seq)
         end_seq = int(self.log_pool.latest_sequence())
@@ -431,6 +649,12 @@ class TelemetryHistoryStore:
             if end_seq > start_seq:
                 entry.last_seq = dtypes.SEQ_TYPE(end_seq)
             count = batch.times.size
+            if entry.rate_at_ns == 0 and count > 1:
+                # No fetch before this one to time the rows against: the rows' own span gives a
+                # rate, so a fast module is bounded from its second fetch on, not its third
+                span_ns = int(batch.times_int64[count - 1]) - int(batch.times_int64[0])
+                if span_ns > 0:
+                    entry.row_rate = (count - 1) * 1e9 / span_ns
             if next_end_seq > start_seq:
                 # The fetch filled up before reaching the rows already held: the older rows go
                 # to the backfill. After the first fetch, they are a span this pass skipped.
@@ -459,6 +683,7 @@ class TelemetryHistoryStore:
                 with entry.lock:
                     entry.num_channels = num_channels
                     entry.loading = bool(entry.fills)
+        return count
 
     def _backfill(self, entries: tuple, deadline_ns: int):
         """Spends the pass's backfill budget on the held modules with older rows to load, a
@@ -577,7 +802,7 @@ def warmup_histories(helper: "NumbaWarmupHelper") -> list:
     one.allocate(1)
     one.num_channels = 1
     one.ref_count = 1
-    store._feed(one, helper.log_pool.latest_sequence())
+    store._feed(one, helper.log_pool.latest_sequence(), store._now_fn())
     if one.fills:
         store._backfill_entry(one, time.perf_counter_ns() + 60_000_000_000)
     histories.insert(0, one)

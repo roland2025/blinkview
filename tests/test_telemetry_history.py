@@ -58,13 +58,15 @@ def _push(registry, module, first, count, channels=2, message=None, spacing_ns=S
         registry.central.log_pool.batch_append(src)
 
 
-def _store(registry, max_points=50_000, generation=None, pyramid_buckets=8192):
+def _store(registry, max_points=50_000, generation=None, pyramid_buckets=8192, now_fn=None):
+    kwargs = {"now_fn": now_fn} if now_fn is not None else {}
     return TelemetryHistoryStore(
         registry.central.log_pool,
         registry.system_ctx.array_pool,
         max_points=max_points,
         generation_fn=(lambda: generation[0]) if generation is not None else (lambda: 0),
         pyramid_buckets=pyramid_buckets,
+        **kwargs,
     )
 
 
@@ -217,10 +219,10 @@ class TestPoll:
         fine = store.acquire(other.id)
         real_feed = store._feed
 
-        def feed(entry, latest_seq):
+        def feed(entry, latest_seq, now_ns):
             if entry is broken:
                 raise RuntimeError("boom")
-            real_feed(entry, latest_seq)
+            return real_feed(entry, latest_seq, now_ns)
 
         monkeypatch.setattr(store, "_feed", feed)
         store.poll()
@@ -640,13 +642,346 @@ class TestBackfillFromColdSegments:
             log_pool.release_all()
 
 
+SEC = 1_000_000_000
+LEAD = history_module.POLL_LEAD_NS
+# A store clock time on a whole second: every interval's multiples line up there
+T0 = 1_000 * SEC
+
+
+class _Clock:
+    """The store's clock (now_fn), moved by hand."""
+
+    def __init__(self, t=T0):
+        self.t = t
+
+    def __call__(self):
+        return self.t
+
+
+def _scheduled_pass(store):
+    """One pass of the worker as start() runs it (only the modules due); seconds to the next."""
+    with store._poll_lock:
+        return store._poll_locked(due_only=True)
+
+
+class TestScheduling:
+    """Each module is fetched at the interval its fastest hold asked for, POLL_LEAD_NS before
+    each multiple of it (where a plot at that rate redraws), more often when its row rate would
+    bring more than half of max_points rows per fetch."""
+
+    def test_each_module_is_fetched_when_due_and_only_then(self, registry, module):
+        other = registry.id_registry.get_device("board").get_module("other")
+        clock = _Clock()
+        store = _store(registry, now_fn=clock)
+        slow = store.acquire(module.id, interval_ns=SEC)
+        fast = store.acquire(other.id, interval_ns=100 * MS)
+        _push(registry, module, 0, 3, spacing_ns=MS)
+        _push(registry, other, 0, 3, spacing_ns=MS)
+
+        delay = _scheduled_pass(store)  # both new: fetched at once
+        assert slow.size == 3 and fast.size == 3
+        assert slow.next_due_ns == T0 + SEC - LEAD
+        assert fast.next_due_ns == T0 + 100 * MS - LEAD
+        assert delay == pytest.approx((100 * MS - LEAD) / 1e9)
+
+        _push(registry, module, 3, 2, spacing_ns=MS)
+        _push(registry, other, 3, 2, spacing_ns=MS)
+        clock.t = T0 + 50 * MS
+        delay = _scheduled_pass(store)  # nothing due: nothing fetched
+        assert slow.size == 3 and fast.size == 3
+        assert delay == pytest.approx((100 * MS - LEAD - 50 * MS) / 1e9)
+
+        clock.t = fast.next_due_ns
+        _scheduled_pass(store)
+        assert fast.size == 5 and slow.size == 3
+        assert fast.next_due_ns == T0 + 200 * MS - LEAD
+
+        clock.t = T0 + SEC - LEAD + 3 * MS  # a late wake-up still serves the due time it missed
+        _scheduled_pass(store)
+        assert slow.size == 5
+        assert slow.next_due_ns == T0 + 2 * SEC - LEAD
+        assert fast.next_due_ns == T0 + SEC + 100 * MS - LEAD
+
+    def test_a_pass_woken_a_little_early_fetches_and_moves_to_the_next_multiple(self, registry, module):
+        clock = _Clock()
+        store = _store(registry, now_fn=clock)
+        history = store.acquire(module.id, interval_ns=SEC)
+        _push(registry, module, 0, 3, spacing_ns=MS)
+        _scheduled_pass(store)
+        _push(registry, module, 3, 2, spacing_ns=MS)
+        clock.t = T0 + SEC - LEAD - history_module.DUE_SLACK_NS // 2
+        _scheduled_pass(store)
+        assert history.size == 5
+        assert history.next_due_ns == T0 + 2 * SEC - LEAD
+
+    def test_a_pass_that_fell_far_behind_does_not_catch_up(self, registry, module):
+        clock = _Clock()
+        store = _store(registry, now_fn=clock)
+        history = store.acquire(module.id, interval_ns=100 * MS)
+        _push(registry, module, 0, 3, spacing_ns=MS)
+        _scheduled_pass(store)
+        clock.t = T0 + 730 * MS
+        _scheduled_pass(store)
+        assert history.next_due_ns == T0 + 800 * MS - LEAD
+
+    def test_the_fastest_hold_wins_and_the_next_fastest_takes_over_on_its_release(self, registry, module):
+        clock = _Clock()
+        store = _store(registry, now_fn=clock)
+        history = store.acquire(module.id, interval_ns=SEC)
+        store.acquire(module.id, interval_ns=200 * MS)
+        store.acquire(module.id, interval_ns=SEC)
+        assert history.hold_intervals == {SEC: 2, 200 * MS: 1}
+        assert store.poll_interval_ns(history) == 200 * MS
+        _push(registry, module, 0, 3, spacing_ns=MS)
+        _scheduled_pass(store)
+        assert history.next_due_ns == T0 + 200 * MS - LEAD
+
+        store.release(history, 200 * MS)
+        assert history.hold_intervals == {SEC: 2}
+        assert store.poll_interval_ns(history) == SEC
+        # Already planned at the faster rate: that fetch still comes, the next at the slower one
+        clock.t = history.next_due_ns
+        _scheduled_pass(store)
+        assert history.next_due_ns == T0 + SEC - LEAD
+
+    def test_a_faster_hold_moves_the_planned_fetch_forward(self, registry, module):
+        clock = _Clock()
+        store = _store(registry, now_fn=clock)
+        history = store.acquire(module.id, interval_ns=SEC)
+        _push(registry, module, 0, 3, spacing_ns=MS)
+        _scheduled_pass(store)
+        assert history.next_due_ns == T0 + SEC - LEAD
+
+        clock.t = T0 + 130 * MS
+        store.set_hold_interval(history, SEC, 100 * MS)
+        assert history.hold_intervals == {100 * MS: 1}
+        delay = _scheduled_pass(store)
+        assert history.next_due_ns == T0 + 200 * MS - LEAD
+        assert delay == pytest.approx((200 * MS - LEAD - 130 * MS) / 1e9)
+
+        # Slower again: from the next fetch on
+        store.set_hold_interval(history, 100 * MS, SEC)
+        clock.t = history.next_due_ns
+        _scheduled_pass(store)
+        assert history.next_due_ns == T0 + SEC - LEAD
+
+    def test_a_faster_hold_wakes_the_sleeping_worker(self, registry, module):
+        class Tasks:
+            def __init__(self):
+                self.woken = 0
+
+            def run_self_scheduled(self, func, delay_s, fallback_s):
+                return "task"
+
+            def wake(self, task_id, delay_s=0.0):
+                self.woken += 1
+
+            def stop_periodic(self, task_id):
+                pass
+
+        tasks = Tasks()
+        store = _store(registry, now_fn=_Clock())
+        store.start(tasks)
+        history = store.acquire(module.id, interval_ns=SEC)
+        assert tasks.woken == 1  # a new module: discovery at once
+        store.acquire(module.id, interval_ns=SEC)
+        store.set_hold_interval(history, SEC, 2 * SEC)
+        assert tasks.woken == 1  # not sooner than planned
+        store.set_hold_interval(history, 2 * SEC, 100 * MS)
+        assert tasks.woken == 2
+        store.stop()
+
+    def test_a_hidden_plots_slow_hold_and_a_shown_plots_fast_one(self, registry, module):
+        clock = _Clock()
+        store = _store(registry, now_fn=clock)
+        hidden = history_module.HIDDEN_HOLD_INTERVAL_NS
+        history = store.acquire(module.id, interval_ns=hidden)
+        _push(registry, module, 0, 3, spacing_ns=MS)
+        _scheduled_pass(store)
+        assert store.poll_interval_ns(history) == hidden
+        assert history.next_due_ns == T0 + hidden - LEAD
+
+        store.acquire(module.id, interval_ns=50 * MS)  # the same module in a shown 20 Hz plot
+        _scheduled_pass(store)
+        assert history.next_due_ns == T0 + 50 * MS - 50 * MS // 4  # the lead: a quarter at most
+        store.release(history, 50 * MS)
+        clock.t = history.next_due_ns
+        _scheduled_pass(store)
+        assert history.next_due_ns == T0 + hidden - LEAD
+
+    def test_the_interval_never_falls_below_the_floor(self, registry, module):
+        store = _store(registry, now_fn=_Clock())
+        history = store.acquire(module.id, interval_ns=MS)
+        assert store.poll_interval_ns(history) == history_module.MIN_POLL_INTERVAL_NS
+        interval = 20 * MS
+        store.acquire(module.id, interval_ns=interval)
+        store.min_interval_ns = MS
+        assert store.poll_interval_ns(history) == MS  # the 1 ms hold, the floor lowered
+        store.release(history, MS)
+        assert store._next_due_ns(history, T0) == T0 + interval - interval // 4
+
+    def test_a_fast_module_is_fetched_before_half_of_max_points_rows_arrive(self, registry, module):
+        """A 1 s hold on a 5 kHz module with max_points = 1000: one fetch a second would bring
+        5000 rows and skip 4000 of them; the store fetches every 100 ms instead (still on the
+        second's multiples), and no row is skipped."""
+        clock = _Clock()
+        store = _store(registry, max_points=1000, now_fn=clock)
+        store.backfill_budget_s = 0  # a gap must not be hidden by a backfill
+        history = store.acquire(module.id, interval_ns=SEC)
+        step_ns, rows_per_step, spacing = 10 * MS, 50, 200_000  # 5000 rows/s
+        k = 0
+        _push(registry, module, k, rows_per_step, spacing_ns=spacing)
+        k += rows_per_step
+        next_pass = clock.t
+        fetch_times = []
+        version = history.version
+        for _ in range(300):  # 3 s
+            if clock.t >= next_pass:
+                next_pass = clock.t + int(_scheduled_pass(store) * 1e9)
+                if history.version != version:
+                    fetch_times.append(clock.t)
+                    version = history.version
+            clock.t += step_ns
+            _push(registry, module, k, rows_per_step, spacing_ns=spacing)
+            k += rows_per_step
+
+        assert history.gaps == () and history.fills == []
+        assert history.newest_ns() >= BASE_NS + (k - rows_per_step * 11) * spacing
+        assert store.poll_interval_ns(history) == 100 * MS
+        steady = np.diff(fetch_times[2:])
+        assert steady.min() >= 90 * MS and steady.max() <= 110 * MS
+        assert {(t + LEAD) % (100 * MS) for t in fetch_times[2:]} <= {0, 5 * MS}
+        _, _, y_min, y_max = _render_whole(history)
+        assert (y_min, y_max) == (0.0, float((history.newest_ns() - BASE_NS) // spacing))
+
+    def test_the_bound_eases_off_when_the_module_slows_down(self, registry, module):
+        clock = _Clock()
+        store = _store(registry, max_points=1000, now_fn=clock)
+        history = store.acquire(module.id, interval_ns=SEC)
+        history.row_rate = 5000.0
+        assert store.poll_interval_ns(history) == 100 * MS
+        _push(registry, module, 0, 3, spacing_ns=MS)
+        _scheduled_pass(store)
+        for _ in range(30):  # quiet fetches: the rate decays
+            clock.t = history.next_due_ns
+            _scheduled_pass(store)
+        assert history.row_rate < 500
+        assert store.poll_interval_ns(history) == SEC
+
+    def test_the_last_release_leaves_the_worker_idle(self, registry, module):
+        store = _store(registry, now_fn=_Clock())
+        history = store.acquire(module.id, interval_ns=100 * MS)
+        _push(registry, module, 0, 3, spacing_ns=MS)
+        _scheduled_pass(store)
+        store.release(history, 100 * MS)
+        assert store.held_module_ids() == []
+        assert _scheduled_pass(store) == pytest.approx(history_module.IDLE_INTERVAL_S)
+
+    def test_a_release_with_an_unknown_interval_drops_the_slowest_hold(self, registry, module):
+        store = _store(registry, now_fn=_Clock())
+        history = store.acquire(module.id, interval_ns=SEC)
+        store.acquire(module.id, interval_ns=100 * MS)
+        store.release(history, 7)
+        assert history.hold_intervals == {100 * MS: 1}
+        assert history.ref_count == 1
+
+    def test_a_module_still_being_discovered_is_retried_at_the_discovery_interval(self, registry, module):
+        clock = _Clock()
+        store = _store(registry, now_fn=clock)
+        history = store.acquire(module.id, interval_ns=50 * MS)
+        _push(registry, module, 0, 3, message="hello")
+        _scheduled_pass(store)
+        assert history.num_channels == 0
+        assert history.next_due_ns == T0 + history_module.DISCOVERY_RETRY_NS
+
+
+class TestBackfillShare:
+    """The scheduled passes' backfill gets BACKFILL_SHARE of the wall time, whatever the pass
+    rate: a fetch that overruns a short pass's credit is paid back by the next passes."""
+
+    @pytest.mark.parametrize("pass_interval_ms", [8, 17, 100, 250])
+    def test_the_share_of_time_backfilling_does_not_depend_on_the_pass_rate(
+        self, registry, monkeypatch, pass_interval_ms
+    ):
+        from types import SimpleNamespace
+
+        fake = [10 * SEC]
+        monkeypatch.setattr(history_module, "time", SimpleNamespace(perf_counter_ns=lambda: fake[0]))
+        store = _store(registry)
+        fetch_ns = 7 * MS  # one backfill fetch: a pass spends at least this once it starts one
+        spent = [0]
+
+        def backfill(entries, deadline_ns):
+            used = 0
+            while True:
+                used += fetch_ns
+                if fake[0] + used >= deadline_ns:
+                    break
+            fake[0] += used
+            spent[0] += used
+
+        monkeypatch.setattr(store, "_backfill", backfill)
+        interval = pass_interval_ms * MS
+        # While backfilling, passes come at least every BACKFILL_TICK_NS
+        interval = min(interval, history_module.BACKFILL_TICK_NS)
+        start = fake[0]
+        next_pass = start
+        while fake[0] - start < 20 * SEC:
+            fake[0] = max(fake[0], next_pass)
+            pass_start = fake[0]
+            store._backfill_scheduled((), int(store.backfill_budget_s * 1e9))
+            next_pass = pass_start + interval
+        share = spent[0] / (fake[0] - start)
+        assert share == pytest.approx(history_module.BACKFILL_SHARE, abs=0.03)
+
+    def test_one_pass_never_gets_more_than_the_pass_budget(self, registry, monkeypatch):
+        from types import SimpleNamespace
+
+        fake = [10 * SEC]
+        monkeypatch.setattr(history_module, "time", SimpleNamespace(perf_counter_ns=lambda: fake[0]))
+        store = _store(registry)
+        budgets = []
+        monkeypatch.setattr(store, "_backfill", lambda entries, deadline_ns: budgets.append(deadline_ns - fake[0]))
+        budget = int(store.backfill_budget_s * 1e9)
+        store._backfill_scheduled((), budget)
+        fake[0] += 30 * SEC  # a long quiet spell earns no more than one pass's budget
+        store._backfill_scheduled((), budget)
+        assert budgets == [budget, budget]
+
+    def test_scheduled_passes_tick_at_the_backfill_interval_while_rows_are_left(self, registry, module, monkeypatch):
+        monkeypatch.setattr(history_module, "BACKFILL_FETCH_ROWS", 100)
+        clock = _Clock()
+        _push(registry, module, 0, 3000, spacing_ns=10 * MS)  # slow enough for 1 s fetches
+        store = _store(registry, max_points=200, now_fn=clock)
+        store.backfill_max_fetches = 1
+        history = store.acquire(module.id, interval_ns=SEC)
+        delay = _scheduled_pass(store)
+        assert history.loading
+        assert delay == pytest.approx(history_module.BACKFILL_TICK_NS / 1e9)
+        passes = 1
+        while history.loading:
+            clock.t += history_module.BACKFILL_TICK_NS
+            # Credit for the wall time since the last pass: real time here, a little each time
+            store._backfill_credit_ns = int(store.backfill_budget_s * 1e9)
+            _scheduled_pass(store)
+            passes += 1
+            assert passes < 100
+        with history.lock:
+            assert history.covered_from_ns() == BASE_NS
+        # Done: back to the module's own interval
+        clock.t += history_module.BACKFILL_TICK_NS
+        delay = _scheduled_pass(store)
+        assert delay == pytest.approx((history.next_due_ns - clock.t) / 1e9)
+        assert history.next_due_ns % SEC == SEC - LEAD
+
+
 class TestWorker:
     def test_the_periodic_worker_fills_a_held_module_and_stops(self, registry, module):
         tasks = TaskManager(max_workers=1)
         store = _store(registry)
         try:
-            history = store.acquire(module.id)
-            store.start(tasks, interval_s=0.01)
+            history = store.acquire(module.id, interval_ns=10_000_000)
+            store.start(tasks, min_interval_s=0.01)
             _push(registry, module, 0, 4)
             deadline = time.monotonic() + 5
             while history.size < 4 and time.monotonic() < deadline:
@@ -669,9 +1004,9 @@ class TestConcurrentFoldAndRender:
         head/size that doesn't match the data, breaks one of the checks."""
         monkeypatch.setattr(history_module, "FOLD_CHUNK_ROWS", 97)  # many short holds
         store = _store(registry, max_points=4096)
-        history = store.acquire(module.id)
+        history = store.acquire(module.id, interval_ns=2_000_000)
         tasks = TaskManager(max_workers=1)
-        store.start(tasks, interval_s=0.002)
+        store.start(tasks, min_interval_s=0.002)
 
         stop = threading.Event()
         written = [0]
@@ -769,7 +1104,7 @@ def _stress(registry, module, store, history, seconds, first_k=0):
     """The store's periodic worker folds while a writer appends rows from first_k on and this
     thread renders and checks the pyramid in a loop. Returns (renders, levels seen)."""
     tasks = TaskManager(max_workers=1)
-    store.start(tasks, interval_s=0.002)
+    store.start(tasks, min_interval_s=0.002)
     stop = threading.Event()
 
     def writer():
@@ -806,7 +1141,7 @@ class TestConcurrentFoldAndPyramidRender:
         reader renders, and any bucket caught half-written fails _check_held_buckets."""
         monkeypatch.setattr(history_module, "FOLD_CHUNK_ROWS", 97)
         store = _store(registry, max_points=4096, pyramid_buckets=64)
-        history = store.acquire(module.id)
+        history = store.acquire(module.id, interval_ns=2_000_000)
         renders, levels_seen = _stress(registry, module, store, history, 3.0)
         assert renders > 50
         assert max(levels_seen) >= 3
@@ -823,7 +1158,7 @@ class TestConcurrentFoldAndPyramidRender:
             _push(registry, module, first, 50_000)
         store = _store(registry, max_points=4096, pyramid_buckets=64)
         store.backfill_budget_s = 0.0005  # a few fetches a pass: many passes, many swaps
-        history = store.acquire(module.id)
+        history = store.acquire(module.id, interval_ns=2_000_000)
         renders, levels_seen = _stress(registry, module, store, history, 4.0, first_k=history_rows)
         assert renders > 50
         assert max(levels_seen) >= 3
@@ -1055,4 +1390,118 @@ def test_end_to_end_a_plot_opened_late_shows_the_whole_session(qapp, qtbot, tmp_
 
         plotter.close()
     finally:
+        reg.stop()
+
+
+def test_end_to_end_modules_are_fetched_at_their_plots_rates_just_before_each_redraw(
+    qapp, qtbot, tmp_path, monkeypatch
+):
+    """The real worker (registry started) with real kernels chained: file_tail source -> pipeline
+    -> central storage -> store -> two plots in tabs, ticked like the main window does. `sensor`
+    is in the shown 5 Hz plot and the hidden one, `aux` only in the hidden one: sensor is fetched
+    5 times a second, each fetch just before the shown plot's redraw; aux about once a second."""
+    from qtpy.QtCore import QTimer
+    from qtpy.QtWidgets import QTabWidget
+
+    from blinkview.ui.widgets.plotter import TelemetryPlotter
+
+    log_file = tmp_path / "app.log"
+    log_file.write_bytes(b"prime\n")
+    _write_e2e_profile(tmp_path, log_file)
+    reg = make_real_registry(tmp_path, "telemetry_history_e2e_cadence", start=True)
+    store = reg.telemetry_history
+
+    fetches = {}
+    real_feed = store._feed
+
+    def feed(entry, latest_seq, now_ns):
+        rows = real_feed(entry, latest_seq, now_ns)
+        fetches.setdefault(entry.module_id, []).append(time.perf_counter())
+        return rows
+
+    monkeypatch.setattr(store, "_feed", feed)
+
+    stop = threading.Event()
+
+    def writer():
+        k = 0
+        while not stop.is_set():
+            with log_file.open("ab") as f:
+                f.write(f"sensor: {float(k)} {float(-k)}\naux: {float(k)}\n".encode())
+            k += 1
+            time.sleep(0.01)
+
+    thread = threading.Thread(target=writer, daemon=True)
+    thread.start()
+    timer = None
+    try:
+        device = reg.id_registry.get_device("demo")
+        sensor, aux = device.get_module("sensor"), device.get_module("aux")
+        tabs = QTabWidget()
+        qtbot.addWidget(tabs)
+        shown = TelemetryPlotter(make_real_gui_context(reg))
+        shown.modules = [sensor]
+        shown._on_freq_changed("5 Hz")
+        hidden = TelemetryPlotter(make_real_gui_context(reg))
+        hidden.modules = [sensor, aux]
+        hidden._on_freq_changed("5 Hz")
+        tabs.addTab(shown, "shown")
+        tabs.addTab(hidden, "hidden")
+        tabs.resize(900, 600)
+        tabs.show()
+        qtbot.waitExposed(tabs)
+
+        redraws = []
+
+        def tick():
+            for plot in (shown, hidden):
+                before = plot._last_update_ns
+                plot.apply_updates()
+                if plot is shown and plot._last_update_ns != before:
+                    redraws.append(time.perf_counter())
+
+        timer = QTimer()
+        timer.timeout.connect(tick)
+        timer.start(16)
+        def fed():
+            held = shown.histories.get(sensor), hidden.histories.get(aux)
+            return all(h is not None and h.size > 0 for h in held)
+
+        qtbot.waitUntil(fed, timeout=15_000)
+        qtbot.wait(1000)
+        window_start = time.perf_counter()
+        fetches.clear()
+        redraws.clear()
+        qtbot.wait(3000)
+        window = time.perf_counter() - window_start
+    finally:
+        if timer is not None:
+            timer.stop()
+        stop.set()
+        thread.join(5)
+
+    try:
+        history = shown.histories[sensor]
+        assert history.hold_intervals == {200_000_000: 1, history_module.HIDDEN_HOLD_INTERVAL_NS: 1}
+        assert hidden.histories[aux].hold_intervals == {history_module.HIDDEN_HOLD_INTERVAL_NS: 1}
+        sensor_rate = len(fetches[sensor.id]) / window
+        aux_rate = len(fetches.get(aux.id, [])) / window
+        assert 4.0 <= sensor_rate <= 6.5, fetches
+        assert 0.6 <= aux_rate <= 1.7, fetches
+        assert history.gaps == ()
+
+        # Each redraw follows a fetch of its module by about the lead, not up to a whole interval
+        times = np.array(fetches[sensor.id])
+        since_fetch = []
+        for t in redraws:
+            before = times[times <= t]
+            if before.size:
+                since_fetch.append(t - before[-1])
+        assert len(since_fetch) >= 10
+        assert float(np.median(since_fetch)) < 0.08, since_fetch
+        assert float(np.percentile(since_fetch, 80)) < 0.12, since_fetch
+    finally:
+        shown.close()
+        hidden.close()
+        assert store.held_module_ids() == []
         reg.stop()

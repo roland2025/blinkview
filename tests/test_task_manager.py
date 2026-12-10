@@ -127,3 +127,98 @@ def test_multiple_periodic_tasks_run_independently(task_manager):
     task_manager.run_periodic(0.08, make_recorder("b"))
 
     assert _wait_until(lambda: counts["a"] >= 2 and counts["b"] >= 2, timeout=3.0)
+
+
+class TestSelfScheduled:
+    """run_self_scheduled / wake: the plot history store's worker runs when a module is due."""
+
+    def test_the_next_run_comes_after_the_delay_the_run_returned(self, task_manager):
+        times = []
+
+        def run():
+            times.append(time.monotonic())
+            return 0.15 if len(times) == 1 else 0.01
+
+        task_manager.run_self_scheduled(run, 0.0, fallback_s=5.0)
+        assert _wait_until(lambda: len(times) >= 3, timeout=2.0)
+        assert times[1] - times[0] >= 0.14
+        assert times[2] - times[1] < 0.1
+
+    def test_none_or_an_exception_falls_back_to_the_fallback_delay(self, task_manager):
+        times = []
+
+        def run():
+            times.append(time.monotonic())
+            if len(times) == 1:
+                raise RuntimeError("boom")
+            return None
+
+        task_manager.run_self_scheduled(run, 0.0, fallback_s=0.2)
+        assert _wait_until(lambda: len(times) >= 3, timeout=3.0)
+        assert times[1] - times[0] >= 0.19
+        assert times[2] - times[1] >= 0.19
+
+    def test_wake_brings_a_sleeping_task_forward(self, task_manager):
+        times = []
+        task_id = task_manager.run_self_scheduled(lambda: times.append(time.monotonic()) or 60.0, 0.0)
+        assert _wait_until(lambda: len(times) == 1)
+        woken_at = time.monotonic()
+        task_manager.wake(task_id)
+        assert _wait_until(lambda: len(times) == 2, timeout=1.0)
+        assert times[1] - woken_at < 0.5
+
+    def test_wake_never_postpones(self, task_manager):
+        times = []
+        task_id = task_manager.run_self_scheduled(lambda: times.append(time.monotonic()) or 0.1, 0.0)
+        assert _wait_until(lambda: len(times) == 1)
+        task_manager.wake(task_id, delay_s=30.0)
+        assert _wait_until(lambda: len(times) >= 2, timeout=1.0)
+
+    def test_a_wake_during_a_run_applies_when_it_returns(self, task_manager):
+        started = threading.Event()
+        release = threading.Event()
+        times = []
+
+        def run():
+            times.append(time.monotonic())
+            if len(times) == 1:
+                started.set()
+                release.wait(2.0)
+            return 60.0
+
+        task_id = task_manager.run_self_scheduled(run, 0.0)
+        assert started.wait(2.0)
+        task_manager.wake(task_id)
+        release.set()
+        assert _wait_until(lambda: len(times) == 2, timeout=1.0)
+
+    def test_a_run_longer_than_its_delay_is_followed_not_overlapped(self, task_manager):
+        active = [0]
+        overlaps = []
+        runs = []
+        lock = threading.Lock()
+
+        def run():
+            with lock:
+                active[0] += 1
+                overlaps.append(active[0] > 1)
+            time.sleep(0.03)
+            with lock:
+                active[0] -= 1
+            runs.append(1)
+            return 0.0
+
+        task_manager.run_self_scheduled(run, 0.0)
+        assert _wait_until(lambda: len(runs) >= 5, timeout=2.0)
+        assert not any(overlaps)
+
+    def test_stop_periodic_stops_it(self, task_manager):
+        runs = []
+        task_id = task_manager.run_self_scheduled(lambda: runs.append(1) or 0.01, 0.0)
+        assert _wait_until(lambda: len(runs) >= 2)
+        task_manager.stop_periodic(task_id)
+        time.sleep(0.05)
+        count = len(runs)
+        time.sleep(0.1)
+        assert len(runs) == count
+        task_manager.wake(task_id)  # gone: a no-op
