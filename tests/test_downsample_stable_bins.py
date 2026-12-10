@@ -12,8 +12,7 @@ import numpy as np
 import pytest
 
 from blinkview.core import dtypes
-from blinkview.core.buffers import ReplayWindowBuffer
-from blinkview.core.types.log_batch import TelemetryBatch
+from blinkview.core.types.telemetry import TelemetryBufferBundle
 from blinkview.ops.telemetry import (
     PLOT_INTERPOLATION_MODE_LINEAR,
     nb_downsample_inplace,
@@ -39,19 +38,17 @@ def samples(first, count):
 
 def main_points(first, count, t_min_s, t_max_s):
     ts, y = samples(first, count)
-    buf = ReplayWindowBuffer(capacity=count, num_channels=1)
-    buf.update(
-        TelemetryBatch(
-            times=(ts / 1e9).astype(dtypes.PLOT_TS_TYPE),
-            times_int64=ts,
-            values=y.reshape(-1, 1).astype(dtypes.PLOT_VAL_TYPE),
-            watermark=0,
-        )
+    bundle = TelemetryBufferBundle(
+        x_data=(ts / 1e9).astype(dtypes.PLOT_TS_TYPE),
+        x_data_int64=ts,
+        y_data=np.asfortranarray(y.reshape(-1, 1).astype(dtypes.PLOT_VAL_TYPE)),
+        data_start=0,
+        data_size=count,
     )
     out_x = np.zeros(50_000, dtype=dtypes.PLOT_TS_TYPE)
     out_y = np.zeros(50_000, dtype=dtypes.PLOT_VAL_TYPE)
     n, _, _ = nb_slice_and_downsample(
-        buf.bundle(), 0, out_x, out_y, t_min_s, t_max_s, BINS, PLOT_INTERPOLATION_MODE_LINEAR
+        bundle, 0, out_x, out_y, t_min_s, t_max_s, BINS, PLOT_INTERPOLATION_MODE_LINEAR
     )
     assert BINS < n < count  # binned, not copied
     return out_x[:n].copy(), out_y[:n].copy()

@@ -20,9 +20,11 @@ import blinkview.core.telemetry_history as history_module
 from blinkview.core import dtypes
 from blinkview.core.dtypes import SEQ_NONE
 from blinkview.core.numpy_batch_manager import PooledLogBatch
+from blinkview.core.playback_clock import PlaybackMode
 from blinkview.core.task_manager import TaskManager
 from blinkview.core.telemetry_history import ModuleHistory, TelemetryHistoryStore
 from blinkview.core.types.log_batch import TelemetryBatch
+from blinkview.core.types.telemetry import TelemetryBufferBundle
 from blinkview.ops.telemetry import PLOT_INTERPOLATION_MODE_LINEAR, nb_slice_and_downsample
 from blinkview.ops.telemetry_pyramid import PYRAMID_EMPTY_ID
 from tests.fakes.real_registry import make_real_gui_context, make_real_registry
@@ -997,6 +999,228 @@ class TestWorker:
             tasks.shutdown()
 
 
+def _ns(k):
+    """Time of row k pushed with spacing_ns=MS."""
+    return BASE_NS + k * MS
+
+
+def _window_rows(window):
+    with window.lock:
+        b = window.bundle()
+        return b.x_data_int64[: b.data_size].copy(), b.y_data[: b.data_size, 0].copy()
+
+
+def _counting_window_fetch(monkeypatch, during=None):
+    """Counts the worker's window fetches; `during` runs inside each, after the rows are read."""
+    calls = []
+    real = history_module.fetch_telemetry_window
+
+    @contextlib.contextmanager
+    def fetch(*args, **kwargs):
+        calls.append(kwargs["anchor_ts_ns"])
+        with real(*args, **kwargs) as batch:
+            if during is not None:
+                during()
+            yield batch
+
+    monkeypatch.setattr(history_module, "fetch_telemetry_window", fetch)
+    return calls
+
+
+class TestTelemetryWindow:
+    """The store's window requests (phase 4): a plot asks for a view's raw rows, the worker
+    fetches them; only the newest request of a window counts, each side is bounded in rows."""
+
+    def test_a_request_is_answered_with_its_spans_rows_and_one_row_past_each_edge(self, registry, module):
+        _push(registry, module, 0, 1000, channels=1, spacing_ns=MS)
+        store = _store(registry)
+        window = store.open_window(module.id, 1)
+        store.request_window(window, _ns(200), _ns(300), store.generation)
+        assert window.pending and window.size == 0
+        store.poll()
+
+        times, values = _window_rows(window)
+        assert times.tolist() == [_ns(k) for k in range(199, 302)]
+        assert values.tolist() == [float(k) for k in range(199, 302)]
+        assert not window.pending
+        assert window.version == 1
+        with window.lock:
+            assert window.holds(_ns(200), _ns(300), store.generation)
+            assert not window.holds(_ns(199), _ns(300), store.generation)
+            assert not window.holds(_ns(200), _ns(300), store.generation + 1)
+            assert not window.at_end
+
+    def test_a_window_reaching_past_the_newest_row_is_at_the_end(self, registry, module):
+        _push(registry, module, 0, 100, channels=1, spacing_ns=MS)
+        store = _store(registry)
+        window = store.open_window(module.id, 1)
+        store.request_window(window, _ns(50), _ns(200), store.generation)
+        store.poll()
+        assert window.at_end
+        assert _window_rows(window)[0][-1] == _ns(99)
+
+    def test_requests_not_taken_yet_give_way_to_the_newest(self, registry, module, monkeypatch):
+        _push(registry, module, 0, 1000, channels=1, spacing_ns=MS)
+        store = _store(registry)
+        calls = _counting_window_fetch(monkeypatch)
+        window = store.open_window(module.id, 1)
+        for first in (100, 300, 600):
+            store.request_window(window, _ns(first), _ns(first + 50), store.generation)
+        store.poll()
+
+        assert len(calls) == 1
+        assert window.served_id == window.request_id == 3
+        assert _window_rows(window)[0][1] == _ns(600)
+        store.poll()
+        assert len(calls) == 1  # nothing left to serve
+
+    def test_a_request_overtaken_during_its_fetch_is_drawn_and_the_newer_one_served_next(
+        self, registry, module, monkeypatch
+    ):
+        _push(registry, module, 0, 1000, channels=1, spacing_ns=MS)
+        store = _store(registry)
+        window = store.open_window(module.id, 1)
+        overtaken = []
+
+        def drag_on():
+            if not overtaken:
+                overtaken.append(True)
+                store.request_window(window, _ns(700), _ns(750), store.generation)
+
+        calls = _counting_window_fetch(monkeypatch, during=drag_on)
+        store.request_window(window, _ns(100), _ns(150), store.generation)
+        store.poll()
+
+        # While a view is dragged every fetch is overtaken: its rows still show, the newer
+        # request stays pending
+        assert _window_rows(window)[0][1] == _ns(100)
+        assert window.pending
+        assert window.version == 1
+        store.poll()
+        assert len(calls) == 2
+        assert _window_rows(window)[0][1] == _ns(700)
+        assert not window.pending
+
+    def test_each_side_brings_the_rows_nearest_the_middle_up_to_its_bound(self, registry, module):
+        _push(registry, module, 0, 1000, channels=1, spacing_ns=MS)
+        store = _store(registry)
+        window = store.open_window(module.id, 1, rows_per_side=10)
+        store.request_window(window, _ns(100), _ns(900), store.generation)
+        store.poll()
+
+        times, values = _window_rows(window)
+        # Middle at row 500: 11 rows below it (its bound plus the slot an edge row would take)
+        # and 11 from it on, consecutive
+        assert values.tolist() == [float(k) for k in range(489, 511)]
+        assert window.size <= window.capacity
+        with window.lock:
+            assert window.lo_ns == _ns(489) + 1 and window.hi_ns == _ns(510) - 1
+            assert window.holds(_ns(490), _ns(509), store.generation)
+            assert not window.holds(_ns(100), _ns(900), store.generation)
+            assert not window.at_end
+
+    def test_closing_a_window_drops_its_request_and_the_rows_of_a_fetch_under_way(self, registry, module, monkeypatch):
+        _push(registry, module, 0, 1000, channels=1, spacing_ns=MS)
+        store = _store(registry)
+        window = store.open_window(module.id, 1)
+        calls = _counting_window_fetch(monkeypatch, during=lambda: store.close_window(window))
+        store.request_window(window, _ns(100), _ns(200), store.generation)
+        store.poll()
+        assert len(calls) == 1
+        assert window.size == 0 and window.version == 0
+
+        other = store.open_window(module.id, 1)
+        store.request_window(other, _ns(100), _ns(200), store.generation)
+        store.close_window(other)
+        store.poll()
+        assert len(calls) == 1
+        assert store._windows_snapshot == ()
+
+    def test_a_session_rotating_during_the_fetch_answers_without_rows(self, registry, module, monkeypatch):
+        _push(registry, module, 0, 1000, channels=1, spacing_ns=MS)
+        generation = [0]
+        store = _store(registry, generation=generation)
+        window = store.open_window(module.id, 1)
+        _counting_window_fetch(monkeypatch, during=lambda: generation.__setitem__(0, 1))
+        store.request_window(window, _ns(100), _ns(200), 0)
+        store.poll()
+        assert window.size == 0
+        assert window.generation == -1
+        assert not window.pending  # answered: the plot asks again from the new session
+
+    def test_a_request_from_a_session_already_over_is_answered_without_a_fetch(self, registry, module, monkeypatch):
+        _push(registry, module, 0, 1000, channels=1, spacing_ns=MS)
+        generation = [0]
+        store = _store(registry, generation=generation)
+        window = store.open_window(module.id, 1)
+        calls = _counting_window_fetch(monkeypatch)
+        generation[0] = 1
+        store.request_window(window, _ns(100), _ns(200), 0)
+        store.poll()
+        assert calls == []
+        assert window.size == 0 and not window.pending
+
+    def test_a_clear_floor_hides_the_rows_before_it(self, registry, module):
+        _push(registry, module, 0, 1000, channels=1, spacing_ns=MS)
+        store = _store(registry)
+        window = store.open_window(module.id, 1)
+        store.request_window(window, _ns(200), _ns(300), store.generation)
+        store.poll()
+        with window.lock:
+            b = window.bundle(_ns(250))
+            assert b.x_data_int64[b.data_start] == _ns(250)
+            assert b.data_start + b.data_size == window.size
+
+    def test_a_request_cuts_a_backfill_pass_short_and_the_next_pass_comes_at_once(self, registry, module, monkeypatch):
+        monkeypatch.setattr(history_module, "BACKFILL_FETCH_ROWS", 100)
+        _push(registry, module, 0, 5000, channels=1, spacing_ns=MS)
+        store = _store(registry, max_points=100)
+        store.backfill_budget_s = 60.0
+        history = store.acquire(module.id)
+        window = store.open_window(module.id, 1)
+        backfill_fetches = []
+        real_before = history_module.fetch_telemetry_before
+
+        @contextlib.contextmanager
+        def before(*args, **kwargs):
+            with real_before(*args, **kwargs) as result:
+                if args[7] == history_module.BACKFILL_FETCH_ROWS:
+                    backfill_fetches.append(1)
+                    if len(backfill_fetches) == 3:
+                        store.request_window(window, _ns(100), _ns(200), store.generation)
+                yield result
+
+        monkeypatch.setattr(history_module, "fetch_telemetry_before", before)
+        with store._poll_lock:
+            delay = store._poll_locked()
+        assert len(backfill_fetches) == 3
+        assert history.fills  # 4900 rows left, 300 loaded
+        assert delay == 0.0
+        assert window.pending
+        store.poll()
+        assert not window.pending and window.size > 0
+
+    def test_a_request_wakes_the_sleeping_worker(self, registry, module):
+        _push(registry, module, 0, 1000, channels=1, spacing_ns=MS)
+        tasks = TaskManager(max_workers=1)
+        store = _store(registry)
+        try:
+            store.start(tasks)
+            time.sleep(0.05)  # the idle worker now sleeps for IDLE_INTERVAL_S
+            window = store.open_window(module.id, 1)
+            asked = time.perf_counter()
+            store.request_window(window, _ns(100), _ns(200), store.generation)
+            deadline = time.monotonic() + 5
+            while window.pending and time.monotonic() < deadline:
+                time.sleep(0.002)
+            assert not window.pending
+            assert time.perf_counter() - asked < 0.5 * history_module.IDLE_INTERVAL_S
+            assert window.size == 103
+        finally:
+            store.stop()
+            tasks.shutdown()
+
+
 class TestConcurrentFoldAndRender:
     def test_a_reader_rendering_in_a_loop_never_sees_a_torn_ring(self, registry, module, monkeypatch):
         """The worker folds while a reader renders under the lock, as a plot does. Every row k
@@ -1463,6 +1687,7 @@ def test_end_to_end_modules_are_fetched_at_their_plots_rates_just_before_each_re
         timer = QTimer()
         timer.timeout.connect(tick)
         timer.start(16)
+
         def fed():
             held = shown.histories.get(sensor), hidden.histories.get(aux)
             return all(h is not None and h.size > 0 for h in held)
@@ -1504,4 +1729,134 @@ def test_end_to_end_modules_are_fetched_at_their_plots_rates_just_before_each_re
         shown.close()
         hidden.close()
         assert store.held_module_ids() == []
+        reg.stop()
+
+
+def test_end_to_end_a_zoom_into_old_time_draws_the_raw_rows_the_worker_fetched(qapp, qtbot, tmp_path):
+    """Phase 4 with real kernels chained: file_tail source -> pipeline -> central storage -> the
+    store's periodic worker (registry started) -> a shown plot. Zoomed in on time the ring no
+    longer holds, finer than the pyramid, the plot draws the raw rows a window request brought,
+    in LIVE and in REPLAY following the playhead; the UI thread never fetches."""
+    from blinkview.core.numpy_log import fetch_telemetry_before
+    from blinkview.ui.widgets.plotter import SOURCE_WINDOW, TelemetryPlotter
+
+    log_file = tmp_path / "app.log"
+    log_file.write_bytes(b"prime\n")
+    _write_e2e_profile(tmp_path, log_file)
+
+    reg = make_real_registry(tmp_path, "telemetry_history_e2e_window", start=True)
+    reg.telemetry_history.max_points = 200
+    main_thread = threading.get_ident()
+    fetch_threads = []
+    real_fetch = history_module.fetch_telemetry_window
+
+    @contextlib.contextmanager
+    def fetch(*args, **kwargs):
+        fetch_threads.append(threading.get_ident())
+        with real_fetch(*args, **kwargs) as batch:
+            yield batch
+
+    history_module.fetch_telemetry_window = fetch
+    try:
+        module = reg.id_registry.get_device("demo").get_module("sensor")
+        plotter = TelemetryPlotter(make_real_gui_context(reg))
+        qtbot.addWidget(plotter)
+        plotter.resize(900, 600)
+        plotter.modules = [module]
+        plotter.show()
+        qtbot.waitExposed(plotter)
+
+        total = 3000
+        burst = 50
+        history = plotter.histories[module]
+        for first in range(0, total, burst):
+            with log_file.open("ab") as f:
+                f.write("".join(f"sensor: {float(k)} {float(-k)}\n" for k in range(first, first + burst)).encode())
+            if first == 0:
+                qtbot.waitUntil(lambda: history.num_channels > 0, timeout=10_000)
+            time.sleep(0.02)
+
+        def folded():
+            values = _rows(history)[1] if history.num_channels else None
+            return values is not None and values.size and values[-1, 0] == total - 1 and not history.fills
+
+        qtbot.waitUntil(folded, timeout=20_000)
+
+        # Every row of the module, oldest first, read here only to know what the plot must draw
+        workspace = np.zeros(64)
+        with fetch_telemetry_before(
+            reg.system_ctx.array_pool,
+            reg.central.log_pool,
+            module.id,
+            SEQ_NONE,
+            int(reg.central.log_pool.latest_sequence()),
+            2,
+            workspace,
+            total + 10,
+            1 << 40,
+            np.zeros(module.id + 1, dtype=dtypes.LEVEL_TYPE),
+        ) as (batch, _):
+            every_row = TelemetryBufferBundle(
+                x_data=batch.times.copy(),
+                x_data_int64=batch.times_int64.copy(),
+                y_data=np.asfortranarray(batch.values),
+                data_start=0,
+                data_size=batch.times.size,
+            )
+        all_ns = every_row.x_data_int64
+        assert every_row.data_size == total
+        with history.lock:
+            ring_oldest = history.ring_oldest_ns()
+        lo_ns, hi_ns = int(all_ns[500]), int(all_ns[900])
+        assert hi_ns < ring_oldest
+        assert hi_ns - lo_ns < 500_000_000  # finer than the pyramid's finest level at 900 px
+
+        plotter.apply_updates(force=True)
+        series = plotter.series_list[0]
+
+        def drawn_from_window():
+            # What the plot draws must be the downsample of every raw row of the view
+            plotter.apply_updates()
+            if series._drawn_kind != SOURCE_WINDOW:
+                return False
+            t_min, t_max = series.plot_item.viewRange()[0]
+            out_x, out_y = np.zeros(50_000), np.zeros(50_000)
+            n, _, _ = nb_slice_and_downsample(
+                every_row,
+                0,
+                out_x,
+                out_y,
+                t_min,
+                t_max,
+                plotter._get_target_resolution(series.plot_item),
+                PLOT_INTERPOLATION_MODE_LINEAR,
+            )
+            x, y = series.curve.getData()
+            return n > 10 and np.array_equal(y, out_y[:n]) and np.array_equal(x, out_x[:n])
+
+        plotter.set_autoscroll(False)
+        zoomed_at = time.perf_counter()
+        series.plot_item.setXRange(lo_ns / 1e9, hi_ns / 1e9, padding=0)
+        plotter._on_main_plot_range_changed()
+        qtbot.waitUntil(drawn_from_window, timeout=10_000)
+        assert time.perf_counter() - zoomed_at < 2.0
+
+        # REPLAY, following the playhead over old rows with a 0.2 s view
+        plotter.view_duration = 0.2
+        plotter.set_follow_mode("scroll")
+        clock = reg.playback_clock
+        clock.tick(reg.now_ns())
+        for k in (700, 1200, 1700):
+            if clock.mode is PlaybackMode.REPLAY:
+                clock.seek(int(all_ns[k]))
+            else:
+                clock.enter_replay(int(all_ns[k]))
+            plotter.apply_updates(force=True)
+            qtbot.waitUntil(drawn_from_window, timeout=10_000)
+
+        assert fetch_threads and main_thread not in fetch_threads
+        plotter.close()
+        assert reg.telemetry_history._windows_snapshot == ()
+    finally:
+        history_module.fetch_telemetry_window = real_fetch
         reg.stop()

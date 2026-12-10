@@ -6,16 +6,23 @@
 
 """End-to-end coverage for TelemetryPlotter's playback-clock wiring, driving the real widget
 (not just the kernels/buffers in isolation) through a real Registry/GUIContext. This is the
-level that caught a real bug during development: ReplayWindowBuffer was initially missing
-is_dirty/is_dirty_overview, which only surfaced once apply_updates()/_update_plots() actually
-ran together against real data - each piece in isolation looked fine."""
+level that caught a real bug during development: the old REPLAY window buffer was initially
+missing is_dirty/is_dirty_overview, which only surfaced once apply_updates()/_update_plots()
+actually ran together against real data - each piece in isolation looked fine.
+
+REPLAY draws from the shared history store like LIVE (wiki:plans/plot-history-pyramid.md phase
+4); a view finer than the history asks the store's worker for a window of raw rows, which the
+tests serve with store.poll() (the registry isn't started, so the periodic worker doesn't run)."""
+
+import contextlib
 
 import pytest
 
+import blinkview.core.telemetry_history as history_module
 import blinkview.ui.widgets.plotter as plotter_module
 from blinkview.core.numpy_batch_manager import PooledLogBatch
 from blinkview.core.playback_clock import PlaybackMode
-from blinkview.ui.widgets.plotter import TelemetryPlotter
+from blinkview.ui.widgets.plotter import SOURCE_PYRAMID, SOURCE_RING, SOURCE_WINDOW, TelemetryPlotter
 from tests.fakes.real_registry import make_real_gui_context, make_real_registry
 
 
@@ -66,6 +73,76 @@ def _fill(plotter):
     plotter.gui_context.registry.telemetry_history.poll()
 
 
+@pytest.fixture
+def small_ring_plotter(qapp, qtbot, registry, monkeypatch):
+    """The `plotter` fixture's rows (20, 100 ms apart) with a ring of 5: views of the older
+    rows finer than the pyramid come from a window. Counts as shown, so the regular ticks
+    (apply_updates without force) run, without a showEvent's forced update."""
+    registry.telemetry_history.max_points = 5
+    registry.telemetry_history.backfill_budget_s = 60.0
+    gui_context = make_real_gui_context(registry)
+    module = registry.id_registry.get_device("plottertest").get_module("floats")
+    _push(registry, module, registry.now_ns(), 20, 100_000_000)
+    registry.playback_clock.tick(registry.now_ns())
+    w = TelemetryPlotter(gui_context)
+    qtbot.addWidget(w)
+    w.modules = [module]
+    w.resize(800, 600)
+    w.module = module
+    monkeypatch.setattr(w, "_is_shown", lambda: True)
+    _fill(w)
+    _fill(w)  # the backfill of the 15 rows before the ring
+    w.apply_updates(force=True)
+    yield w
+
+
+def _push(registry, module, base_ns, count, spacing_ns):
+    """Rows 0..count-1 of `module`, row i at base_ns + i * spacing_ns with the value i."""
+    device = registry.id_registry.get_device("plottertest")
+    src = registry.system_ctx.array_pool.create(
+        PooledLogBatch, count, max(4096, count * 16), has_levels=True, has_modules=True, has_devices=True
+    )
+    with src:
+        for i in range(count):
+            ts = base_ns + i * spacing_ns
+            src.insert_any(ts, ts, f"{float(i)}".encode("ascii"), level=0, module=module.id, device=device.id)
+        registry.central.log_pool.batch_append(src)
+
+
+def _serve(plotter):
+    """The store's worker answers the plot's window requests (one pass)."""
+    plotter.gui_context.registry.telemetry_history.poll()
+
+
+def _zoom_in(plotter, duration_s=0.5):
+    """A view finer than the pyramid's finest buckets, on the scroll follow."""
+    plotter.view_duration = duration_s
+    plotter.set_follow_mode("scroll")
+
+
+def _counting_window_fetches(monkeypatch):
+    """Counts the store's window fetches."""
+    calls = []
+    real = history_module.fetch_telemetry_window
+
+    @contextlib.contextmanager
+    def fetch(*args, **kwargs):
+        calls.append(kwargs["anchor_ts_ns"])
+        with real(*args, **kwargs) as batch:
+            yield batch
+
+    monkeypatch.setattr(history_module, "fetch_telemetry_window", fetch)
+    return calls
+
+
+def _visible_shading(plotter, plot_item, loading=None):
+    return [
+        item.getRegion()
+        for item in plotter._no_data_items.get(plot_item, [])
+        if item.isVisible() and (loading is None or item._loading == loading)
+    ]
+
+
 def test_live_data_comes_from_the_shared_history_store(plotter):
     for _ in range(3):
         plotter.apply_updates(force=True)
@@ -112,7 +189,7 @@ def test_forced_update_runs_while_hidden(plotter):
     assert plotter.module in plotter._channels_ready
 
 
-def test_replay_follow_populates_a_separate_replay_buffer_without_touching_the_live_ring(plotter):
+def test_replay_draws_from_the_shared_history_without_changing_it(plotter):
     for _ in range(3):
         plotter.apply_updates(force=True)
     live_buf = plotter.histories[plotter.module]
@@ -127,12 +204,14 @@ def test_replay_follow_populates_a_separate_replay_buffer_without_touching_the_l
         clock.tick(plotter.gui_context.registry.now_ns())
         plotter.apply_updates(force=True)
 
-    active = plotter._active_buffer(plotter.module)
-    from blinkview.core.buffers import ReplayWindowBuffer
-
-    assert isinstance(active, ReplayWindowBuffer)
-    assert active.size > 0
-    assert live_buf.size == live_size_before  # live ring untouched by REPLAY fetching
+    assert plotter._active_buffer(plotter.module) is live_buf
+    series = plotter.series_list[0]
+    # A 60 s view of 2 s of rows: the pyramid resolves it, no window needed
+    assert series._drawn_kind == SOURCE_PYRAMID
+    _, y = series.curve.getData()
+    assert sorted(set(y.tolist())) == [float(i) for i in range(20)]
+    assert plotter.windows == {}
+    assert live_buf.size == live_size_before
 
 
 def test_manual_pan_during_replay_detaches_follow(plotter):
@@ -148,40 +227,47 @@ def test_manual_pan_during_replay_detaches_follow(plotter):
     assert plotter.follow_playback is False
 
 
-def test_clear_resets_the_active_replay_buffer_not_just_the_live_ring(plotter):
-    for _ in range(3):
-        plotter.apply_updates(force=True)
-
+def test_clear_in_replay_gives_back_the_windows(small_ring_plotter):
+    plotter = small_ring_plotter
+    _zoom_in(plotter)
     clock = plotter.gui_context.registry.playback_clock
     clock.enter_replay(clock.bounds_min_ns + 1_000_000_000)
     plotter.apply_updates(force=True)
-    assert plotter._active_buffer(plotter.module).size > 0
+    window = plotter.windows[plotter.module]
+    _serve(plotter)
+    assert window.size > 0
 
     plotter.clear()
 
-    assert plotter._active_buffer(plotter.module).size == 0
+    # Its rows belong to what was drawn before; the view still needs rows, so a new window asks
+    assert window.closed
+    store = plotter.gui_context.registry.telemetry_history
+    assert window not in store._windows_snapshot
+    assert plotter.windows[plotter.module] is not window
+    assert plotter.windows[plotter.module].pending
 
 
 def test_paused_stationary_replay_does_not_refetch_or_redraw(plotter, monkeypatch):
-    """A paused REPLAY scrub the user isn't touching must do zero work per tick - no
-    fetch_telemetry_window call and no _update_plots() call - not just skip the fetch while
-    still re-applying the view range and redrawing on a fixed timer."""
+    """A paused REPLAY scrub the user isn't touching must do zero work per tick - no window
+    request and no _update_plots() call - not just skip the fetch while still re-applying the
+    view range and redrawing on a fixed timer."""
     for _ in range(3):
         plotter.apply_updates(force=True)
 
     clock = plotter.gui_context.registry.playback_clock
     clock.enter_replay(clock.bounds_min_ns + 1_000_000_000)
-    plotter.apply_updates(force=True)  # establishes replay_buffers + initial view range/redraw
+    plotter.apply_updates(force=True)  # initial view range/redraw
 
     fetch_calls = 0
-    orig_fetch = plotter_module.fetch_telemetry_window
+    store = plotter.gui_context.registry.telemetry_history
+    orig_request = store.request_window
 
-    def counting_fetch(*args, **kwargs):
+    def counting_request(*args, **kwargs):
         nonlocal fetch_calls
         fetch_calls += 1
-        return orig_fetch(*args, **kwargs)
+        return orig_request(*args, **kwargs)
 
-    monkeypatch.setattr(plotter_module, "fetch_telemetry_window", counting_fetch)
+    monkeypatch.setattr(store, "request_window", counting_request)
 
     redraw_calls = 0
     orig_update_plots = plotter._update_plots
@@ -292,10 +378,7 @@ def test_autoscroll_button_tracks_follow_playback_during_replay_and_lets_you_res
 
 def test_step_follow_in_replay_holds_the_view_until_the_playhead_reaches_its_edge(plotter):
     """Follow: Step in REPLAY: the playhead moves across a still view, which steps ahead once
-    the playhead passes its right edge, and the replay fetch covers the view shown rather than
-    a window centred on the playhead."""
-    from blinkview.core.buffers import ReplayWindowBuffer
-
+    the playhead passes its right edge."""
     plotter.set_follow_mode("step")
     for _ in range(3):
         plotter.apply_updates(force=True)
@@ -309,8 +392,8 @@ def test_step_follow_in_replay_holds_the_view_until_the_playhead_reaches_its_edg
     clock.seek(start_ns + 500_000_000)
     plotter.apply_updates(force=True)
     assert plotter._current_view_range_s() == view
-    active = plotter._active_buffer(plotter.module)
-    assert isinstance(active, ReplayWindowBuffer) and active.size > 0
+    _, y = plotter.series_list[0].curve.getData()
+    assert y is not None and len(y) > 0
 
     # Put the view behind the playhead: the next tick steps it ahead
     playhead_s = clock.current_ts_ns / 1e9
@@ -323,65 +406,56 @@ def test_step_follow_in_replay_holds_the_view_until_the_playhead_reaches_its_edg
     assert high - low == pytest.approx(duration)
 
 
-def test_replay_follow_fetches_one_sample_past_each_displayed_edge(plotter):
-    """Regression test: the REPLAY-follow fetch used to request exactly [current_ts -
-    half_span, current_ts + half_span] - the same span later applied as the view range - so
-    nb_slice_and_downsample_linear's own edge-snap logic (which needs one real sample just past
-    each visible boundary to interpolate the line through) had nothing to snap to, and the
-    plotted line stopped short of the left/right edge instead of filling the whole view.
-
-    fetch_telemetry_window's plus_one=True fixes this by fetching the single nearest sample just
-    outside each boundary, unbounded on the far side - so it's found regardless of how sparse
-    the data is, unlike a fixed-time padding on the fetched span. Verified here against real data
-    (the `plotter` fixture's 20 samples, 100ms apart) with the window narrow enough (0.5s, so a
-    250ms half-span) that its boundary deliberately falls strictly between two samples rather
-    than landing on one."""
-    for _ in range(3):
-        plotter.apply_updates(force=True)  # discover the module on the live edge
-
-    plotter.view_duration = 0.5  # half-span 250ms - narrower than a 100ms sample gap
+def test_replay_follow_window_reaches_one_sample_past_each_displayed_edge(small_ring_plotter):
+    """Regression test: the REPLAY-follow fetch used to request exactly the span later applied
+    as the view range, so nb_slice_and_downsample_linear's edge-snap logic (which needs one real
+    sample just past each visible boundary to interpolate the line through) had nothing to snap
+    to, and the line stopped short of the view's edges. The window's fetch (plus_one) brings the
+    nearest sample outside its span however sparse the rows are. The view (0.5 s, 100 ms between
+    samples) is finer than the pyramid and older than the small ring, so it comes from a
+    window."""
+    plotter = small_ring_plotter
+    plotter.view_duration = 0.5
     plotter.set_follow_mode("scroll")  # the window checked below is the one centred on the playhead
 
     clock = plotter.gui_context.registry.playback_clock
-    base_ts = clock.bounds_min_ns  # ts of the fixture's first (index 0) sample
-    target_ts = base_ts + 1_000_000_000  # exactly sample index 10
+    target_ts = clock.bounds_min_ns + 1_000_000_000  # exactly sample index 10
     clock.enter_replay(target_ts)
     plotter.apply_updates(force=True)
+    _serve(plotter)
+    plotter.apply_updates()
 
-    replay_buf = plotter.replay_buffers[plotter.module]
-    x_ns = replay_buf.x_data_int64[: replay_buf.size]
+    series = plotter.series_list[0]
+    assert series._drawn_kind == SOURCE_WINDOW
+    lo_s, hi_s = plotter._current_view_range_s()
+    window = plotter.windows[plotter.module]
+    x_ns = window.x_data_int64[: window.size]
+    assert x_ns.min() < lo_s * 1e9
+    assert x_ns.max() > hi_s * 1e9
+    x, _ = series.curve.getData()
+    assert x[0] <= lo_s + 1e-6 and x[-1] >= hi_s - 1e-6  # the line fills the view
 
-    half_span_ns = int(plotter.view_duration * 1_000_000_000 / 2)
-    window_min_ns = target_ts - half_span_ns  # base + 750ms
-    window_max_ns = target_ts + half_span_ns  # base + 1250ms
 
-    assert x_ns.min() < window_min_ns  # the edge neighbor just before the left boundary (700ms)
-    assert x_ns.max() > window_max_ns  # the edge neighbor just past the right boundary (1300ms)
-
-
-def test_manual_pan_refetch_also_fetches_one_sample_past_each_edge(plotter):
-    """Same plus_one requirement as the follow-fetch test above, but for the one-shot re-fetch
-    triggered by a manual pan/zoom during REPLAY (_refetch_replay_window)."""
-    for _ in range(3):
-        plotter.apply_updates(force=True)
-
+def test_a_browsed_replay_window_also_reaches_past_each_edge(small_ring_plotter):
+    """Same plus_one requirement for a view the user moved to by hand during REPLAY."""
+    plotter = small_ring_plotter
     clock = plotter.gui_context.registry.playback_clock
     clock.enter_replay(clock.bounds_min_ns + 1_000_000_000)
     plotter.apply_updates(force=True)
 
     base_s = clock.bounds_min_ns / 1_000_000_000.0
-    t_min_s, t_max_s = base_s + 0.75, base_s + 1.25  # same boundary-between-samples setup
+    t_min_s, t_max_s = base_s + 0.75, base_s + 1.25  # boundaries between samples
+    plotter.series_list[0].plot_item.setXRange(t_min_s, t_max_s, padding=0)
+    plotter._on_main_plot_range_changed()
+    assert plotter.follow_playback is False
+    _serve(plotter)
+    plotter.apply_updates()
 
-    plotter._refetch_replay_window(t_min_s, t_max_s)
-
-    replay_buf = plotter.replay_buffers[plotter.module]
-    x_ns = replay_buf.x_data_int64[: replay_buf.size]
-
-    window_min_ns = int(round(t_min_s * 1_000_000_000))
-    window_max_ns = int(round(t_max_s * 1_000_000_000))
-
-    assert x_ns.min() < window_min_ns
-    assert x_ns.max() > window_max_ns
+    assert plotter.series_list[0]._drawn_kind == SOURCE_WINDOW
+    window = plotter.windows[plotter.module]
+    x_ns = window.x_data_int64[: window.size]
+    assert x_ns.min() < t_min_s * 1e9
+    assert x_ns.max() > t_max_s * 1e9
 
 
 def test_returning_to_live_resets_follow_playback_for_the_next_replay_session(plotter):
@@ -455,7 +529,200 @@ def test_module_dropped_during_stationary_replay_gets_replay_data(plotter, brows
         plotter.apply_updates(force=False)
         _fill(plotter)
 
-    assert any(s.module == module for s in plotter.series_list)
-    replay_buf = plotter._active_buffer(module)
-    assert replay_buf is not None
-    assert replay_buf.size > 0
+    series = [s for s in plotter.series_list if s.module == module]
+    assert series
+    _, y = series[0].curve.getData()
+    assert y is not None and len(y) > 0
+
+
+class TestWindowsThroughTheWorker:
+    """Views finer than the store's history (phase 4): the plot asks the store's worker for the
+    raw rows and draws them when they arrive, never fetching on the UI thread."""
+
+    def _old_view(self, plotter, first_s, span_s):
+        clock = plotter.gui_context.registry.playback_clock
+        base_s = clock.bounds_min_ns / 1e9
+        plotter.series_list[0].plot_item.setXRange(base_s + first_s, base_s + first_s + span_s, padding=0)
+        return base_s + first_s, base_s + first_s + span_s
+
+    def test_live_zoom_into_time_older_than_the_ring_draws_its_raw_rows(self, small_ring_plotter, monkeypatch):
+        plotter = small_ring_plotter
+        fetches = _counting_window_fetches(monkeypatch)
+        plotter.set_autoscroll(False)
+        lo_s, hi_s = self._old_view(plotter, 0.35, 0.5)
+        plotter._update_plots()
+
+        series = plotter.series_list[0]
+        window = plotter.windows[plotter.module]
+        assert window.pending
+        assert fetches == []  # the UI thread only asks
+        # Meanwhile the pyramid stands in, and the view is shaded as loading
+        assert series._drawn_kind == SOURCE_PYRAMID
+        loading = _visible_shading(plotter, series.plot_item, loading=True)
+        assert any(lo <= lo_s + 1e-6 and hi >= hi_s - 1e-6 for lo, hi in loading)
+
+        _serve(plotter)
+        assert len(fetches) == 1
+        plotter._last_update_ns = plotter.gui_context.registry.now_ns()  # the redraw gate is shut
+        plotter.apply_updates()
+        assert series._drawn_kind == SOURCE_WINDOW
+        _, y = series.curve.getData()
+        assert {4.0, 5.0, 6.0, 7.0, 8.0} <= set(y.tolist())
+        assert _visible_shading(plotter, series.plot_item, loading=True) == []
+
+        # Panning within the fetched rows asks for nothing more
+        requests = window.request_id
+        self._old_view(plotter, 0.45, 0.5)
+        plotter._update_plots()
+        assert window.request_id == requests
+        assert series._drawn_kind == SOURCE_WINDOW
+
+        # Past them, it asks again; the latest view counts
+        self._old_view(plotter, 1.0, 0.3)
+        plotter._update_plots()
+        self._old_view(plotter, 0.0, 0.3)
+        plotter._update_plots()
+        assert window.request_id == requests + 2
+        _serve(plotter)
+        assert len(fetches) == 2
+        plotter.apply_updates()
+        _, y = series.curve.getData()
+        assert {0.0, 1.0, 2.0} <= set(y.tolist())
+
+    def test_a_view_within_the_ring_draws_from_it_without_a_window(self, small_ring_plotter):
+        plotter = small_ring_plotter
+        plotter.set_autoscroll(False)
+        self._old_view(plotter, 1.55, 0.3)
+        plotter._update_plots()
+        assert plotter.series_list[0]._drawn_kind == SOURCE_RING
+        assert plotter.windows == {}
+
+    def test_replay_follow_asks_the_worker_and_draws_each_answer(self, small_ring_plotter, monkeypatch):
+        plotter = small_ring_plotter
+        fetches = _counting_window_fetches(monkeypatch)
+        _zoom_in(plotter)
+        clock = plotter.gui_context.registry.playback_clock
+        start_ns = clock.bounds_min_ns + 500_000_000
+        clock.enter_replay(start_ns)
+        plotter.apply_updates(force=True)
+        assert fetches == []
+        _serve(plotter)
+        plotter.apply_updates()
+        series = plotter.series_list[0]
+        assert series._drawn_kind == SOURCE_WINDOW
+
+        # Scrubbing on: the view follows the playhead, a new window is asked for only once the
+        # view nears the end of the last one, and the UI thread fetches nothing itself
+        requests = []
+        for step in range(1, 9):
+            clock.seek(start_ns + step * 100_000_000)
+            before = len(fetches)
+            plotter._last_update_ns = 0
+            plotter.apply_updates()
+            assert len(fetches) == before
+            requests.append(plotter.windows[plotter.module].request_id)
+            _serve(plotter)
+            plotter.apply_updates()
+            lo_s, hi_s = plotter._current_view_range_s()
+            assert lo_s <= clock.current_ts_ns / 1e9 <= hi_s
+            assert series._drawn_kind == SOURCE_WINDOW
+            x, _ = series.curve.getData()
+            assert x[0] <= lo_s + 1e-6 and x[-1] >= hi_s - 1e-6
+        # 0.8 s of scrubbing with a 0.5 s view and 0.5 s margins: a couple of requests, not one
+        # per step
+        assert 1 <= requests[-1] - requests[0] <= 4
+        assert plotter.follow_playback is True
+
+    def test_browsing_in_replay_holds_the_view_while_the_playhead_moves(self, small_ring_plotter, monkeypatch):
+        plotter = small_ring_plotter
+        _zoom_in(plotter)
+        clock = plotter.gui_context.registry.playback_clock
+        clock.enter_replay(clock.bounds_min_ns + 1_200_000_000)
+        plotter.apply_updates(force=True)
+        _serve(plotter)
+
+        view = self._old_view(plotter, 0.2, 0.4)
+        plotter._on_main_plot_range_changed()
+        assert plotter.follow_playback is False
+        _serve(plotter)
+        plotter.apply_updates()
+        series = plotter.series_list[0]
+        assert series._drawn_kind == SOURCE_WINDOW
+        _, y = series.curve.getData()
+        assert {3.0, 4.0, 5.0} <= set(y.tolist())
+
+        clock.seek(clock.bounds_min_ns + 1_500_000_000)
+        plotter._last_update_ns = 0
+        plotter.apply_updates()
+        assert plotter._current_view_range_s() == pytest.approx(view)
+
+        # The Follow button takes it back to the playhead, which needs another window
+        plotter._on_autoscroll_toggled(True)
+        plotter.apply_updates(force=True)
+        lo_s, hi_s = plotter._current_view_range_s()
+        assert lo_s <= clock.current_ts_ns / 1e9 <= hi_s
+
+    def test_the_replay_overview_draws_the_whole_history_from_the_pyramid(self, small_ring_plotter):
+        plotter = small_ring_plotter
+        _zoom_in(plotter)
+        clock = plotter.gui_context.registry.playback_clock
+        clock.enter_replay(clock.bounds_min_ns + 500_000_000)
+        plotter.apply_updates(force=True)
+
+        x, y = plotter.series_list[0].overview_curve.getData()
+        assert x[0] * 1e9 == pytest.approx(clock.bounds_min_ns, abs=2_000)
+        assert sorted(set(y.tolist())) == [float(i) for i in range(20)]
+
+    def test_a_session_rotation_drops_the_windows_and_asks_again_from_the_new_session(
+        self, small_ring_plotter, monkeypatch
+    ):
+        plotter = small_ring_plotter
+        _zoom_in(plotter)
+        registry = plotter.gui_context.registry
+        clock = registry.playback_clock
+        clock.enter_replay(clock.bounds_min_ns + 500_000_000)
+        plotter.apply_updates(force=True)
+        old = plotter.windows[plotter.module]
+        assert old.pending
+
+        generation = [plotter._session_generation + 1]
+        monkeypatch.setattr(plotter_module, "session_generation_of", lambda _registry: generation[0])
+        plotter.apply_updates()
+        assert old.closed
+        assert plotter.module not in plotter.windows or plotter.windows[plotter.module] is not old
+
+    def test_a_zoomed_out_view_too_far_back_for_the_pyramid_draws_raw_rows(self, qtbot, registry, monkeypatch):
+        """Each pyramid level is exact only for its newest buckets: a view far enough back would
+        be drawn from buckets many times wider than its pixels. When the module is slow enough
+        for the view's rows to fit a window, they come from one instead."""
+        store = registry.telemetry_history
+        store.max_points = 100
+        store.pyramid_buckets = 64  # level 1 reaches back ~0.27 s
+        store.backfill_budget_s = 60.0
+        module = registry.id_registry.get_device("plottertest").get_module("floats")
+        base_ns = registry.now_ns() - 3_000_000_000
+        _push(registry, module, base_ns, 3000, 1_000_000)
+        registry.playback_clock.tick(registry.now_ns())
+        plotter = TelemetryPlotter(make_real_gui_context(registry))
+        qtbot.addWidget(plotter)
+        plotter.modules = [module]
+        plotter.resize(800, 600)
+        monkeypatch.setattr(plotter, "_is_shown", lambda: True)
+        _fill(plotter)
+        _fill(plotter)
+        plotter.apply_updates(force=True)
+        plotter.set_autoscroll(False)
+
+        series = plotter.series_list[0]
+        lo_s, hi_s = (base_ns + 500_000_000) / 1e9, (base_ns + 1_500_000_000) / 1e9
+        series.plot_item.setXRange(lo_s, hi_s, padding=0)
+        num_px = plotter._get_target_resolution(series.plot_item)
+        assert 1e9 / num_px >= plotter_module.PYRAMID_MIN_NS_PER_PIXEL  # zoomed out past raw
+        plotter._update_plots()
+        assert series._drawn_kind == SOURCE_PYRAMID
+        assert plotter.windows[module].pending
+        _serve(plotter)
+        plotter.apply_updates()
+        assert series._drawn_kind == SOURCE_WINDOW
+        _, y = series.curve.getData()
+        assert min(y) <= 500.0 and max(y) >= 1500.0

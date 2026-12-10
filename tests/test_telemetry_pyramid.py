@@ -20,8 +20,11 @@ from blinkview.ops.telemetry_pyramid import (
     grow_pyramid,
     nb_pyramid_fold,
     nb_pyramid_render,
+    nb_pyramid_segment_start,
     pyramid_covered_from_ns,
+    pyramid_exact_from_ns,
     pyramid_levels_for_span,
+    pyramid_render_level,
     reset_pyramid,
 )
 
@@ -323,3 +326,45 @@ class TestRenderEdges:
         assert covered > times[0]
         top_width = 1 << (PYRAMID_LEVEL0_SHIFT + PYRAMID_LEVEL_SHIFT)
         assert covered == (int(pyr.level_max[1]) - 16 + 1) * top_width
+
+
+class TestRenderLevelHelpers:
+    """The Python twins a plot uses to tell whether the pyramid resolves a view (phase 4)."""
+
+    def test_exact_from_matches_the_kernels_segment_start_at_every_level(self):
+        times, values = _samples(20_000, seed=3, mean_gap_ns=400_000)
+        pyr = _fold_in_chunks(times, values, lambda n: range(n), buckets=64)
+        assert pyr.n_levels >= 4
+        for level in range(pyr.n_levels):
+            assert pyramid_exact_from_ns(pyr, level) == nb_pyramid_segment_start(pyr, level)
+
+    @pytest.mark.parametrize(
+        ("span_ns", "num_px", "level"),
+        [
+            (1000 << PYRAMID_LEVEL0_SHIFT, 1000, 0),  # exactly a finest bucket per pixel
+            (1000 << PYRAMID_LEVEL0_SHIFT, 2000, 0),  # finer than the finest level
+            ((1000 << PYRAMID_LEVEL0_SHIFT) + 1, 1000, 0),  # a bin of 2x level 0: still level 0
+            (4000 << PYRAMID_LEVEL0_SHIFT, 1000, 1),
+            (60_000_000_000, 3840, 2),  # a 60 s view on a 4K plot: 16.8 ms bins
+        ],
+    )
+    def test_render_level_is_the_finest_level_whose_buckets_fit_a_render_bin(self, span_ns, num_px, level):
+        assert pyramid_render_level(span_ns, num_px) == level
+
+    def test_a_view_older_than_the_next_levels_reach_is_drawn_from_much_coarser_buckets(self):
+        # Rows every 1 ms; 64 buckets per level, so each level is exact only for its newest 64
+        n = 200_000
+        times = BASE_NS + np.arange(n, dtype=np.int64) * 1_000_000
+        values = np.sin(np.arange(n) / 50.0).reshape(-1, 1)
+        pyr = _fold_in_chunks(times, values, lambda k: range(k), buckets=64, chunk=10_000)
+        newest = int(times[-1])
+        span, px = 100 << PYRAMID_LEVEL0_SHIFT, 100  # one finest bucket per pixel: level 0
+        assert pyramid_render_level(span, px) == 0
+        out_x = np.zeros(4096)
+        out_y = np.zeros(4096)
+        recent_from = pyramid_exact_from_ns(pyr, 1)
+        assert newest - span >= recent_from  # within level 1's reach
+        recent, _, _ = nb_pyramid_render(pyr, 0, out_x, out_y, newest - span, newest, px, 0, False)
+        old_hi = recent_from - 10 * span
+        old, _, _ = nb_pyramid_render(pyr, 0, out_x, out_y, old_hi - span, old_hi, px, 0, False)
+        assert old * 4 < recent

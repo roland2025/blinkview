@@ -1129,13 +1129,13 @@ def fetch_telemetry_window(
 ):
     """Playback-scrub counterpart to fetch_telemetry_arrays: extracts a bounded time window of
     telemetry samples for one module around anchor_ts_ns, independent of any forward-fetch
-    sequence watermark. Used to populate a ReplayWindowBuffer (core/buffers.py) while following
-    registry.playback_clock, rather than a ModuleHistory ring's forward-only accumulation.
+    sequence watermark. The history store's worker fills a plot's TelemetryWindow
+    (core/telemetry_history.py) with it: a view, LIVE or REPLAY, finer than the module's ring and
+    pyramid can draw.
 
     before_span_ns/after_span_ns bound the ts range considered on each side of the anchor;
-    before_cap/after_cap additionally cap the sample count per side - kept small while actively
-    following (see TelemetryPlotter.apply_updates), upgraded to a larger cap once the user pans
-    away from following, mirroring log_viewer.py's FOLLOW-window-vs-HISTORY-window split.
+    before_cap/after_cap additionally cap the sample count per side (the rows nearest the anchor
+    are kept).
 
     plus_one - if True, also fetches the single nearest sample immediately outside each edge of
     the [anchor - before_span_ns, anchor + after_span_ns] window (unbounded on the far side, so
@@ -1155,8 +1155,7 @@ def fetch_telemetry_window(
 
     The returned TelemetryBatch's `watermark` field is meaningless here (no forward-fetch
     watermark concept applies to an arbitrary-time-anchored window) and is always SEQ_NONE -
-    ReplayWindowBuffer.update() does not read it, unlike the history store worker's use of
-    fetch_telemetry_arrays' watermark.
+    TelemetryWindow does not read it.
     """
     if effective_mask is None:
         effective_mask = np.zeros(target_module_int + 1, dtype=dtypes.LEVEL_TYPE)

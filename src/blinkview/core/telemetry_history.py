@@ -14,6 +14,10 @@ session, at a resolution that falls with age: the worker loads the newest rows f
 backfills the older ones (and the spans a pass that fell behind skipped) at a bounded share of its
 time. Each module is fetched as often as the plots holding it redraw, not at a fixed rate: many
 small fetches cost more than a few big ones (plot-history-store-phase-1-cpu-a-b-in-the-real-app).
+
+Where neither the ring nor the pyramid can draw a view at its resolution (zoomed in on older time
+than the ring holds, in LIVE or REPLAY), a plot asks the same worker for that view's raw rows
+through a TelemetryWindow: the UI thread never reads log_pool.
 """
 
 import threading
@@ -28,6 +32,7 @@ from blinkview.core.numpy_log import (
     allocate_discovery_workspace,
     allocate_telemetry_workspace,
     fetch_telemetry_before,
+    fetch_telemetry_window,
     get_telemetry_anchor,
 )
 from blinkview.core.types.log_batch import TelemetryBatch
@@ -43,7 +48,9 @@ from blinkview.ops.telemetry_pyramid import (
     nb_pyramid_fold,
     nb_pyramid_render,
     pyramid_covered_from_ns,
+    pyramid_exact_from_ns,
     pyramid_levels_for_span,
+    pyramid_render_level,
     reset_pyramid,
 )
 
@@ -125,6 +132,12 @@ BACKFILL_FETCH_ROWS = 32_768
 # otherwise have one fetch walk through every other module's rows, cold segments included, far
 # past the pass budget.
 BACKFILL_SCAN_ROWS = 1 << 20
+
+# Raw rows a window fetch brings on each side of its middle. Bounds the worker's time per request
+# and a window's memory (~0.8 MB per side and channel); at the finest pyramid level's threshold a
+# 4K-wide view is ~4.4 s, so a window holds the view of a module up to ~15 kHz, and its margins
+# up to ~5 kHz.
+WINDOW_ROWS_PER_SIDE = 32_768
 
 # The live fetch reads everything since the last pass, however many rows that is
 _LIVE_SCAN_ROWS = 1 << 62
@@ -326,6 +339,134 @@ class ModuleHistory:
             return 0
         return pyramid_covered_from_ns(self.pyramid)
 
+    def pyramid_resolves(self, t_min_ns: int, t_max_ns: int, num_px: int, from_ns: int) -> bool:
+        """Whether render() draws the view [t_min_ns, t_max_ns] on num_px pixels, from from_ns
+        on (where its rows begin), from buckets at most one level coarser than its render bin.
+        Each level is exact only for its newest buckets, so a view far enough back would come from
+        a level 16x or more coarser than its pixels. Caller holds the lock."""
+        pyramid = self.pyramid
+        if pyramid is None:
+            return True
+        level = pyramid_render_level(t_max_ns - t_min_ns, num_px)
+        if level >= pyramid.n_levels - 1:
+            return True
+        return max(t_min_ns, from_ns) >= pyramid_exact_from_ns(pyramid, level + 1)
+
+
+class TelemetryWindow:
+    """Raw rows of one module over a span of time, fetched by the store's worker on request: a
+    plot's view where neither the ring nor the pyramid draws it at its resolution.
+
+    The holder posts requests (TelemetryHistoryStore.request_window); only the newest counts, so
+    one the worker hasn't taken yet is replaced, never queued. The worker fetches off every lock
+    and copies the rows in under `lock`, bumping `version`. Readers take `lock` around reading the
+    rows (bundle()) and the span they cover (holds()).
+
+    Every row of the module in [lo_ns, hi_ns] (as of the fetch) is held, from `generation`'s
+    session. A side that reached rows_per_side covers less than was asked for. `at_end`: no row of
+    the module was newer than the window when it was fetched, so rows may have come since."""
+
+    def __init__(self, module_id: int, num_channels: int, rows_per_side: int = WINDOW_ROWS_PER_SIDE):
+        self.module_id = int(module_id)
+        self.num_channels = int(num_channels)
+        self.rows_per_side = int(rows_per_side)
+        # One more row a side: the fetch's edge rows (plus_one), which let a line reach the view's
+        # edges however sparse the rows are
+        self.capacity = 2 * (self.rows_per_side + 1)
+        self.lock = threading.Lock()
+        self.version = 0
+
+        self.x_data = np.zeros(self.capacity, dtype=dtypes.PLOT_TS_TYPE)
+        self.x_data_int64 = np.zeros(self.capacity, dtype=dtypes.TS_TYPE)
+        self.y_data = np.zeros((self.capacity, self.num_channels), order="F", dtype=dtypes.PLOT_VAL_TYPE)
+        self.size = 0
+        self.lo_ns = 0
+        self.hi_ns = -1
+        self.at_end = False
+        self.generation = -1
+
+        # The request the worker hasn't taken yet: (lo_ns, hi_ns, generation, request_id). Written
+        # under `lock` by the holder, taken under it by the worker.
+        self.request: Optional[tuple] = None
+        self.request_id = 0
+        # The request the held rows answer; behind request_id while one is pending
+        self.served_id = 0
+        # (lo_ns, hi_ns, generation) of the newest request posted; the holder's own, so it can
+        # tell whether a view needs another
+        self.requested: tuple = (0, -1, -1)
+        self.closed = False
+
+        # Worker-only
+        self.error_logged = False
+        self.temp_floats = allocate_telemetry_workspace(self.num_channels)
+        self.effective_mask = np.zeros(self.module_id + 1, dtype=dtypes.LEVEL_TYPE)
+
+    @property
+    def pending(self) -> bool:
+        """A request posted and not answered yet."""
+        return self.served_id != self.request_id
+
+    def holds(self, lo_ns: int, hi_ns: int, generation: int) -> bool:
+        """Whether the held rows are every row of [lo_ns, hi_ns] in session `generation`. Caller
+        holds the lock."""
+        return self.generation == generation and self.lo_ns <= lo_ns and hi_ns <= self.hi_ns
+
+    def bundle(self, floor_ns: int = 0) -> TelemetryBufferBundle:
+        """The held rows, oldest first; with `floor_ns`, only those from that time on (a plot's
+        Clear). Caller holds the lock."""
+        start = 0
+        size = self.size
+        if floor_ns and size:
+            start = int(np.searchsorted(self.x_data_int64[:size], floor_ns, side="left"))
+            size -= start
+        return TelemetryBufferBundle(
+            x_data=self.x_data,
+            x_data_int64=self.x_data_int64,
+            y_data=self.y_data,
+            data_start=start,
+            data_size=size,
+        )
+
+    @property
+    def head(self) -> int:
+        """Index after the newest row, as ModuleHistory.head: the rows never wrap."""
+        return self.size
+
+    def newest_ns(self) -> int:
+        """Time of the newest row held, 0 when empty. Caller holds the lock."""
+        return int(self.x_data_int64[self.size - 1]) if self.size else 0
+
+    def _publish(self, batch: TelemetryBatch, lo_ns: int, hi_ns: int, mid_ns: int, generation: int, request_id: int):
+        """Takes a fetch's rows for the request (lo_ns, hi_ns), split at mid_ns. Caller (the
+        worker) holds the lock."""
+        n = min(batch.times.size, self.capacity)
+        times = batch.times_int64
+        self.x_data[:n] = batch.times[:n]
+        self.x_data_int64[:n] = times[:n]
+        self.y_data[:n, :] = batch.values[:n, :]
+        self.size = n
+        side_slots = self.rows_per_side + 1
+        before = int(np.searchsorted(self.x_data_int64[:n], mid_ns, side="left"))
+        after = n - before
+        # A full side may have stopped short of its end of the span: what it covers ends at its
+        # farthest row (one ns in, as rows sharing that ns may have been left out). A full side
+        # whose last slot went to the edge row reaches past the span, and covers all of it.
+        self.lo_ns = max(lo_ns, int(times[0]) + 1) if before >= side_slots else lo_ns
+        self.hi_ns = min(hi_ns, int(times[n - 1]) - 1) if after >= side_slots else hi_ns
+        # The edge row past hi_ns is found however far away it is: without one, nothing newer
+        # existed then
+        self.at_end = n == 0 or (after < side_slots and int(times[n - 1]) <= hi_ns)
+        self.generation = generation
+        self.served_id = request_id
+        self.version += 1
+
+    def _answer_empty(self, request_id: int):
+        """Answers a request with no rows (its session is over). Caller holds the lock."""
+        self.size = 0
+        self.generation = -1
+        self.served_id = request_id
+        self.version += 1
+
 
 class TelemetryHistoryStore:
     """Owned by the registry. acquire()/set_hold_interval()/release() are reference counted and
@@ -363,6 +504,11 @@ class TelemetryHistoryStore:
         # Rebuilt on acquire/release, so the worker iterates without the store lock and without
         # allocating a list per tick.
         self._entries_snapshot: tuple[ModuleHistory, ...] = ()
+        # Open windows (open_window/close_window), the same way
+        self._windows_snapshot: tuple[TelemetryWindow, ...] = ()
+        # Set when a window request is posted, cleared when a pass starts serving them: a pass
+        # backfilling then stops early, and the next starts at once.
+        self._window_posted = False
         self._lock = threading.Lock()
         # One worker pass at a time: a test's direct poll() can overlap the periodic task.
         self._poll_lock = threading.Lock()
@@ -465,6 +611,33 @@ class TelemetryHistoryStore:
     def held_module_ids(self) -> list[int]:
         return [entry.module_id for entry in self._entries_snapshot]
 
+    def open_window(
+        self, module_id: int, num_channels: int, rows_per_side: int = WINDOW_ROWS_PER_SIDE
+    ) -> TelemetryWindow:
+        """A window of raw rows of the module for one holder; give it back with close_window()."""
+        window = TelemetryWindow(module_id, num_channels, rows_per_side)
+        with self._lock:
+            self._windows_snapshot = self._windows_snapshot + (window,)
+        return window
+
+    def close_window(self, window: TelemetryWindow):
+        """The worker drops a request it hasn't served, and the rows of one it is fetching."""
+        window.closed = True
+        with self._lock:
+            self._windows_snapshot = tuple(w for w in self._windows_snapshot if w is not window)
+
+    def request_window(self, window: TelemetryWindow, lo_ns: int, hi_ns: int, generation: int):
+        """Asks the worker for the module's rows in [lo_ns, hi_ns] of session `generation`, in
+        place of any request of the window it hasn't taken yet. At most rows_per_side rows on each
+        side of the middle, the ones nearest it."""
+        lo_ns, hi_ns, generation = int(lo_ns), int(hi_ns), int(generation)
+        with window.lock:
+            window.request_id += 1
+            window.request = (lo_ns, hi_ns, generation, window.request_id)
+            window.requested = (lo_ns, hi_ns, generation)
+        self._window_posted = True
+        self._wake()
+
     def poll_interval_ns(self, entry: ModuleHistory) -> int:
         """How often the worker fetches `entry`: its fastest hold's interval, split into equal
         parts while the module's row rate would bring more than MAX_ROWS_SHARE_PER_FETCH of
@@ -547,6 +720,9 @@ class TelemetryHistoryStore:
             for entry in entries:
                 entry._reset(generation)
 
+        # First: a plot waits on these to draw a view the user just moved to
+        self._serve_windows()
+
         latest_seq = self.log_pool.latest_sequence()
         fetch_until_ns = now_ns + DUE_SLACK_NS
         next_ns = now_ns + int(IDLE_INTERVAL_S * 1e9)
@@ -586,7 +762,67 @@ class TelemetryHistoryStore:
                 self._backfill(entries, time.perf_counter_ns() + budget_ns)
             if any(entry.fills for entry in entries):
                 next_ns = min(next_ns, now_ns + BACKFILL_TICK_NS)
+        if self._window_posted:
+            return 0.0
         return max(0, next_ns - self._now_fn()) / 1e9
+
+    def _serve_windows(self):
+        """Fetches the open windows' newest requests."""
+        self._window_posted = False
+        for window in self._windows_snapshot:
+            with window.lock:
+                request = window.request
+                window.request = None
+            if request is None or window.closed:
+                continue
+            try:
+                self._serve_window(window, *request)
+            except Exception as e:
+                with window.lock:
+                    window._answer_empty(request[3])
+                self._log_window_error(window, e)
+
+    def _serve_window(self, window: TelemetryWindow, lo_ns: int, hi_ns: int, generation: int, request_id: int):
+        if generation != self._generation:
+            # Asked from a session that is over: the holder asks again once it sees the new one
+            with window.lock:
+                window._answer_empty(request_id)
+            return
+        mid_ns = lo_ns + (hi_ns - lo_ns) // 2
+        with fetch_telemetry_window(
+            self.array_pool,
+            self.log_pool,
+            window.module_id,
+            num_channels=window.num_channels,
+            temp_floats=window.temp_floats,
+            anchor_ts_ns=mid_ns,
+            before_span_ns=mid_ns - lo_ns,
+            after_span_ns=hi_ns - mid_ns,
+            before_cap=window.rows_per_side,
+            after_cap=window.rows_per_side,
+            effective_mask=window.effective_mask,
+            plus_one=True,
+        ) as batch:
+            if window.closed:
+                return
+            with window.lock:
+                # The pool rotated during the fetch: its rows may be from either session
+                if self._generation_fn() != generation:
+                    window._answer_empty(request_id)
+                else:
+                    # Published even when a newer request came during the fetch: while a view is
+                    # dragged, every fetch would be overtaken and nothing ever drawn
+                    window._publish(batch, lo_ns, hi_ns, mid_ns, generation, request_id)
+
+    def _log_window_error(self, window: TelemetryWindow, e: Exception):
+        # Once per window: a holder keeps asking while its view needs rows
+        if window.error_logged:
+            return
+        window.error_logged = True
+        if self.logger is not None:
+            self.logger.exception("Plot history: window fetch failed for module %s", window.module_id, exc=e)
+        else:
+            print(f"[TelemetryHistoryStore] window fetch failed for module {window.module_id}: {e!r}")
 
     def _backfill_scheduled(self, entries: tuple, budget_ns: int):
         """A scheduled pass's backfill: whatever credit backfill_share of the wall time since the
@@ -695,7 +931,7 @@ class TelemetryHistoryStore:
             entry = entries[(first + offset) % count]
             if not entry.fills or entry.num_channels == 0 or entry.ref_count <= 0:
                 continue
-            if time.perf_counter_ns() >= deadline_ns:
+            if time.perf_counter_ns() >= deadline_ns or self._window_posted:
                 return
             try:
                 self._backfill_entry(entry, deadline_ns)
@@ -751,7 +987,9 @@ class TelemetryHistoryStore:
                     gaps = tuple(narrowed if span == gap else span for span in gaps)
                     fill[2] = narrowed
             fetches += 1
-            if entry.ref_count <= 0 or time.perf_counter_ns() >= deadline_ns:
+            # A window request waits for this pass to end: a plot's view goes before history
+            # that is only loading
+            if entry.ref_count <= 0 or time.perf_counter_ns() >= deadline_ns or self._window_posted:
                 break
             if max_fetches is not None and fetches >= max_fetches:
                 break
@@ -772,11 +1010,12 @@ class TelemetryHistoryStore:
     @register_warmup(weight=4.0)
     def warmup(helper: "NumbaWarmupHelper"):
         """Compiles what the worker runs (discovery, fetch, ring and pyramid fold, a level joining,
-        backfill) and the pyramid render a plot calls, for one channel and several: a one-column
-        array is typed C-contiguous, several columns Fortran. Here rather than in the plotter, so
-        a process without it (a bench, headless use) doesn't compile on the worker. Needs
-        CircularLogPool.warmup's rows."""
+        backfill, a window request) and the pyramid render a plot calls, for one channel and
+        several: a one-column array is typed C-contiguous, several columns Fortran. Here rather
+        than in the plotter, so a process without it (a bench, headless use) doesn't compile on
+        the worker. Needs CircularLogPool.warmup's rows."""
         for history in warmup_histories(helper):
+            _warmup_window(helper, history.num_channels)
             with history.lock:
                 history.pyramid = grow_pyramid(history.pyramid, 2)
                 newest = history.newest_ns()
@@ -785,6 +1024,18 @@ class TelemetryHistoryStore:
                 history.render(0, out_x, out_y, newest - 60_000_000_000, newest, 200, 0, False)
                 history.render(0, out_x, out_y, newest - 60_000_000_000, newest, 200, newest, True)
                 reset_pyramid(history.pyramid)
+
+
+def _warmup_window(helper: "NumbaWarmupHelper", num_channels: int):
+    """A window request served the way the worker serves a plot's (fetch_telemetry_window's
+    backward and forward kernels, plus_one as there). The warmup rows all sit before the
+    request's middle: only the edge row the forward side looks for makes its kernel run."""
+    store = TelemetryHistoryStore(helper.log_pool, helper.array_pool)
+    window = store.open_window(helper.floats_mod.id, num_channels, rows_per_side=64)
+    now_ns = helper.time_ns()
+    store.request_window(window, now_ns - 60_000_000_000, now_ns + 60_000_000_000, store.generation)
+    store._serve_windows()
+    store.close_window(window)
 
 
 def warmup_histories(helper: "NumbaWarmupHelper") -> list:

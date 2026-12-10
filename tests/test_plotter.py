@@ -919,6 +919,40 @@ class TestStoreHolds:
         shown.close()
         assert store.held_module_ids() == []
 
+    def test_a_plot_in_replay_holds_slowly_and_at_its_rate_again_in_live(self, qtbot, registry):
+        from blinkview.core.telemetry_history import HIDDEN_HOLD_INTERVAL_NS
+
+        tabs, (shown, hidden), module = self._tabs(qtbot, registry)
+        history = shown.histories[module]
+        clock = registry.playback_clock
+        clock.tick(registry.now_ns())
+        clock.enter_replay(registry.now_ns())
+        for plot in (shown, hidden):
+            plot.apply_updates()
+        # Drawing the past, the shown plot needs the newest rows no sooner than a hidden one
+        assert history.hold_intervals == {HIDDEN_HOLD_INTERVAL_NS: 2}
+
+        clock.go_live()
+        for plot in (shown, hidden):
+            plot.apply_updates()
+        assert history.hold_intervals == {100_000_000: 1, HIDDEN_HOLD_INTERVAL_NS: 1}
+
+    def test_a_plot_in_a_minimized_window_holds_like_a_hidden_one(self, qtbot, registry):
+        from blinkview.core.telemetry_history import HIDDEN_HOLD_INTERVAL_NS
+
+        tabs, (shown, hidden), module = self._tabs(qtbot, registry)
+        history = shown.histories[module]
+        tabs.showMinimized()
+        qtbot.waitUntil(tabs.isMinimized, timeout=5_000)
+        assert shown.isVisible()  # what a minimized window's widgets still say
+        shown.apply_updates()
+        assert history.hold_intervals == {HIDDEN_HOLD_INTERVAL_NS: 2}
+
+        tabs.showNormal()
+        qtbot.waitUntil(lambda: not tabs.isMinimized(), timeout=5_000)
+        shown.apply_updates()
+        assert history.hold_intervals == {100_000_000: 1, HIDDEN_HOLD_INTERVAL_NS: 1}
+
     def test_a_deleted_plot_gives_its_hold_back_at_the_interval_it_held(self, qtbot, registry):
         import shiboken6
 
