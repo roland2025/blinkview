@@ -17,7 +17,9 @@ small fetches cost more than a few big ones (plot-history-store-phase-1-cpu-a-b-
 
 Where neither the ring nor the pyramid can draw a view at its resolution (zoomed in on older time
 than the ring holds, in LIVE or REPLAY), a plot asks the same worker for that view's raw rows
-through a TelemetryWindow: the UI thread never reads log_pool.
+through a TelemetryWindow, or, when the view has more rows than a window holds, for a
+TelemetryFoldWindow: the view's range folded into buckets of its own resolution. The UI thread
+never reads log_pool.
 """
 
 import threading
@@ -41,6 +43,7 @@ from blinkview.core.warmup_registry import register_warmup
 from blinkview.ops.telemetry import nb_fast_insert_mirrored_buffer
 from blinkview.ops.telemetry_pyramid import (
     PYRAMID_BUCKETS,
+    PYRAMID_EMPTY_ID,
     PYRAMID_LEVEL0_SHIFT,
     allocate_pyramid,
     copy_pyramid,
@@ -139,8 +142,47 @@ BACKFILL_SCAN_ROWS = 1 << 20
 # up to ~5 kHz.
 WINDOW_ROWS_PER_SIDE = 32_768
 
+# Buckets a fold window's pyramid holds at most. A view needs 1.5-6 of its own buckets per pixel
+# over the range a plot asks for (the view and a view's width each side); at this cap a 4K-wide
+# view's window still holds at least ~2 view widths around it. Memory per window: ~1.07 MB plus
+# ~0.54 MB per channel beyond the first, twice that while it folds (the copy folded off the lock).
+FOLD_MAX_BUCKETS = 16_384
+FOLD_MIN_BUCKETS = 256
+
+# Buckets of a fold window's ring left out of its range: a row just past the range (one stored
+# out of time order) then can't wrap onto the range's oldest buckets.
+FOLD_SLACK_BUCKETS = 4
+
+# The finest buckets a fold window folds into, as a level of 4x widths: 2^(20 - 16) = 16 ns.
+# Views that fine hold so few rows that a TelemetryWindow brings them raw.
+FOLD_MIN_LEVEL = -8
+
+# Times in a fold window finer than level 0 are shifted left, so they count from a multiple of
+# this (2^40 ns, ~18 min) to stay far from int64's end.
+FOLD_ORIGIN_SHIFT = 40
+
+# Module rows per fold fetch, as the backfill's and for the same reasons.
+FOLD_FETCH_ROWS = 32_768
+
 # The live fetch reads everything since the last pass, however many rows that is
 _LIVE_SCAN_ROWS = 1 << 62
+
+
+def _spans_minus(lo: int, hi: int, spans) -> list:
+    """[lo, hi] without the (a, b) spans (all bounds inclusive), oldest part first."""
+    parts = [(lo, hi)] if hi >= lo else []
+    for a, b in spans:
+        kept = []
+        for x, y in parts:
+            if b < x or a > y:
+                kept.append((x, y))
+                continue
+            if a > x:
+                kept.append((x, a - 1))
+            if b < y:
+                kept.append((b + 1, y))
+        parts = kept
+    return parts
 
 
 def _with_levels_for(pyramid: TelemetryPyramid, times: np.ndarray) -> TelemetryPyramid:
@@ -468,6 +510,149 @@ class TelemetryWindow:
         self.version += 1
 
 
+class TelemetryFoldWindow:
+    """A module's min/max buckets over a span of time at a view's own resolution, folded by the
+    store's worker from the raw rows on request: a view that the shared pyramid draws only from
+    much coarser buckets (it is older than their rings reach) and that has more rows than a
+    TelemetryWindow holds.
+
+    Requests work as a TelemetryWindow's: only the newest counts. The worker folds the requested
+    range a little at a time, the view's part first, into a one-level pyramid of the window's own
+    whose buckets are the view's: `level` (negative for buckets finer than the shared pyramid's
+    level 0). It publishes under `lock` after each turn; `unfolded` lists the parts of
+    [lo_ns, hi_ns] not folded yet, which a plot draws from the shared pyramid meanwhile.
+
+    The pyramid holds each time as (t - origin_ns) shifted right by 2 * level bits (left for a
+    negative level): its level-0 buckets are then exactly the module's level-`level` buckets
+    (edges on multiples of the width since time 0), and the shared pyramid's fold and render
+    kernels serve unchanged. A bucket's first and last times lose the shifted-out bits, 4^level
+    ns (1 us at level 5): far below a pixel."""
+
+    def __init__(self, module_id: int, num_channels: int):
+        self.module_id = int(module_id)
+        self.num_channels = int(num_channels)
+        self.lock = threading.Lock()
+        self.version = 0
+
+        self.pyramid: Optional[TelemetryPyramid] = None
+        self.level = 0
+        self.origin_ns = 0
+        self.lo_ns = 0
+        self.hi_ns = -1
+        # Parts of [lo_ns, hi_ns] the pyramid doesn't hold yet, (a, b) inclusive
+        self.unfolded: tuple = ()
+        self.generation = -1
+
+        # The request the worker hasn't taken yet: (lo_ns, hi_ns, level, generation, focus_lo,
+        # focus_hi, request_id), written under `lock` by the holder, taken under it by the worker
+        self.request: Optional[tuple] = None
+        self.request_id = 0
+        self.served_id = 0
+        # (lo_ns, hi_ns, level, generation) of the newest request posted, the holder's own
+        self.requested: tuple = (0, -1, 0, -1)
+        self.closed = False
+
+        # Worker-only: the parts still to fold, in the order they go, as [a, b, start_seq,
+        # end_seq] (the sequence bounds found when the part begins, then moved down as it goes)
+        self.todo: list = []
+        # What a turn folds into off the lock, kept while the fold goes on (as the backfill's)
+        self.spare_pyramid: Optional[TelemetryPyramid] = None
+        self.scaled_times = np.zeros(FOLD_FETCH_ROWS, dtype=dtypes.TS_TYPE)
+        self.error_logged = False
+        self.temp_floats = allocate_telemetry_workspace(self.num_channels)
+        self.effective_mask = np.zeros(self.module_id + 1, dtype=dtypes.LEVEL_TYPE)
+
+    @property
+    def pending(self) -> bool:
+        """A request posted and not taken up by the worker yet."""
+        return self.served_id != self.request_id
+
+    @property
+    def folding(self) -> bool:
+        """Part of the held range is still to fold."""
+        return bool(self.unfolded)
+
+    def nbytes(self) -> int:
+        """Memory the window's pyramids take now."""
+        total = 0
+        for pyramid in (self.pyramid, self.spare_pyramid):
+            if pyramid is not None:
+                total += sum(getattr(pyramid, name).nbytes for name in pyramid._fields[:11])
+        return total
+
+    def covers(self, lo_ns: int, hi_ns: int) -> bool:
+        """Whether the held range (folded or not) spans [lo_ns, hi_ns]. Caller holds the lock."""
+        return self.pyramid is not None and self.lo_ns <= lo_ns and hi_ns <= self.hi_ns
+
+    def pieces(self, t_min_ns: int, t_max_ns: int) -> list:
+        """[t_min_ns, t_max_ns] cut into (lo, hi, folded) parts, oldest first: `folded` ones are
+        drawn from this window, the others (not folded yet, or outside the held range) from the
+        shared pyramid. Caller holds the lock."""
+        if self.pyramid is None or self.hi_ns < t_min_ns or t_max_ns < self.lo_ns:
+            return [(t_min_ns, t_max_ns, False)]
+        held_lo, held_hi = max(t_min_ns, self.lo_ns), min(t_max_ns, self.hi_ns)
+        parts = [(lo, hi, True) for lo, hi in _spans_minus(held_lo, held_hi, self.unfolded)]
+        parts += [(lo, hi, False) for lo, hi in _spans_minus(t_min_ns, t_max_ns, [(a, b) for a, b, _ in parts])]
+        parts.sort()
+        return parts
+
+    def loading_spans(self, lo_ns: int, hi_ns: int) -> tuple:
+        """The parts of [lo_ns, hi_ns] this window doesn't draw (yet). Caller holds the lock."""
+        return tuple((a, b) for a, b, folded in self.pieces(lo_ns, hi_ns) if not folded)
+
+    def _to_folded(self, t_ns: int) -> int:
+        """t_ns on the pyramid's shifted timeline."""
+        delta = max(int(t_ns) - self.origin_ns, 0)
+        shift = 2 * self.level
+        return delta >> shift if shift >= 0 else delta << -shift
+
+    def render(
+        self,
+        col_idx: int,
+        out_x: np.ndarray,
+        out_y: np.ndarray,
+        t_min_ns: int,
+        t_max_ns: int,
+        num_px: int,
+        floor_ns: int,
+        discrete: bool,
+    ) -> tuple:
+        """As ModuleHistory.render, from the window's buckets; out_x in seconds of real time.
+        Caller holds the lock."""
+        if self.pyramid is None:
+            return 0, 0.0, 0.0
+        points, y_min, y_max = nb_pyramid_render(
+            self.pyramid,
+            int(col_idx),
+            out_x,
+            out_y,
+            self._to_folded(t_min_ns),
+            self._to_folded(t_max_ns),
+            int(num_px),
+            self._to_folded(floor_ns) if floor_ns > self.origin_ns else 0,
+            bool(discrete),
+        )
+        if points:
+            # Powers of two: exact in float
+            shift = 2 * self.level
+            xs = out_x[:points]
+            if shift >= 0:
+                xs *= float(1 << shift)
+            else:
+                xs /= float(1 << -shift)
+            if self.origin_ns:
+                xs += self.origin_ns / 1e9
+        return points, y_min, y_max
+
+    def _answer_empty(self, request_id: int):
+        """Answers with nothing (the session is over). Caller holds the lock."""
+        self.pyramid = None
+        self.unfolded = ()
+        self.generation = -1
+        self.served_id = request_id
+        self.version += 1
+
+
 class TelemetryHistoryStore:
     """Owned by the registry. acquire()/set_hold_interval()/release() are reference counted and
     called from the UI thread. The worker (start()) runs a pass when a held module's fetch is due
@@ -506,6 +691,7 @@ class TelemetryHistoryStore:
         self._entries_snapshot: tuple[ModuleHistory, ...] = ()
         # Open windows (open_window/close_window), the same way
         self._windows_snapshot: tuple[TelemetryWindow, ...] = ()
+        self._fold_windows_snapshot: tuple[TelemetryFoldWindow, ...] = ()
         # Set when a window request is posted, cleared when a pass starts serving them: a pass
         # backfilling then stops early, and the next starts at once.
         self._window_posted = False
@@ -530,6 +716,11 @@ class TelemetryHistoryStore:
         # overran its fetch leaves it negative, and the next passes pay that back.
         self._backfill_credit_ns = 0
         self._backfill_credit_at_ns = 0
+        # Fold windows share that credit and go first in it (a plot waits on them); 0 turns them
+        # off. fold_max_fetches bounds a fold turn by fetches, as backfill_max_fetches does.
+        self.fold_budget_s = BACKFILL_PASS_BUDGET_S
+        self.fold_max_fetches: Optional[int] = None
+        self._fold_turn = 0
 
     @property
     def generation(self) -> int:
@@ -620,11 +811,44 @@ class TelemetryHistoryStore:
             self._windows_snapshot = self._windows_snapshot + (window,)
         return window
 
-    def close_window(self, window: TelemetryWindow):
-        """The worker drops a request it hasn't served, and the rows of one it is fetching."""
+    def open_fold_window(self, module_id: int, num_channels: int) -> TelemetryFoldWindow:
+        """A fold window of the module for one holder; give it back with close_window()."""
+        window = TelemetryFoldWindow(module_id, num_channels)
+        with self._lock:
+            self._fold_windows_snapshot = self._fold_windows_snapshot + (window,)
+        return window
+
+    def close_window(self, window):
+        """The worker drops a request it hasn't served, and the rows of one it is fetching (or
+        the fold under way)."""
         window.closed = True
         with self._lock:
             self._windows_snapshot = tuple(w for w in self._windows_snapshot if w is not window)
+            self._fold_windows_snapshot = tuple(w for w in self._fold_windows_snapshot if w is not window)
+
+    def request_fold_window(
+        self,
+        window: TelemetryFoldWindow,
+        lo_ns: int,
+        hi_ns: int,
+        level: int,
+        generation: int,
+        focus_lo_ns: Optional[int] = None,
+        focus_hi_ns: Optional[int] = None,
+    ):
+        """Asks the worker to fold the module's rows of [lo_ns, hi_ns] in session `generation`
+        into buckets of `level` (pyramid_view_level of the view), the focus span (the view) first,
+        in place of any request of the window it hasn't taken yet. What a turn folds is published
+        at once. A range longer than FOLD_MAX_BUCKETS buckets is cut down around the focus."""
+        lo_ns, hi_ns, level, generation = int(lo_ns), int(hi_ns), int(level), int(generation)
+        focus_lo = lo_ns if focus_lo_ns is None else int(focus_lo_ns)
+        focus_hi = hi_ns if focus_hi_ns is None else int(focus_hi_ns)
+        with window.lock:
+            window.request_id += 1
+            window.request = (lo_ns, hi_ns, level, generation, focus_lo, focus_hi, window.request_id)
+            window.requested = (lo_ns, hi_ns, level, generation)
+        self._window_posted = True
+        self._wake()
 
     def request_window(self, window: TelemetryWindow, lo_ns: int, hi_ns: int, generation: int):
         """Asks the worker for the module's rows in [lo_ns, hi_ns] of session `generation`, in
@@ -754,13 +978,15 @@ class TelemetryHistoryStore:
             if entry.fills:
                 backfilling = True
 
-        if self.backfill_budget_s > 0 and backfilling:
-            budget_ns = int(self.backfill_budget_s * 1e9)
+        folding = self.fold_budget_s > 0 and self._fold_work_left()
+        backfilling = backfilling and self.backfill_budget_s > 0
+        if backfilling or folding:
+            budget_ns = int(max(self.backfill_budget_s, self.fold_budget_s) * 1e9)
             if due_only:
                 self._backfill_scheduled(entries, budget_ns)
             else:
-                self._backfill(entries, time.perf_counter_ns() + budget_ns)
-            if any(entry.fills for entry in entries):
+                self._load(entries, time.perf_counter_ns() + budget_ns)
+            if any(entry.fills for entry in entries) or self._fold_work_left():
                 next_ns = min(next_ns, now_ns + BACKFILL_TICK_NS)
         if self._window_posted:
             return 0.0
@@ -825,8 +1051,9 @@ class TelemetryHistoryStore:
             print(f"[TelemetryHistoryStore] window fetch failed for module {window.module_id}: {e!r}")
 
     def _backfill_scheduled(self, entries: tuple, budget_ns: int):
-        """A scheduled pass's backfill: whatever credit backfill_share of the wall time since the
-        last one earned, so the backfill runs as fast whatever the passes' rate."""
+        """A scheduled pass's loading (fold windows, then the backfill): whatever credit
+        backfill_share of the wall time since the last one earned, so it runs as fast whatever
+        the passes' rate."""
         clock_ns = time.perf_counter_ns()
         if self._backfill_credit_at_ns:
             earned = int((clock_ns - self._backfill_credit_at_ns) * self.backfill_share)
@@ -836,8 +1063,16 @@ class TelemetryHistoryStore:
         self._backfill_credit_at_ns = clock_ns
         if self._backfill_credit_ns <= 0:
             return
-        self._backfill(entries, clock_ns + self._backfill_credit_ns)
+        self._load(entries, clock_ns + self._backfill_credit_ns)
         self._backfill_credit_ns -= time.perf_counter_ns() - clock_ns
+
+    def _load(self, entries: tuple, deadline_ns: int):
+        """Folds windows' ranges, then backfills, until deadline_ns: a plot waits on its fold
+        window to draw a view the user moved to, while a backfill only fills in history."""
+        if self.fold_budget_s > 0:
+            self._fold_windows(deadline_ns)
+        if self.backfill_budget_s > 0 and not self._window_posted:
+            self._backfill(entries, deadline_ns)
 
     def _log_error(self, entry: ModuleHistory, what: str, e: Exception):
         # TaskManager drops a periodic task's exception silently; log it once per module instead
@@ -925,6 +1160,8 @@ class TelemetryHistoryStore:
         """Spends the pass's backfill budget on the held modules with older rows to load, a
         different one first each pass."""
         count = len(entries)
+        if not count:
+            return
         first = self._backfill_turn % count
         self._backfill_turn += 1
         for offset in range(count):
@@ -1006,6 +1243,254 @@ class TelemetryHistoryStore:
                 entry.history_version += 1
         entry.spare_pyramid = work if loading else None
 
+    def _fold_work_left(self) -> bool:
+        """A fold window has a request to take up or a range part still to fold."""
+        for window in self._fold_windows_snapshot:
+            if not window.closed and (window.request is not None or window.todo):
+                return True
+        return False
+
+    def _fold_windows(self, deadline_ns: int):
+        """Spends the loading budget on the fold windows with work, a different one first each
+        pass."""
+        windows = self._fold_windows_snapshot
+        count = len(windows)
+        if not count:
+            return
+        first = self._fold_turn % count
+        self._fold_turn += 1
+        for offset in range(count):
+            window = windows[(first + offset) % count]
+            if window.closed or (window.request is None and not window.todo):
+                continue
+            if time.perf_counter_ns() >= deadline_ns:
+                return
+            try:
+                self._fold_window(window, deadline_ns)
+            except Exception as e:
+                # Given up rather than retried every pass; the holder's next request starts over
+                window.todo = []
+                window.spare_pyramid = None
+                with window.lock:
+                    window._answer_empty(window.request_id)
+                self._log_window_error(window, e)
+            if self._window_posted:
+                return
+
+    def _plan_fold(self, window: TelemetryFoldWindow, request: tuple) -> Optional[tuple]:
+        """Takes up a fold request: the held range, the bucket shape, what of the published
+        buckets carries over and the parts left to fold. Returns (work pyramid, params) for
+        _fold_window, None when the request was answered at once."""
+        lo_ns, hi_ns, level, generation, focus_lo, focus_hi, request_id = request
+        if generation != self._generation:
+            # Asked from a session that is over: the holder asks again once it sees the new one
+            window.todo = []
+            window.spare_pyramid = None
+            with window.lock:
+                window._answer_empty(request_id)
+            return None
+        level = max(level, FOLD_MIN_LEVEL)
+        width_shift = PYRAMID_LEVEL0_SHIFT + 2 * level
+        width = 1 << width_shift
+        hi_ns = max(hi_ns, lo_ns)
+        wanted = (hi_ns - lo_ns) // width + 2 + FOLD_SLACK_BUCKETS
+        buckets = FOLD_MIN_BUCKETS
+        while buckets < wanted and buckets < FOLD_MAX_BUCKETS:
+            buckets *= 2
+        span = (buckets - FOLD_SLACK_BUCKETS - 2) * width
+        if hi_ns - lo_ns > span:
+            # More than the ring holds: the part around the focus, inside the request
+            middle = focus_lo + (focus_hi - focus_lo) // 2
+            new_lo = min(max(lo_ns, middle - span // 2), hi_ns - span)
+            lo_ns, hi_ns = new_lo, new_lo + span
+        origin = 0 if level >= 0 else (lo_ns >> FOLD_ORIGIN_SHIFT) << FOLD_ORIGIN_SHIFT
+
+        published = window.pyramid
+        reuse = (
+            published is not None
+            and window.generation == generation
+            and window.level == level
+            and window.origin_ns == origin
+        )
+        kept = []
+        if reuse:
+            # Buckets wholly inside a folded part of the old range and inside the new one are
+            # complete; every other is dropped (a bucket the old fold had only begun, or one
+            # whose slot the new range needs)
+            folded = _spans_minus(window.lo_ns, window.hi_ns, window.unfolded)
+            for a, b in folded:
+                a, b = max(a, lo_ns), min(b, hi_ns)
+                first_bucket = -((origin - a) // width)  # ceil((a - origin) / width)
+                last_bucket = (b + 1 - origin) // width - 1
+                if last_bucket >= first_bucket:
+                    kept.append((first_bucket, last_bucket))
+            old_ids = published.ids[: published.buckets]
+            keep = np.zeros(published.buckets, dtype=np.bool_)
+            for first_bucket, last_bucket in kept:
+                keep |= (old_ids >= first_bucket) & (old_ids <= last_bucket)
+            if published.buckets == buckets:
+                work = copy_pyramid(published, window.spare_pyramid)
+                work.ids[:buckets][~keep] = PYRAMID_EMPTY_ID
+            else:
+                # A zoom out (or in) at the same level needs another ring size: the kept buckets
+                # move to their slots in it rather than being folded again
+                work = self._fresh_fold_pyramid(window, buckets)
+                rows = np.flatnonzero(keep)
+                slots = old_ids[rows] & (buckets - 1)
+                for name in ("ids", "counts", "t_first", "t_last", "mn", "mx", "first", "last", "min_first"):
+                    getattr(work, name)[slots] = getattr(published, name)[rows]
+            ids = work.ids[:buckets]
+            held_rows = ids != PYRAMID_EMPTY_ID
+            if held_rows.any():
+                work.level_max[0] = ids[held_rows].max()
+                work.bounds[0] = work.t_first[:buckets][held_rows].min()
+                work.bounds[1] = work.t_last[:buckets][held_rows].max()
+            else:
+                reset_pyramid(work)
+        else:
+            work = self._fresh_fold_pyramid(window, buckets)
+        window.spare_pyramid = None
+
+        held = [
+            (origin + first_bucket * width, origin + (last_bucket + 1) * width - 1)
+            for first_bucket, last_bucket in kept
+        ]
+        parts = []
+        for a, b in _spans_minus(lo_ns, hi_ns, held):
+            # Cut at the focus edges: what is in view goes first
+            for cut_lo, cut_hi in (
+                (a, min(b, focus_lo - 1)),
+                (max(a, focus_lo), min(b, focus_hi)),
+                (max(a, focus_hi + 1), b),
+            ):
+                if cut_hi >= cut_lo:
+                    parts.append((cut_lo, cut_hi))
+
+        def order(part):
+            a, b = part
+            if a >= focus_lo and b <= focus_hi:
+                return (0, -b)
+            if b < focus_lo:
+                return (1, -b)  # left of the view: nearest first, so it grows out from the view
+            return (2, a)
+
+        parts.sort(key=order)
+        window.todo = [[a, b, None, None] for a, b in parts]
+        return work, (level, origin, lo_ns, hi_ns, generation, request_id)
+
+    @staticmethod
+    def _fresh_fold_pyramid(window: TelemetryFoldWindow, buckets: int) -> TelemetryPyramid:
+        """An empty one-level pyramid of `buckets` for the window: its spare when that fits."""
+        spare = window.spare_pyramid
+        if spare is not None and spare.buckets == buckets and spare.n_levels == 1:
+            reset_pyramid(spare)
+            return spare
+        return allocate_pyramid(window.num_channels, 1, buckets)
+
+    def _fold_window(self, window: TelemetryFoldWindow, deadline_ns: int):
+        """One turn of a fold window: takes up its newest request, folds parts of its range
+        (each newest row first) into a copy of its buckets off the lock until the budget runs
+        out, then swaps the copy in and publishes what is folded under the lock."""
+        with window.lock:
+            request = window.request
+            window.request = None
+        if request is not None:
+            planned = self._plan_fold(window, request)
+            if planned is None:
+                return
+            work, (level, origin, lo_ns, hi_ns, generation, request_id) = planned
+        else:
+            generation = window.generation
+            if generation != self._generation or window.pyramid is None:
+                window.todo = []
+                window.spare_pyramid = None
+                with window.lock:
+                    window._answer_empty(window.served_id)
+                return
+            level, origin, lo_ns, hi_ns, request_id = (
+                window.level,
+                window.origin_ns,
+                window.lo_ns,
+                window.hi_ns,
+                window.served_id,
+            )
+            work = copy_pyramid(window.pyramid, window.spare_pyramid)
+            window.spare_pyramid = None
+
+        shift = 2 * level
+        todo = window.todo
+        fetches = 0
+        max_fetches = self.fold_max_fetches
+        log_pool = self.log_pool
+        while todo and not window.closed:
+            part = todo[0]
+            a, b, start_seq, end_seq = part
+            if start_seq is None:
+                start_seq = part[2] = log_pool.seq_before_ts(a)
+                end_seq = part[3] = log_pool.seq_before_ts(b + 1)
+            if end_seq <= start_seq:
+                todo.pop(0)
+                continue
+            with fetch_telemetry_before(
+                self.array_pool,
+                log_pool,
+                window.module_id,
+                start_seq,
+                end_seq,
+                window.num_channels,
+                window.temp_floats,
+                FOLD_FETCH_ROWS,
+                BACKFILL_SCAN_ROWS,
+                window.effective_mask,
+            ) as (batch, next_end_seq):
+                times = batch.times_int64
+                count = times.size
+                if count:
+                    oldest_ns = int(times[0])
+                    first = int(np.searchsorted(times, lo_ns, side="left")) if oldest_ns < lo_ns else 0
+                    last = int(np.searchsorted(times, hi_ns, side="right")) if int(times[count - 1]) > hi_ns else count
+                    if last > first:
+                        scaled = window.scaled_times[: last - first]
+                        np.subtract(times[first:last], origin, out=scaled)
+                        if shift >= 0:
+                            np.right_shift(scaled, shift, out=scaled)
+                        else:
+                            np.left_shift(scaled, -shift, out=scaled)
+                        nb_pyramid_fold(work, scaled, batch.values[first:last])
+            if next_end_seq <= start_seq:
+                todo.pop(0)
+            else:
+                part[3] = next_end_seq
+                if count:
+                    # Newest first: what is left ends where this fetch began (rows sharing its
+                    # oldest ns may be among them)
+                    part[1] = min(b, max(a, oldest_ns))
+            fetches += 1
+            if time.perf_counter_ns() >= deadline_ns or self._window_posted:
+                break
+            if max_fetches is not None and fetches >= max_fetches:
+                break
+
+        with window.lock:
+            if window.closed:
+                return
+            # The pool rotated during the fold: its rows may be from either session
+            if self._generation_fn() != generation:
+                todo.clear()
+                window._answer_empty(request_id)
+                return
+            work, window.pyramid = window.pyramid, work
+            window.level = level
+            window.origin_ns = origin
+            window.lo_ns = lo_ns
+            window.hi_ns = hi_ns
+            window.generation = generation
+            window.served_id = request_id
+            window.unfolded = tuple((part[0], part[1]) for part in todo)
+            window.version += 1
+        if todo and work is not None and work.buckets == window.pyramid.buckets:
+            window.spare_pyramid = work
+
     @staticmethod
     @register_warmup(weight=4.0)
     def warmup(helper: "NumbaWarmupHelper"):
@@ -1028,14 +1513,26 @@ class TelemetryHistoryStore:
 
 def _warmup_window(helper: "NumbaWarmupHelper", num_channels: int):
     """A window request served the way the worker serves a plot's (fetch_telemetry_window's
-    backward and forward kernels, plus_one as there). The warmup rows all sit before the
-    request's middle: only the edge row the forward side looks for makes its kernel run."""
+    backward and forward kernels, plus_one as there), then a fold window's. The warmup rows all
+    sit before the request's middle: only the edge row the forward side looks for makes its
+    kernel run."""
     store = TelemetryHistoryStore(helper.log_pool, helper.array_pool)
     window = store.open_window(helper.floats_mod.id, num_channels, rows_per_side=64)
     now_ns = helper.time_ns()
     store.request_window(window, now_ns - 60_000_000_000, now_ns + 60_000_000_000, store.generation)
     store._serve_windows()
     store.close_window(window)
+
+    # A fold window: the fold and render kernels with the shared pyramid's types (no kernel of
+    # its own), on its one-level pyramid and shifted times
+    fold = store.open_fold_window(helper.floats_mod.id, num_channels)
+    store.request_fold_window(fold, now_ns - 60_000_000_000, now_ns, 4, store.generation)
+    store._fold_windows(time.perf_counter_ns() + 60_000_000_000)
+    with fold.lock:
+        out_x = np.zeros(256, dtype=dtypes.PLOT_TS_TYPE)
+        out_y = np.zeros(256, dtype=dtypes.PLOT_VAL_TYPE)
+        fold.render(0, out_x, out_y, now_ns - 60_000_000_000, now_ns, 200, 0, False)
+    store.close_window(fold)
 
 
 def warmup_histories(helper: "NumbaWarmupHelper") -> list:

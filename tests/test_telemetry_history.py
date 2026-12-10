@@ -4,7 +4,7 @@
 #
 # Copyright (c) 2026 Roland Uuesoo
 
-"""TelemetryHistoryStore (core/telemetry_history.py, wiki:plans/plot-history-pyramid.md phases 1-3):
+"""TelemetryHistoryStore (core/telemetry_history.py, wiki:plans/plot-history-pyramid.md phases 1-5):
 the shared per-module raw ring and min/max pyramid, their worker pass, the lock between the worker
 and a plot's render, and the whole chain from a real source to a drawn plot."""
 
@@ -26,7 +26,7 @@ from blinkview.core.telemetry_history import ModuleHistory, TelemetryHistoryStor
 from blinkview.core.types.log_batch import TelemetryBatch
 from blinkview.core.types.telemetry import TelemetryBufferBundle
 from blinkview.ops.telemetry import PLOT_INTERPOLATION_MODE_LINEAR, nb_slice_and_downsample
-from blinkview.ops.telemetry_pyramid import PYRAMID_EMPTY_ID
+from blinkview.ops.telemetry_pyramid import PYRAMID_EMPTY_ID, PYRAMID_MAX_LEVELS, pyramid_view_level
 from tests.fakes.real_registry import make_real_gui_context, make_real_registry
 
 BASE_NS = 1_700_000_000_000_000_000
@@ -1221,6 +1221,442 @@ class TestTelemetryWindow:
             tasks.shutdown()
 
 
+def _push_wave(registry, module, first, count, spacing_ns, base_ns=BASE_NS, channels=1):
+    """Rows first..first + count - 1 at base_ns + k * spacing_ns, channel 0 an integer saw that
+    jumps around (exact as text), channel 1 its negation."""
+    device = registry.id_registry.get_device("board")
+    src = registry.system_ctx.array_pool.create(
+        PooledLogBatch, count, count * 12 * channels, has_levels=True, has_modules=True, has_devices=True
+    )
+    with src:
+        for k in range(first, first + count):
+            v = (k * 7919) % 1000
+            text = " ".join(str(v if c == 0 else -v) for c in range(channels))
+            ts = base_ns + k * spacing_ns
+            src.insert_any(ts, ts, text.encode("ascii"), level=0, module=module.id, device=device.id)
+        registry.central.log_pool.batch_append(src)
+
+
+def _wave_rows(first, count, spacing_ns, base_ns=BASE_NS, channels=1):
+    k = np.arange(first, first + count, dtype=np.int64)
+    v = ((k * 7919) % 1000).astype(np.float64)
+    values = np.stack([v if c == 0 else -v for c in range(channels)], axis=1)
+    return base_ns + k * spacing_ns, np.ascontiguousarray(values)
+
+
+def _reference_render(times, values, t_min, t_max, num_px, col=0, floor_ns=0):
+    """nb_pyramid_render of a pyramid folded from every row in order: what a view of them is. All
+    levels up to the view's are there (where a view starts depends on the level drawn)."""
+    from blinkview.ops.telemetry_pyramid import allocate_pyramid, nb_pyramid_fold
+
+    pyramid = allocate_pyramid(values.shape[1], 8, 8192)
+    nb_pyramid_fold(pyramid, times, values)
+    out_x, out_y = np.zeros(20_000), np.zeros(20_000)
+    n, _, _ = history_module.nb_pyramid_render(pyramid, col, out_x, out_y, t_min, t_max, num_px, floor_ns, False)
+    return out_x[:n].copy(), out_y[:n].copy()
+
+
+def _fold_render(fold, t_min, t_max, num_px, col=0, floor_ns=0):
+    out_x, out_y = np.zeros(20_000), np.zeros(20_000)
+    with fold.lock:
+        n, _, _ = fold.render(col, out_x, out_y, t_min, t_max, num_px, floor_ns, False)
+    return out_x[:n].copy(), out_y[:n].copy()
+
+
+def _fold_to_the_end(store, fold, max_polls=1000):
+    for _ in range(max_polls):
+        store.poll()
+        if not fold.pending and not fold.folding:
+            return
+    raise AssertionError("the fold never finished")
+
+
+def _counting_fold_fetch(monkeypatch, during=None):
+    """Rows each fold fetch brought, and the thread it ran on; `during` runs inside each."""
+    calls = []
+    real = history_module.fetch_telemetry_before
+
+    @contextlib.contextmanager
+    def fetch(*args, **kwargs):
+        with real(*args, **kwargs) as (batch, next_end):
+            if args[7] == history_module.FOLD_FETCH_ROWS:
+                calls.append((batch.times.size, threading.get_ident()))
+                if during is not None:
+                    during()
+            yield batch, next_end
+
+    monkeypatch.setattr(history_module, "fetch_telemetry_before", fetch)
+    return calls
+
+
+class TestFoldWindow:
+    """Fold windows (phase 5): a plot asks the worker to fold a time range of a module into
+    buckets of its view's own resolution; the worker folds it a part at a time, the view first,
+    within the loading budget, and publishes each turn."""
+
+    SPACING = 500_000  # 2 kHz
+
+    def _view(self, first_s, span_s):
+        return BASE_NS + int(first_s * SEC), BASE_NS + int((first_s + span_s) * SEC)
+
+    def test_a_fold_draws_what_the_pyramid_of_every_row_draws_at_its_level(self, registry, module):
+        count = 100_000  # 50 s at 2 kHz
+        _push_wave(registry, module, 0, count, self.SPACING, channels=2)
+        times, values = _wave_rows(0, count, self.SPACING, channels=2)
+        store = _store(registry)
+        fold = store.open_fold_window(module.id, 2)
+        lo, hi = self._view(20, 10)
+        num_px = 1000
+        level = pyramid_view_level(hi - lo, num_px)
+        assert level == 2  # 10 ms a pixel: 16.8 ms buckets, 2 to 4 x coarser than 1 kHz rows
+        store.request_fold_window(fold, lo - 10 * SEC, hi + 10 * SEC, level, store.generation, lo, hi)
+        _fold_to_the_end(store, fold)
+
+        with fold.lock:
+            assert fold.level == level and fold.covers(lo - 10 * SEC, hi + 10 * SEC)
+            assert fold.pieces(lo, hi) == [(lo, hi, True)]
+        for col in (0, 1):
+            ref_x, ref_y = _reference_render(times, values, lo, hi, num_px, col)
+            x, y = _fold_render(fold, lo, hi, num_px, col)
+            assert ref_y.size > 1000
+            assert np.array_equal(y, ref_y)
+            # Bucket times lose 4^level ns; the rest is float rounding of ~1.7e9 s
+            assert np.abs(x - ref_x).max() < 1e-6
+
+    def test_buckets_finer_than_the_pyramids_finest_hold_each_pixels_envelope(self, registry, module):
+        """A view finer than 2^20 ns a pixel, with more rows than a window holds: folded at a
+        negative level, every render bin holds the min and max of its raw rows."""
+        base = 1_000 * SEC  # small times: x in float seconds is exact to well under a bin
+        spacing = 10_000  # 100 kHz
+        count = 60_000
+        _push_wave(registry, module, 0, count, spacing, base_ns=base)
+        times, values = _wave_rows(0, count, spacing, base_ns=base)
+        store = _store(registry)
+        fold = store.open_fold_window(module.id, 1)
+        lo, hi = base + 200 * MS, base + 400 * MS
+        num_px = 1000
+        level = pyramid_view_level(hi - lo, num_px)
+        assert level == -1  # 200 us a pixel: 2^18 ns buckets
+        store.request_fold_window(fold, lo - 200 * MS, hi + 200 * MS, level, store.generation, lo, hi)
+        _fold_to_the_end(store, fold)
+
+        x, y = _fold_render(fold, lo, hi, num_px)
+        x_ns = np.round(x * 1e9).astype(np.int64)
+        # Bins wholly in view: the edge ones also hold rows outside it, drawn outside it
+        first_bin, last_bin = -(-lo >> 18), ((hi + 1) >> 18) - 1
+        bins = x_ns >> 18
+        inside = (bins >= first_bin) & (bins <= last_bin)
+        for b in range(first_bin, last_bin + 1):
+            rows = (times >> 18) == b
+            drawn = y[inside & (bins == b)]
+            assert drawn.min() == values[rows, 0].min() and drawn.max() == values[rows, 0].max()
+
+    def test_the_view_is_folded_first_and_each_turn_is_published(self, registry, module, monkeypatch):
+        monkeypatch.setattr(history_module, "FOLD_FETCH_ROWS", 2_000)
+        count = 100_000
+        _push_wave(registry, module, 0, count, self.SPACING)
+        store = _store(registry)
+        store.fold_max_fetches = 1
+        fold = store.open_fold_window(module.id, 1)
+        lo, hi = self._view(20, 10)
+        hi -= 1  # the view's rows: 20 000, ten fetches
+        store.request_fold_window(fold, lo - 10 * SEC, hi + 10 * SEC, 2, store.generation, lo, hi)
+        assert fold.pending and fold.version == 0
+        store.poll()
+
+        assert not fold.pending and fold.version == 1
+        with fold.lock:
+            pieces = fold.pieces(lo, hi)
+        # The newest 2000 rows of the view (1 s) are folded, the rest of it isn't yet
+        assert pieces[-1][2] and pieces[-1][1] == hi
+        assert pieces[-1][0] == pytest.approx(hi - SEC, abs=2 * MS)
+        assert not pieces[0][2] and pieces[0][0] == lo
+
+        versions = [fold.version]
+        while True:
+            store.poll()
+            versions.append(fold.version)
+            with fold.lock:
+                view_done = fold.pieces(lo, hi) == [(lo, hi, True)]
+                if view_done:
+                    margins = fold.unfolded
+                    break
+        assert versions == list(range(1, len(versions) + 1))  # one publish a turn
+        assert len(versions) == 10  # the view's 20 000 rows, 2000 a fetch
+        # Done with the view, the margins are still to come: the left one first
+        assert margins and margins[0][0] == lo - 10 * SEC
+        _fold_to_the_end(store, fold)
+        assert fold.unfolded == ()
+
+    def test_requests_not_taken_yet_give_way_to_the_newest(self, registry, module, monkeypatch):
+        _push_wave(registry, module, 0, 40_000, self.SPACING)
+        store = _store(registry)
+        calls = _counting_fold_fetch(monkeypatch)
+        fold = store.open_fold_window(module.id, 1)
+        for first in (2, 5, 9):
+            lo, hi = self._view(first, 2)
+            store.request_fold_window(fold, lo - 2 * SEC, hi + 2 * SEC, 1, store.generation, lo, hi)
+        _fold_to_the_end(store, fold)
+        assert fold.served_id == fold.request_id == 3
+        assert sum(rows for rows, _ in calls) == 12_001  # [7 s, 13 s] at 2 kHz: the last request's
+        with fold.lock:
+            assert (fold.lo_ns, fold.hi_ns) == (self._view(7, 0)[0], self._view(13, 0)[0])
+
+    def test_a_new_request_keeps_the_folded_buckets_and_folds_only_the_rest(self, registry, module, monkeypatch):
+        count = 60_000
+        _push_wave(registry, module, 0, count, self.SPACING)
+        times, values = _wave_rows(0, count, self.SPACING)
+        store = _store(registry)
+        calls = _counting_fold_fetch(monkeypatch)
+        fold = store.open_fold_window(module.id, 1)
+        lo, hi = self._view(10, 5)
+        store.request_fold_window(fold, lo - 5 * SEC, hi + 5 * SEC, 2, store.generation, lo, hi)
+        _fold_to_the_end(store, fold)
+        first_rows = sum(rows for rows, _ in calls)
+        assert first_rows == 30_001
+
+        # Panned 2 s later: 2 s more to fold (and the bucket at each new edge of what's kept)
+        calls.clear()
+        lo2, hi2 = lo + 2 * SEC, hi + 2 * SEC
+        store.request_fold_window(fold, lo2 - 5 * SEC, hi2 + 5 * SEC, 2, store.generation, lo2, hi2)
+        _fold_to_the_end(store, fold)
+        assert 4_000 <= sum(rows for rows, _ in calls) <= 4_000 + 2 * 34 + 2
+
+        # 10 ms a pixel: drawn from the fold's level-2 buckets as from the reference's
+        ref_x, ref_y = _reference_render(times, values, lo2, hi2, 500)
+        x, y = _fold_render(fold, lo2, hi2, 500)
+        assert np.array_equal(y, ref_y) and np.abs(x - ref_x).max() < 1e-6
+
+        # Panned back left past what is held: the old range's newer buckets are dropped, not
+        # left to block the slots the new range needs
+        lo3, hi3 = lo - 3 * SEC, hi - 3 * SEC
+        store.request_fold_window(fold, lo3 - 5 * SEC, hi3 + 5 * SEC, 2, store.generation, lo3, hi3)
+        _fold_to_the_end(store, fold)
+        ref_x, ref_y = _reference_render(times, values, lo3, hi3, 500)
+        x, y = _fold_render(fold, lo3, hi3, 500)
+        assert np.array_equal(y, ref_y) and np.abs(x - ref_x).max() < 1e-6
+        with fold.lock:
+            ids = fold.pyramid.ids[: fold.pyramid.buckets]
+            held = ids[ids != PYRAMID_EMPTY_ID]
+            width = 1 << 24
+            assert held.min() * width >= lo3 - 5 * SEC - width and (held.max() + 1) * width <= hi3 + 5 * SEC + width
+
+    def test_a_zoom_out_or_in_at_the_same_level_keeps_the_folded_buckets_in_another_ring(
+        self, registry, module, monkeypatch
+    ):
+        """Seen in the real app: zooming a fold-drawn 60 s view out to 120 s kept the level but
+        needed twice the ring, and refolded the whole range, shaded loading again meanwhile."""
+        count = 60_000
+        _push_wave(registry, module, 0, count, self.SPACING)
+        times, values = _wave_rows(0, count, self.SPACING)
+        store = _store(registry)
+        calls = _counting_fold_fetch(monkeypatch)
+        fold = store.open_fold_window(module.id, 1)
+        lo, hi = self._view(10, 5)
+        store.request_fold_window(fold, lo - 5 * SEC, hi + 5 * SEC, 2, store.generation, lo, hi)
+        _fold_to_the_end(store, fold)
+        small_ring = fold.pyramid.buckets
+
+        # Out to 10 s, range [2.5 s, 32.5 s] (rows end at 30 s): only the 12.5 s around the old
+        # range are fetched
+        calls.clear()
+        lo2, hi2 = self._view(12.5, 10)
+        store.request_fold_window(fold, lo2 - 10 * SEC, hi2 + 10 * SEC, 2, store.generation, lo2, hi2)
+        with fold.lock:
+            assert fold.pieces(lo, hi) == [(lo, hi, True)]  # still drawn while asked
+        _fold_to_the_end(store, fold)
+        assert fold.pyramid.buckets > small_ring
+        assert 25_000 <= sum(rows for rows, _ in calls) <= 25_000 + 2 * 34 + 2
+        ref_x, ref_y = _reference_render(times, values, lo2, hi2, 1000)  # 10 ms a pixel: level 2
+        x, y = _fold_render(fold, lo2, hi2, 1000)
+        assert np.array_equal(y, ref_y) and np.abs(x - ref_x).max() < 1e-6
+
+        # Back in: a smaller ring again; only the range's two edge buckets are refolded (the
+        # held ones also hold rows outside the new range)
+        calls.clear()
+        store.request_fold_window(fold, lo - 5 * SEC, hi + 5 * SEC, 2, store.generation, lo, hi)
+        _fold_to_the_end(store, fold)
+        assert fold.pyramid.buckets == small_ring
+        assert sum(rows for rows, _ in calls) <= 2 * 34 + 2
+        ref_x, ref_y = _reference_render(times, values, lo, hi, 500)
+        x, y = _fold_render(fold, lo, hi, 500)
+        assert np.array_equal(y, ref_y) and np.abs(x - ref_x).max() < 1e-6
+
+    def test_a_new_request_at_another_level_starts_over_and_drops_the_fold_under_way(
+        self, registry, module, monkeypatch
+    ):
+        monkeypatch.setattr(history_module, "FOLD_FETCH_ROWS", 1_000)
+        _push_wave(registry, module, 0, 60_000, self.SPACING)
+        store = _store(registry)
+        store.fold_max_fetches = 2
+        fold = store.open_fold_window(module.id, 1)
+        lo, hi = self._view(10, 5)
+        store.request_fold_window(fold, lo - 5 * SEC, hi + 5 * SEC, 2, store.generation, lo, hi)
+        store.poll()
+        assert fold.folding
+        lo2, hi2 = self._view(22, 1)
+        store.request_fold_window(fold, lo2 - SEC, hi2 + SEC, 1, store.generation, lo2, hi2)
+        store.poll()
+        with fold.lock:
+            assert fold.level == 1 and (fold.lo_ns, fold.hi_ns) == (lo2 - SEC, hi2 + SEC)
+            assert all(lo2 - SEC <= a and b <= hi2 + SEC for a, b in fold.unfolded)
+        store.fold_max_fetches = None
+        _fold_to_the_end(store, fold)
+        times, values = _wave_rows(0, 60_000, self.SPACING)
+        ref_x, ref_y = _reference_render(times, values, lo2, hi2, 250)  # 4 ms a pixel: level 1
+        assert np.array_equal(_fold_render(fold, lo2, hi2, 250)[1], ref_y)
+
+    def test_a_session_rotating_during_a_fold_answers_with_nothing(self, registry, module, monkeypatch):
+        _push_wave(registry, module, 0, 20_000, self.SPACING)
+        generation = [0]
+        store = _store(registry, generation=generation)
+        _counting_fold_fetch(monkeypatch, during=lambda: generation.__setitem__(0, 1))
+        fold = store.open_fold_window(module.id, 1)
+        lo, hi = self._view(4, 2)
+        store.request_fold_window(fold, lo, hi, 1, 0, lo, hi)
+        store.poll()
+        assert fold.generation == -1 and fold.pyramid is None and not fold.pending
+        assert fold.todo == [] and fold.spare_pyramid is None
+        store.poll()  # nothing left to do for the old session
+        assert fold.generation == -1
+
+    def test_a_request_from_a_session_already_over_is_answered_without_a_fetch(self, registry, module, monkeypatch):
+        _push_wave(registry, module, 0, 20_000, self.SPACING)
+        generation = [0]
+        store = _store(registry, generation=generation)
+        calls = _counting_fold_fetch(monkeypatch)
+        fold = store.open_fold_window(module.id, 1)
+        generation[0] = 1
+        lo, hi = self._view(4, 2)
+        store.request_fold_window(fold, lo, hi, 1, 0, lo, hi)
+        store.poll()
+        assert calls == [] and not fold.pending and fold.generation == -1
+
+    def test_closing_a_fold_window_drops_the_fold_under_way(self, registry, module, monkeypatch):
+        _push_wave(registry, module, 0, 20_000, self.SPACING)
+        store = _store(registry)
+        fold = store.open_fold_window(module.id, 1)
+        calls = _counting_fold_fetch(monkeypatch, during=lambda: store.close_window(fold))
+        lo, hi = self._view(4, 2)
+        store.request_fold_window(fold, lo - 2 * SEC, hi + 2 * SEC, 1, store.generation, lo, hi)
+        store.poll()
+        assert len(calls) == 1
+        assert fold.version == 0 and fold.pyramid is None
+        assert store._fold_windows_snapshot == ()
+        store.poll()
+        assert len(calls) == 1
+
+    def test_a_long_range_is_cut_down_around_the_view_and_memory_is_bounded(self, registry, module, monkeypatch):
+        _push_wave(registry, module, 0, 20_000, self.SPACING)
+        store = _store(registry)
+        fold = store.open_fold_window(module.id, 3)
+        lo, hi = self._view(5, 0.2)
+        # Level -2 (65 us buckets): the 1 h asked for would need ~55 M buckets
+        store.request_fold_window(fold, lo - 1800 * SEC, hi + 1800 * SEC, -2, store.generation, lo, hi)
+        store.fold_max_fetches = 1
+        store.poll()
+        buckets = history_module.FOLD_MAX_BUCKETS
+        width = 1 << 16
+        rows = buckets + PYRAMID_MAX_LEVELS + 1
+        with fold.lock:
+            assert fold.pyramid.buckets == buckets
+            assert fold.lo_ns <= lo and hi <= fold.hi_ns
+            assert fold.hi_ns - fold.lo_ns <= (buckets - history_module.FOLD_SLACK_BUCKETS) * width
+            assert abs((fold.lo_ns + fold.hi_ns) // 2 - (lo + hi) // 2) <= width
+        # Per row 4 int64 a bucket and, per channel, 4 float64 and a flag; plus two small arrays
+        one = rows * (32 + 33 * 3) + PYRAMID_MAX_LEVELS * 8 + 16
+        assert fold.pyramid.ids.size == rows
+        assert fold.nbytes() <= 2 * one  # the published buckets and the copy being folded
+        store.fold_max_fetches = None
+        _fold_to_the_end(store, fold)
+        assert fold.spare_pyramid is None and fold.nbytes() == one
+
+    @pytest.mark.parametrize("pass_interval_ms", [17, 100])
+    def test_scheduled_passes_fold_at_the_loading_share_of_wall_time(
+        self, registry, module, monkeypatch, pass_interval_ms
+    ):
+        """Folding shares the backfill's credit: backfill_share of the wall time, at most one
+        pass's budget at a time, a fetch overrunning a pass paid back by the next."""
+        from types import SimpleNamespace
+
+        monkeypatch.setattr(history_module, "FOLD_FETCH_ROWS", 50)
+        _push_wave(registry, module, 0, 40_000, self.SPACING)
+        fake = [10 * SEC]
+        monkeypatch.setattr(history_module, "time", SimpleNamespace(perf_counter_ns=lambda: fake[0]))
+        fetch_ns = 7 * MS
+
+        def advance():
+            fake[0] += fetch_ns
+
+        calls = _counting_fold_fetch(monkeypatch, during=advance)
+        store = _store(registry)
+        fold = store.open_fold_window(module.id, 1)
+        lo, hi = self._view(5, 5)
+        store.request_fold_window(fold, lo - 5 * SEC, hi + 5 * SEC, 2, store.generation, lo, hi)
+        store._window_posted = False  # as at a pass's start, which serves the windows first
+        budget = int(store.fold_budget_s * 1e9)
+        start = next_pass = fake[0]
+        per_pass = []
+        while fake[0] - start < 5 * SEC:
+            fake[0] = max(fake[0], next_pass)
+            before = len(calls)
+            store._backfill_scheduled((), budget)
+            per_pass.append(len(calls) - before)
+            next_pass += pass_interval_ms * MS
+        share = len(calls) * fetch_ns / (fake[0] - start)
+        assert share == pytest.approx(history_module.BACKFILL_SHARE, abs=0.03)
+        assert max(per_pass) <= -(-budget // fetch_ns)  # one pass: its budget, one fetch over at most
+        assert fold.folding  # 30 000 rows at 50 a fetch: still going
+
+    def test_window_requests_and_the_live_feed_go_before_a_fold(self, registry, module, monkeypatch):
+        _push_wave(registry, module, 0, 20_000, self.SPACING)
+        store = _store(registry)
+        history = store.acquire(module.id)
+        store.poll()
+        order = []
+        real_feed = store._feed
+        real_serve = store._serve_window
+        real_fold = store._fold_window
+        monkeypatch.setattr(store, "_feed", lambda *a: order.append("live") or real_feed(*a))
+        monkeypatch.setattr(store, "_serve_window", lambda *a: order.append("window") or real_serve(*a))
+        monkeypatch.setattr(store, "_fold_window", lambda *a: order.append("fold") or real_fold(*a))
+        fold = store.open_fold_window(module.id, 1)
+        window = store.open_window(module.id, 1)
+        lo, hi = self._view(4, 2)
+        store.request_fold_window(fold, lo, hi, 1, store.generation, lo, hi)
+        store.request_window(window, lo, lo + MS, store.generation)
+        store.poll()
+        assert order == ["window", "live", "fold"]
+        assert history.num_channels == 1 and not window.pending and not fold.pending
+
+    def test_a_fold_request_cuts_a_backfill_pass_short(self, registry, module, monkeypatch):
+        monkeypatch.setattr(history_module, "BACKFILL_FETCH_ROWS", 100)
+        _push(registry, module, 0, 5000, channels=1, spacing_ns=MS)
+        store = _store(registry, max_points=100)
+        store.backfill_budget_s = 60.0
+        history = store.acquire(module.id)
+        fold = store.open_fold_window(module.id, 1)
+        backfill_fetches = []
+        real_before = history_module.fetch_telemetry_before
+
+        @contextlib.contextmanager
+        def before(*args, **kwargs):
+            with real_before(*args, **kwargs) as result:
+                if args[7] == history_module.BACKFILL_FETCH_ROWS:
+                    backfill_fetches.append(1)
+                    if len(backfill_fetches) == 3:
+                        store.request_fold_window(fold, _ns(100), _ns(2000), 0, store.generation)
+                yield result
+
+        monkeypatch.setattr(history_module, "fetch_telemetry_before", before)
+        with store._poll_lock:
+            delay = store._poll_locked()
+        assert len(backfill_fetches) == 3 and history.fills
+        assert delay == 0.0 and fold.pending
+        store.poll()
+        assert not fold.pending and fold.pyramid is not None
+
+
 class TestConcurrentFoldAndRender:
     def test_a_reader_rendering_in_a_loop_never_sees_a_torn_ring(self, registry, module, monkeypatch):
         """The worker folds while a reader renders under the lock, as a plot does. Every row k
@@ -1396,7 +1832,7 @@ class TestConcurrentFoldAndPyramidRender:
             assert history.pyramid.bounds[0] == BASE_NS
 
 
-def _write_e2e_profile(tmp_path, log_file):
+def _write_e2e_profile(tmp_path, log_file, steps=None):
     (tmp_path / "test_config.json").write_text(
         json.dumps(
             {
@@ -1419,7 +1855,10 @@ def _write_e2e_profile(tmp_path, log_file):
                         "name": "demo",
                         "sources_": ["src_file"],
                         "delay": 20,
-                        "frame_parser": {"type": "default", "steps": [{"type": "module_name_normalizer"}]},
+                        "frame_parser": {
+                            "type": "default",
+                            "steps": steps if steps is not None else [{"type": "module_name_normalizer"}],
+                        },
                     },
                 },
                 "plugins": {},
@@ -1859,4 +2298,140 @@ def test_end_to_end_a_zoom_into_old_time_draws_the_raw_rows_the_worker_fetched(q
         assert reg.telemetry_history._windows_snapshot == ()
     finally:
         history_module.fetch_telemetry_window = real_fetch
+        reg.stop()
+
+
+def test_end_to_end_an_old_coarse_view_of_a_fast_module_is_drawn_from_a_fold(qapp, qtbot, tmp_path):
+    """Phase 5 with real kernels chained: file_tail source -> pipeline (the rows' own Unix-ns
+    timestamps) -> central storage -> the store's periodic worker (registry started) -> a shown
+    plot. A 60 s view of a 2 kHz module, older than the shared pyramid resolves (its rings cut to
+    64 buckets: the level a 60 s view reads then reaches ~17 s back, as it reaches ~36 min back at
+    C = 8192), with 120 000 rows, more than a window holds: drawn from the range the worker
+    folded, equal to rendering a pyramid of every row; the UI thread never fetches."""
+    from blinkview.ops.telemetry_pyramid import allocate_pyramid, nb_pyramid_fold
+    from blinkview.ui.widgets.plotter import SOURCE_FOLD, SOURCE_PYRAMID, TelemetryPlotter
+
+    log_file = tmp_path / "app.log"
+    log_file.write_bytes(b"prime\n")
+    _write_e2e_profile(
+        tmp_path,
+        log_file,
+        steps=[
+            {"type": "timestamp_integer", "unix_timestamp": True, "precision": 3},
+            {"type": "module_name_normalizer"},
+        ],
+    )
+
+    reg = make_real_registry(tmp_path, "telemetry_history_e2e_fold", start=True)
+    store = reg.telemetry_history
+    store.pyramid_buckets = 64
+    main_thread = threading.get_ident()
+    fold_threads = []
+    real_fetch = history_module.fetch_telemetry_before
+
+    @contextlib.contextmanager
+    def fetch(*args, **kwargs):
+        if args[7] == history_module.FOLD_FETCH_ROWS:
+            fold_threads.append(threading.get_ident())
+        with real_fetch(*args, **kwargs) as result:
+            yield result
+
+    history_module.fetch_telemetry_before = fetch
+    try:
+        module = reg.id_registry.get_device("demo").get_module("sensor")
+        plotter = TelemetryPlotter(make_real_gui_context(reg))
+        qtbot.addWidget(plotter)
+        plotter.resize(900, 600)
+        plotter.modules = [module]
+        plotter.show()
+        qtbot.waitExposed(plotter)
+
+        spacing = 500_000  # 2 kHz
+        total = 240 * 2000  # 4 min
+        base = time.time_ns() - total * spacing - 5 * SEC
+        history = plotter.histories[module]
+        chunk = 40_000
+        for first in range(0, total, chunk):
+            lines = []
+            for k in range(first, first + chunk):
+                v = (k * 7919) % 1000
+                lines.append(f"{base + k * spacing} sensor: {v} {-v}\n")
+            with log_file.open("ab") as f:
+                f.write("".join(lines).encode())
+            time.sleep(0.02)
+
+        def stored():
+            return int(reg.central.log_pool.get_counts()[0]) >= total
+
+        qtbot.waitUntil(stored, timeout=60_000)
+        qtbot.waitUntil(lambda: history.num_channels and not history.fills, timeout=60_000)
+
+        workspace = np.zeros(64)
+        with real_fetch(
+            reg.system_ctx.array_pool,
+            reg.central.log_pool,
+            module.id,
+            SEQ_NONE,
+            int(reg.central.log_pool.latest_sequence()),
+            2,
+            workspace,
+            total + 10,
+            1 << 40,
+            np.zeros(module.id + 1, dtype=dtypes.LEVEL_TYPE),
+        ) as (batch, _):
+            all_ns = batch.times_int64.copy()
+            all_values = np.ascontiguousarray(batch.values.copy())
+        assert all_ns.size == total
+        assert np.array_equal(all_ns, base + np.arange(total, dtype=np.int64) * spacing)
+        reference = allocate_pyramid(2, 8, 8192)
+        nb_pyramid_fold(reference, all_ns, all_values)
+
+        # 60 s, two minutes back
+        lo_ns = base + 60 * SEC
+        hi_ns = lo_ns + 60 * SEC
+
+        plotter.apply_updates(force=True)
+        plotter.set_autoscroll(False)
+        series = plotter.series_list[0]
+        series.plot_item.setXRange(lo_ns / 1e9, hi_ns / 1e9, padding=0)
+        plotter._on_main_plot_range_changed()
+        assert series._drawn_kind == SOURCE_PYRAMID  # until the fold comes, shaded as loading
+        blocky_x = series.curve.getData()[0]
+        zoomed_at = time.perf_counter()
+        (t_min, t_max), _ = series.plot_item.viewRange()
+        num_px = plotter._get_target_resolution(series.plot_item)
+        ref_x, ref_y = np.zeros(50_000), np.zeros(50_000)
+        n, _, _ = history_module.nb_pyramid_render(
+            reference, 0, ref_x, ref_y, int(round(t_min * 1e9)), int(round(t_max * 1e9)), num_px, 0, False
+        )
+        ref_x, ref_y = ref_x[:n], ref_y[:n]
+
+        def drawn_from_fold():
+            plotter.apply_updates()
+            fold = plotter.fold_windows.get(module)
+            if series._drawn_kind != SOURCE_FOLD or fold is None or fold.pending or fold.folding:
+                return False
+            x, y = series.curve.getData()
+            return x.size == n and np.array_equal(y, ref_y) and np.abs(x - ref_x).max() < 1e-6
+
+        qtbot.waitUntil(drawn_from_fold, timeout=20_000)
+        assert time.perf_counter() - zoomed_at < 10.0
+        # The feed has stopped, so the row rate fell and a window was tried first: it came back
+        # holding a fraction of the view, and the fold took over
+        window = plotter.windows.get(module)
+        assert window is None or not window.holds(lo_ns, hi_ns, plotter._session_generation)
+
+        # Every render bin drawn, with its first, min, max and last value: a bin per pixel or two
+        per_px = -(-int(round((t_max - t_min) * 1e9)) // num_px)
+        bin_ns = 1 << (per_px - 1).bit_length()
+        bins = np.unique(np.floor(ref_x * 1e9 / bin_ns)).size
+        assert bins >= 60 * SEC // bin_ns and bins >= num_px // 2
+        assert n >= 4 * (bins - 2)
+        # The pyramid drew the same view from buckets 16 times as wide
+        assert blocky_x.size * 8 < n
+        assert fold_threads and main_thread not in fold_threads
+        plotter.close()
+        assert store._fold_windows_snapshot == ()
+    finally:
+        history_module.fetch_telemetry_before = real_fetch
         reg.stop()

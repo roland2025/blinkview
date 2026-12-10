@@ -578,6 +578,23 @@ class CircularLogPool:
                     first_ts = int(ts[0])
                 return first_ts
 
+    def seq_before_ts(self, ts_ns: int) -> int:
+        """Sequence number of the newest row older than ts_ns, SEQ_NONE when no held row is.
+        Bounds a sequence-ranged fetch (fetch_telemetry_before) to a time range: the rows of
+        [a, b] are those with seq_before_ts(a) < seq <= seq_before_ts(b + 1). Rows are stored in
+        time order (the reorder stage runs before the pool), so a binary search on one segment's
+        timestamps finds it; a row that arrived later than the reorder delay may fall outside."""
+        ts_ns = int(ts_ns)
+        with self.get_reversed_snapshot() as segments:
+            for segment in segments:
+                size = segment.size
+                if size == 0 or segment.start_ts >= ts_ns:
+                    continue
+                bundle = segment.bundle
+                index = int(np.searchsorted(bundle.timestamps[:size], ts_ns, side="left"))
+                return int(bundle.sequences[index - 1])
+        return int(SEQ_NONE)
+
     def set_persist_cold_storage(self, persist: bool) -> None:
         """Switches whether cold storage survives release_all()/process exit. Adjustable live,
         unlike the cold tier's enabled/dir - only consulted at teardown (release_all() and the

@@ -130,6 +130,16 @@ def pyramid_render_level(span_ns: int, num_px: int) -> int:
     return (bin_shift - PYRAMID_LEVEL0_SHIFT) // PYRAMID_LEVEL_SHIFT
 
 
+def pyramid_view_level(span_ns: int, num_px: int) -> int:
+    """pyramid_render_level without its floor at level 0: negative for a view finer than level 0
+    per pixel, whose buckets would be finer than the shared pyramid's (a fold window's,
+    core/telemetry_history.py)."""
+    num_px = max(int(num_px), 1)
+    per_px = max((int(span_ns) + num_px - 1) // num_px, 1)
+    bin_shift = (per_px - 1).bit_length()
+    return (bin_shift - PYRAMID_LEVEL0_SHIFT) // PYRAMID_LEVEL_SHIFT
+
+
 def pyramid_exact_from_ns(pyr: TelemetryPyramid, level: int) -> int:
     """The oldest time nb_pyramid_render draws from `level`'s own buckets; older parts of a view
     come from a coarser level (nb_pyramid_segment_start's twin, for Python callers)."""

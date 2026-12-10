@@ -4,6 +4,7 @@
 #
 # Copyright (c) 2026 Roland Uuesoo
 
+import contextlib
 import math
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, List, Optional
@@ -15,10 +16,12 @@ from blinkview.core.dtypes import SEQ_NONE
 from blinkview.core.playback_clock import PlaybackMode
 from blinkview.core.session_generation import session_generation_of
 from blinkview.core.telemetry_history import (
+    FOLD_MIN_LEVEL,
     HIDDEN_HOLD_INTERVAL_NS,
     PYRAMID_MIN_NS_PER_PIXEL,
     WINDOW_ROWS_PER_SIDE,
     ModuleHistory,
+    TelemetryFoldWindow,
     TelemetryWindow,
     warmup_histories,
 )
@@ -29,6 +32,7 @@ from blinkview.ops.telemetry import (
     nb_downsample_inplace,
     nb_slice_and_downsample,
 )
+from blinkview.ops.telemetry_pyramid import pyramid_view_level
 
 if TYPE_CHECKING:
     import pyqtgraph as pg
@@ -93,6 +97,7 @@ OVERVIEW_X_MARGIN = 0.01
 SOURCE_RING = 0
 SOURCE_PYRAMID = 1
 SOURCE_WINDOW = 2
+SOURCE_FOLD = 3
 
 # Time a plot holds no LIVE data for (never loaded, or older than the raw ring when zoomed in):
 # shaded, so it doesn't read as a stretch where the device sent nothing.
@@ -104,7 +109,7 @@ NO_DATA_TOOLTIP = "No data loaded for this time"
 LOADING_TOOLTIP = "Loading older data for this time"
 
 
-def _release_histories(gui_context, histories: dict, hold_interval: list, windows: dict):
+def _release_histories(gui_context, histories: dict, hold_interval: list, windows: dict, fold_windows: dict):
     """Gives back a plot's holds on the shared history store (made at hold_interval[0]) and its
     windows; also run from `destroyed`, for a plot deleted without a closeEvent."""
     registry = gui_context.registry
@@ -112,10 +117,11 @@ def _release_histories(gui_context, histories: dict, hold_interval: list, window
     if store is not None:
         for history in histories.values():
             store.release(history, hold_interval[0])
-        for window in windows.values():
+        for window in (*windows.values(), *fold_windows.values()):
             store.close_window(window)
     histories.clear()
     windows.clear()
+    fold_windows.clear()
 
 
 def _show_y_grid(plot_item: "pg.PlotItem") -> None:
@@ -282,11 +288,13 @@ class TelemetryPlotter(QWidget):
         # TelemetryWindow.version each window had when the plot last drew: a newer one has rows a
         # view is waiting for
         self._window_seen: dict[ModuleIdentity, int] = {}
-        self.destroyed.connect(
-            lambda *_args, ctx=gui_context, held=self.histories, interval=self._hold_interval, windows=self.windows: (
-                _release_histories(ctx, held, interval, windows)
-            )
-        )
+        # A module's buckets at a view's own resolution, folded by the store's worker on request:
+        # a coarse view older than the shared pyramid resolves, with too many rows for a window.
+        # Mutated in place only, as `windows`.
+        self.fold_windows: dict[ModuleIdentity, TelemetryFoldWindow] = {}
+        self._fold_seen: dict[ModuleIdentity, int] = {}
+        owned = (self.histories, self._hold_interval, self.windows, self.fold_windows)
+        self.destroyed.connect(lambda *_args, ctx=gui_context, owned=owned: _release_histories(ctx, *owned))
 
         # Playback-clock following state (mirrors log_viewer.py's follow_playback/_clock
         # pattern). REPLAY draws from the same shared history as LIVE (and the same windows for
@@ -718,7 +726,9 @@ class TelemetryPlotter(QWidget):
         pixels: the pyramid when it resolves the view at its pixels (at most one level coarser),
         the raw ring when the view lies within it, else a window of the view's raw rows, which
         the store's worker fetches when asked here. Until they arrive the pyramid stands in, and
-        the time still to come is shaded as loading.
+        the time still to come is shaded as loading. A view with more rows than a window holds
+        asks for a fold window instead: its range folded into buckets of the view's resolution,
+        drawn as far as folded, the pyramid standing in for the rest.
 
         Returns (SOURCE_*, window or None, loading spans in ns)."""
         lo_ns = max(t_min_ns, floor_ns)
@@ -727,36 +737,134 @@ class TelemetryPlotter(QWidget):
             if t_max_ns - t_min_ns >= PYRAMID_MIN_NS_PER_PIXEL * num_px:
                 if history.pyramid_resolves(t_min_ns, t_max_ns, num_px, max(lo_ns, history.covered_from_ns())):
                     return SOURCE_PYRAMID, None, ()
-                # Too coarse that far back; raw rows are worth it only if the view's fit a window
-                if (t_max_ns - t_min_ns) * history.row_rate / 1e9 > 2 * WINDOW_ROWS_PER_SIDE:
-                    return SOURCE_PYRAMID, None, ()
             else:
                 ring_lo = history.ring_oldest_ns()
                 holds_all = not history.loading and not history.gaps and ring_lo <= history.covered_from_ns()
                 if lo_ns >= ring_lo or holds_all:
                     return SOURCE_RING, None, ()
+            # Raw rows are worth it only if the view's fit a window
+            too_many_rows = (t_max_ns - t_min_ns) * history.row_rate / 1e9 > 2 * WINDOW_ROWS_PER_SIDE
         hi_ns = min(t_max_ns, newest_ns)
-        window = self._window_for(module, history) if hi_ns > lo_ns else None
-        if window is None:
+        if hi_ns <= lo_ns:
             return SOURCE_PYRAMID, None, ()
 
         generation = self._session_generation
-        self._ask_window(window, lo_ns, hi_ns, generation, newest_ns)
-        with window.lock:
-            if window.holds(lo_ns, hi_ns, generation):
-                return SOURCE_WINDOW, window, ()
-            if not window.pending:
-                # More rows than a window holds (the request already asked for this view): the
-                # pyramid is as close as it gets
-                return SOURCE_PYRAMID, window, ()
-            if window.generation != generation or window.size == 0:
-                return SOURCE_PYRAMID, window, ((lo_ns, hi_ns),)
-            spans = []
-            if lo_ns < window.lo_ns:
-                spans.append((lo_ns, min(hi_ns, window.lo_ns)))
-            if hi_ns > window.hi_ns:
-                spans.append((max(lo_ns, window.hi_ns), hi_ns))
-            return SOURCE_PYRAMID, window, tuple(spans)
+        if not too_many_rows:
+            window = self._window_for(module, history)
+            if window is None:
+                return SOURCE_PYRAMID, None, ()
+            self._ask_window(window, lo_ns, hi_ns, generation, newest_ns)
+            with window.lock:
+                if window.holds(lo_ns, hi_ns, generation):
+                    return SOURCE_WINDOW, window, ()
+                if window.pending:
+                    if window.generation != generation or window.size == 0:
+                        return SOURCE_PYRAMID, window, ((lo_ns, hi_ns),)
+                    spans = []
+                    if lo_ns < window.lo_ns:
+                        spans.append((lo_ns, min(hi_ns, window.lo_ns)))
+                    if hi_ns > window.hi_ns:
+                        spans.append((max(lo_ns, window.hi_ns), hi_ns))
+                    return SOURCE_PYRAMID, window, tuple(spans)
+            # More rows than a window holds (the request already asked for this view, the module
+            # ran faster then than now): folded instead
+
+        fold = self._fold_window_for(module, history)
+        if fold is None:
+            return SOURCE_PYRAMID, None, ()
+        level = max(pyramid_view_level(t_max_ns - t_min_ns, num_px), FOLD_MIN_LEVEL)
+        self._ask_fold(fold, lo_ns, hi_ns, level, generation)
+        with fold.lock:
+            if fold.generation != generation or fold.pyramid is None or fold.hi_ns < lo_ns or hi_ns < fold.lo_ns:
+                return SOURCE_PYRAMID, fold, ((lo_ns, hi_ns),)
+            if fold.level > level:
+                # Folded for a wider view: still finer than the pyramid, until the finer fold
+                return SOURCE_FOLD, fold, ((lo_ns, hi_ns),)
+            return SOURCE_FOLD, fold, fold.loading_spans(lo_ns, hi_ns)
+
+    def _ask_fold(self, fold: TelemetryFoldWindow, lo_ns: int, hi_ns: int, level: int, generation: int):
+        """Asks the store to fold [lo_ns, hi_ns] with a view's width of margin each side at the
+        view's level, as _ask_window asks for rows: not while the newest request covers the view
+        with a quarter span to spare at this level or a finer one, so panning or zooming out
+        within it folds nothing again."""
+        span = max(hi_ns - lo_ns, 1)
+        margin = span // 4
+        req_lo, req_hi, req_level, req_generation = fold.requested
+        if (
+            req_generation == generation
+            and req_level <= level
+            and req_lo <= lo_ns - margin
+            and hi_ns + margin <= req_hi
+        ):
+            with fold.lock:
+                if fold.pending or fold.generation != generation:
+                    return
+                # Cut down to the ring's size short of the view: a request centred on this view
+                # may hold it
+                capped_off = not fold.covers(lo_ns, hi_ns) and (lo_ns - span, hi_ns + span) != (req_lo, req_hi)
+            if not capped_off:
+                return
+        store = self._store()
+        if store is not None:
+            store.request_fold_window(fold, lo_ns - span, hi_ns + span, level, generation, lo_ns, hi_ns)
+
+    def _fold_window_for(self, module: ModuleIdentity, history: ModuleHistory) -> Optional[TelemetryFoldWindow]:
+        """The plot's fold window of `module`, opened on first use."""
+        fold = self.fold_windows.get(module)
+        if fold is not None and fold.num_channels == history.num_channels:
+            return fold
+        store = self._store()
+        if store is None:
+            return None
+        if fold is not None:
+            store.close_window(fold)
+        fold = self.fold_windows[module] = store.open_fold_window(module.id, history.num_channels)
+        return fold
+
+    def _render_fold(
+        self,
+        s,
+        history: ModuleHistory,
+        fold: TelemetryFoldWindow,
+        out_x: np.ndarray,
+        out_y: np.ndarray,
+        t_min_ns: int,
+        t_max_ns: int,
+        num_px: int,
+        floor_ns: int,
+    ) -> tuple:
+        """Draws series `s` over the view from the fold window where it is folded and from the
+        shared pyramid elsewhere, each part on its share of the pixels, into one curve. Caller
+        holds both locks."""
+        pieces = fold.pieces(t_min_ns, t_max_ns)
+        if len(pieces) == 1:
+            lo, hi, folded = pieces[0]
+            source = fold if folded else history
+            return source.render(s.index, out_x, out_y, lo, hi, num_px, floor_ns, s.is_discrete)
+        span = max(t_max_ns - t_min_ns, 1)
+        last = len(pieces) - 1
+        n = 0
+        for i, (lo, hi, folded) in enumerate(pieces):
+            source = fold if folded else history
+            part_px = max(1, -(-num_px * (hi - lo) // span))
+            part_x = out_x[n:]
+            part_y = out_y[n:]
+            points, _, _ = source.render(s.index, part_x, part_y, lo, hi, part_px, floor_ns, s.is_discrete)
+            if not points:
+                continue
+            # Each part's line runs on to its neighbouring bucket outside it; inside the curve
+            # those points would double back over the next part
+            start = int(np.searchsorted(part_x[:points], lo / 1e9, side="left")) if i > 0 else 0
+            end = int(np.searchsorted(part_x[:points], hi / 1e9, side="right")) if i < last else points
+            if end <= start:
+                continue
+            if start:
+                part_x[: end - start] = part_x[start:end].copy()
+                part_y[: end - start] = part_y[start:end].copy()
+            n += end - start
+        if not n:
+            return 0, 0.0, 0.0
+        return n, float(out_y[:n].min()), float(out_y[:n].max())
 
     def _ask_window(self, window: TelemetryWindow, lo_ns: int, hi_ns: int, generation: int, newest_ns: int):
         """Asks the store for the rows of [lo_ns, hi_ns] with a view's width of margin on each
@@ -801,23 +909,26 @@ class TelemetryPlotter(QWidget):
         """Gives back the windows of `modules` (all when None): what they hold or will be sent
         belongs to a view this plot no longer shows (a Clear, a new session or setup)."""
         store = self._store()
-        for module in list(self.windows) if modules is None else modules:
-            window = self.windows.pop(module, None)
-            self._window_seen.pop(module, None)
-            if window is not None and store is not None:
-                store.close_window(window)
+        for windows, seen in ((self.windows, self._window_seen), (self.fold_windows, self._fold_seen)):
+            for module in list(windows) if modules is None else modules:
+                window = windows.pop(module, None)
+                seen.pop(module, None)
+                if window is not None and store is not None:
+                    store.close_window(window)
 
     def _window_rows_arrived(self) -> bool:
-        """The worker answered a window request since the plot last drew."""
-        seen = self._window_seen
-        for module, window in self.windows.items():
-            if window.version != seen.get(module, 0):
-                return True
+        """The worker answered a window request, or folded more of a fold window's range, since
+        the plot last drew."""
+        for windows, seen in ((self.windows, self._window_seen), (self.fold_windows, self._fold_seen)):
+            for module, window in windows.items():
+                if window.version != seen.get(module, 0):
+                    return True
         return False
 
     def _release_histories(self):
-        _release_histories(self.gui_context, self.histories, self._hold_interval, self.windows)
+        _release_histories(self.gui_context, self.histories, self._hold_interval, self.windows, self.fold_windows)
         self._window_seen.clear()
+        self._fold_seen.clear()
         self._channels_ready.clear()
 
     def _in_replay(self) -> bool:
@@ -1462,6 +1573,8 @@ class TelemetryPlotter(QWidget):
         # Read before the draws: a window answered during them only causes one more redraw
         for module, window in self.windows.items():
             self._window_seen[module] = window.version
+        for module, fold in self.fold_windows.items():
+            self._fold_seen[module] = fold.version
 
         self.graph_view.blockSignals(True)
         try:
@@ -1471,7 +1584,7 @@ class TelemetryPlotter(QWidget):
                     continue
                 floor_ns = 0 if in_replay else self._clear_floor_ns.get(module, 0)
                 kind, window, loading_spans = self._pick_source(module, history, t_min_ns, t_max_ns, num_bins, floor_ns)
-                if kind == SOURCE_WINDOW:
+                if kind == SOURCE_WINDOW or kind == SOURCE_FOLD:
                     lock, version = window.lock, window.version
                 else:
                     lock, version = history.lock, history.version
@@ -1483,10 +1596,18 @@ class TelemetryPlotter(QWidget):
                     view_moved = s._last_t_min != t_min or s._last_t_max != t_max or s._last_bins != num_bins
                     # Not following, new rows show only if the last drawn ones ended inside the
                     # view; a window's new rows are the view's own
-                    data_visible = self.is_auto_scroll or s._last_drawn_newest < t_max or kind == SOURCE_WINDOW
+                    data_visible = (
+                        self.is_auto_scroll
+                        or s._last_drawn_newest < t_max
+                        or kind == SOURCE_WINDOW
+                        or kind == SOURCE_FOLD
+                    )
                     is_dirty = s._drawn_version != version or s._drawn_kind != kind
                     # Older rows can land anywhere in the view, not only after the newest drawn
-                    backfilled = kind == SOURCE_PYRAMID and s._drawn_history_version != history.history_version
+                    # (a fold window draws from the pyramid where it isn't folded yet)
+                    backfilled = (kind == SOURCE_PYRAMID or kind == SOURCE_FOLD) and (
+                        s._drawn_history_version != history.history_version
+                    )
 
                     # Redraw and cache the bounds only if the view moved or new data arrived
                     if view_moved or s._drawn_kind != kind or (is_dirty and data_visible) or backfilled:
@@ -1495,9 +1616,17 @@ class TelemetryPlotter(QWidget):
                         out_y = s.main_y[s.buf_idx]
 
                         # The worker writes the history and the window under these locks: held
-                        # for the kernel only, never for setData.
-                        with lock:
-                            if kind == SOURCE_PYRAMID:
+                        # for the kernel only, never for setData. A fold window's curve takes
+                        # both (the worker never holds both, so they can't deadlock).
+                        with history.lock if kind == SOURCE_FOLD else contextlib.nullcontext(), lock:
+                            if kind == SOURCE_FOLD:
+                                newest_ns = history.newest_ns()
+                                covered_ns = 0
+                                drawn_history_version = history.history_version
+                                n, y_min, y_max = self._render_fold(
+                                    s, history, window, out_x, out_y, t_min_ns, t_max_ns, num_bins, floor_ns
+                                )
+                            elif kind == SOURCE_PYRAMID:
                                 newest_ns = history.newest_ns()
                                 covered_ns = history.covered_from_ns()
                                 drawn_history_version = history.history_version
