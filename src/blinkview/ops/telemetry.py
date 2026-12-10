@@ -565,7 +565,31 @@ def nb_discrete_downsample_inplace(x_plot, x_ts, y_2d, col_idx, start_idx, count
 
 
 @app_njit()
-def nb_minmax_downsample_inplace(x_plot, x_ts, y_2d, col_idx, start_idx, count, out_x, out_y, num_bins):
+def nb_stable_bin_ns(span_ns, num_bins):
+    """The bin width for num_bins bins over span_ns, rounded up to one of 4, 5, 6 or 7 times a power
+    of two nanoseconds. The span a caller passes wobbles by a few hundred ns from tick to tick (a
+    float view range at epoch seconds), and every width change moves every bin edge: rounded, the
+    width holds until the span changes by up to a quarter. Doubling one of these widths gives
+    another one, so a kernel that widens its bins by doubling stays on the same set."""
+    if num_bins < 1:
+        num_bins = 1
+    raw = (np.int64(span_ns) + num_bins - 1) // num_bins
+    if raw < 4:
+        return np.int64(4)
+    power = np.int64(1)
+    while power * 8 <= raw:
+        power *= 2
+    multiple = (raw + power - 1) // power
+    return multiple * power
+
+
+@app_njit()
+def nb_minmax_downsample_inplace(x_plot, x_ts, y_2d, col_idx, start_idx, count, out_x, out_y, num_bins, span_ns):
+    """Min/max downsampling into bins of a width taken from span_ns / num_bins (the whole data's
+    span when span_ns <= 0), with edges on multiples of that width since time 0 rather than at the
+    first sample: a bin keeps the same samples, and so draws the same points, from one redraw to
+    the next. Edges that moved with the data's first and last sample re-picked every bin's min and
+    max on each new sample, and the curve shimmered."""
     if count == 0:
         return 0, 0.0, 0.0
 
@@ -575,10 +599,12 @@ def nb_minmax_downsample_inplace(x_plot, x_ts, y_2d, col_idx, start_idx, count, 
     max_out = min(out_x.shape[0], out_y.shape[0])
     if max_out < 8:
         return 0, 0.0, 0.0
-    # The last sample can close one bin more than num_bins.
-    max_bins = max_out // 4 - 1
-    if num_bins > max_bins:
-        num_bins = max_bins
+    max_bins = max_out // 4
+    # 3 to spare: the bins under the edge samples and a part-filled one at each end
+    if num_bins > max_bins - 3:
+        num_bins = max_bins - 3
+    if num_bins < 1:
+        num_bins = 1
 
     # Initialize global min/max with the first element
     overall_min = y_2d[start_idx, col_idx]
@@ -596,74 +622,71 @@ def nb_minmax_downsample_inplace(x_plot, x_ts, y_2d, col_idx, start_idx, count, 
                 overall_max = val
         return count, overall_min, overall_max
 
-    t_min = x_ts[start_idx]
-    t_max = x_ts[start_idx + count - 1]
-    t_span = t_max - t_min
+    end_idx = start_idx + count
+    if span_ns <= 0:
+        span_ns = x_ts[end_idx - 1] - x_ts[start_idx]
+    bin_ns = nb_stable_bin_ns(span_ns, num_bins)
+    # Only bins holding samples write points. The first and last sample can be a lone edge
+    # neighbour far outside the view (sparse data), so the bins the rest spans, plus one for each,
+    # bound how many do; widening by doubling keeps the edges on the same grid.
+    inner_first = x_ts[start_idx + 1]
+    inner_last = x_ts[end_idx - 2]
+    while inner_last // bin_ns - inner_first // bin_ns + 3 > max_bins and inner_last // bin_ns != inner_first // bin_ns:
+        bin_ns *= 2
 
-    if t_span <= 0:
-        val_start = y_2d[start_idx, col_idx]
-        val_end = y_2d[start_idx + count - 1, col_idx]
-        out_x[0], out_y[0] = x_plot[start_idx], val_start
-        out_x[1], out_y[1] = x_plot[start_idx + count - 1], val_end
-        return 2, min(val_start, val_end), max(val_start, val_end)
-
-    bin_step = t_span / num_bins
-    inv_bin_step = 1.0 / bin_step
-    bin_target = t_min + bin_step
     out_idx = 0
-    chunk_start_rel = 0
+    chunk_start = start_idx
+    next_edge = (x_ts[start_idx] // bin_ns + 1) * bin_ns
 
-    for i in range(1, count):
-        curr_idx = start_idx + i
-        if x_ts[curr_idx] >= bin_target or i == count - 1:
-            chunk_end_rel = i + 1 if i == count - 1 else i
+    for i in range(start_idx + 1, end_idx + 1):
+        if i < end_idx and x_ts[i] < next_edge:
+            continue
 
-            min_i = start_idx + chunk_start_rel
-            max_i = start_idx + chunk_start_rel
-            min_val = y_2d[min_i, col_idx]
-            max_val = y_2d[max_i, col_idx]
+        # [chunk_start, i) is one bin's samples
+        min_i = chunk_start
+        max_i = chunk_start
+        min_val = y_2d[min_i, col_idx]
+        max_val = y_2d[max_i, col_idx]
 
-            for j in range(start_idx + chunk_start_rel + 1, start_idx + chunk_end_rel):
-                val = y_2d[j, col_idx]
-                if val < min_val:
-                    min_val, min_i = val, j
-                elif val > max_val:
-                    max_val, max_i = val, j
+        for j in range(chunk_start + 1, i):
+            val = y_2d[j, col_idx]
+            if val < min_val:
+                min_val, min_i = val, j
+            elif val > max_val:
+                max_val, max_i = val, j
 
-            # Update global extents using the chunk's results
-            if min_val < overall_min:
-                overall_min = min_val
-            if max_val > overall_max:
-                overall_max = max_val
+        if min_val < overall_min:
+            overall_min = min_val
+        if max_val > overall_max:
+            overall_max = max_val
 
-            if out_idx + 4 > max_out:
-                # Float rounding in the bin boundaries can close more bins than counted above.
-                break
+        if out_idx + 4 > max_out:
+            # Guard only: the bin count bound above keeps the points inside the output.
+            break
 
-            # Chronological deduplication logic...
-            p1, p4 = start_idx + chunk_start_rel, start_idx + chunk_end_rel - 1
-            p2, p3 = (min_i, max_i) if min_i < max_i else (max_i, min_i)
+        # Each bin draws its first, min, max and last sample in time order, each once
+        p1, p4 = chunk_start, i - 1
+        p2, p3 = (min_i, max_i) if min_i < max_i else (max_i, min_i)
 
-            out_x[out_idx] = x_plot[p1]
-            out_y[out_idx] = y_2d[p1, col_idx]
+        out_x[out_idx] = x_plot[p1]
+        out_y[out_idx] = y_2d[p1, col_idx]
+        out_idx += 1
+        if p2 != p1:
+            out_x[out_idx] = x_plot[p2]
+            out_y[out_idx] = y_2d[p2, col_idx]
             out_idx += 1
-            if p2 != p1:
-                out_x[out_idx] = x_plot[p2]
-                out_y[out_idx] = y_2d[p2, col_idx]
-                out_idx += 1
-            if p3 != p2 and p3 != p1:
-                out_x[out_idx] = x_plot[p3]
-                out_y[out_idx] = y_2d[p3, col_idx]
-                out_idx += 1
-            if p4 != p3 and p4 != p2 and p4 != p1:
-                out_x[out_idx] = x_plot[p4]
-                out_y[out_idx] = y_2d[p4, col_idx]
-                out_idx += 1
+        if p3 != p2 and p3 != p1:
+            out_x[out_idx] = x_plot[p3]
+            out_y[out_idx] = y_2d[p3, col_idx]
+            out_idx += 1
+        if p4 != p3 and p4 != p2 and p4 != p1:
+            out_x[out_idx] = x_plot[p4]
+            out_y[out_idx] = y_2d[p4, col_idx]
+            out_idx += 1
 
-            if i != count - 1:
-                chunk_start_rel = i
-                bins_passed = (x_ts[curr_idx] - t_min) * inv_bin_step
-                bin_target = t_min + (int(bins_passed) + 1) * bin_step
+        if i < end_idx:
+            chunk_start = i
+            next_edge = (x_ts[i] // bin_ns + 1) * bin_ns
 
     return out_idx, overall_min, overall_max
 
@@ -718,7 +741,11 @@ def nb_slice_and_downsample_linear(
         v_end += 1
 
     n_vis = v_end - v_start
-    return nb_minmax_downsample_inplace(x_plot, x_ts, y_2d, col_idx, start_idx + v_start, n_vis, out_x, out_y, num_bins)
+    # Bins sized from the view, not from the samples in it: the view's length holds while data
+    # arrives, the samples' span grows with every one.
+    return nb_minmax_downsample_inplace(
+        x_plot, x_ts, y_2d, col_idx, start_idx + v_start, n_vis, out_x, out_y, num_bins, t_max_ns - t_min_ns
+    )
 
 
 @app_njit()
@@ -931,4 +958,4 @@ def nb_downsample_inplace(x_plot, x_ts, y_2d, col_idx, start_idx, count, out_x, 
     if mode == PLOT_INTERPOLATION_MODE_DISCRETE:
         return nb_discrete_downsample_inplace(x_plot, x_ts, y_2d, col_idx, start_idx, count, out_x, out_y, num_bins)
 
-    return nb_minmax_downsample_inplace(x_plot, x_ts, y_2d, col_idx, start_idx, count, out_x, out_y, num_bins)
+    return nb_minmax_downsample_inplace(x_plot, x_ts, y_2d, col_idx, start_idx, count, out_x, out_y, num_bins, 0)
