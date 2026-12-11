@@ -4,6 +4,7 @@
 #
 # Copyright (c) 2026 Roland Uuesoo
 
+import numpy as np
 import pytest
 
 from blinkview.core.numpy_batch_manager import PooledLogBatch
@@ -1166,3 +1167,296 @@ class TestNoDataShading:
         plotter._shade_no_data(plot_item, 2_000_000_000, (), loading=True, floor_ns=1_000_000_000)
         [(_, hi, loading)] = _shading(plotter, plot_item)
         assert (hi, loading) == (2.0, True)
+
+
+class TestLiveTail:
+    """Between a step follow's steps each main curve keeps its finished part, set only when it has
+    to change, and repaints only the rect of its tail, the newest points (_draw_curve,
+    plot_items.LiveCurveItem)."""
+
+    SPACING_NS = 10_000_000
+
+    @pytest.fixture
+    def step(self, qtbot, registry):
+        """A shown plot of two channels, 6 s of rows 10 ms apart up to now, on a step follow."""
+        gui_context = make_real_gui_context(registry)
+        device = registry.id_registry.get_device("plottertest")
+        module = device.get_module("waves")
+        plotter = TelemetryPlotter(gui_context)
+        qtbot.addWidget(plotter)
+        plotter.modules = [module]
+        plotter.resize(900, 600)
+        plotter.module, plotter.device = module, device
+        plotter._newest_ns = registry.now_ns() - 6_000_000_000
+        self._push(plotter, 600)
+        _fill(plotter)
+        plotter.show()
+        qtbot.waitExposed(plotter)
+        plotter.set_follow_mode("step")
+        plotter._on_freq_changed("15 Hz")
+        plotter.apply_updates(force=True)
+        assert len(plotter.series_list) == 2
+        return plotter
+
+    @classmethod
+    def _push(cls, plotter, count):
+        """`count` rows after the newest one, two channels of waves."""
+        import math
+
+        registry = plotter.gui_context.registry
+        src = registry.system_ctx.array_pool.create(
+            PooledLogBatch, count, count * 32, has_levels=True, has_modules=True, has_devices=True
+        )
+        with src:
+            for _ in range(count):
+                plotter._newest_ns += cls.SPACING_NS
+                ts = plotter._newest_ns
+                phase = ts / 1e8
+                line = f"{math.sin(phase) * 50:.3f} {math.cos(phase * 0.7) * 30:.3f}"
+                ids = {"module": plotter.module.id, "device": plotter.device.id}
+                src.insert_any(ts, ts, line.encode("ascii"), level=0, **ids)
+            registry.central.log_pool.batch_append(src)
+
+    @classmethod
+    def _tick(cls, plotter, rows=3):
+        if rows:
+            cls._push(plotter, rows)
+        _fill(plotter)
+        plotter._last_update_ns = 0  # past the frame-rate gate, without force
+        plotter.apply_updates()
+
+    @staticmethod
+    def _rendered(s):
+        """The arrays the last redraw rendered."""
+        x, y = s.curve.getData()
+        assert np.shares_memory(x, s.main_x[s.buf_idx])
+        return x, y
+
+    @staticmethod
+    def _finished_paths(plotter):
+        """The path object of each series' finished part (None when drawn whole)."""
+        return [None if s.curve._live is None else s.curve._live[2] for s in plotter.series_list]
+
+    @staticmethod
+    def _paint_regions(plotter):
+        from qtpy.QtCore import QEvent, QObject
+
+        regions = []
+
+        class Counter(QObject):
+            def eventFilter(self, obj, event):
+                if event.type() == QEvent.Type.Paint:
+                    regions.append(event.region().boundingRect())
+                return False
+
+        counter = Counter(plotter)
+        plotter.graph_view.viewport().installEventFilter(counter)
+        return regions
+
+    def test_a_step_follow_keeps_a_finished_part_of_each_curve(self, step):
+        self._tick(step)
+        for s in step.series_list:
+            k = s.curve.live_points()
+            x, y = self._rendered(s)
+            assert 2 <= k <= len(x) - 2
+            # The cut sits 1-2 % of the view behind the newest point
+            assert x[-1] - x[k - 1] <= 2 * plotter_module.LIVE_TAIL_SHARE * step.view_duration * 1.05
+
+    def test_the_joined_path_paints_the_same_pixels_as_one_built_whole(self, step):
+        self._tick(step)
+        assert all(s.curve.live_points() for s in step.series_list)
+        joined = step.graph_view.grab().toImage()
+
+        for s in step.series_list:
+            s.curve.setData(*s.curve.getData())
+            assert not s.curve.live_points()
+        whole = step.graph_view.grab().toImage()
+
+        assert joined == whole
+        for s in step.series_list:
+            s.curve.hide()
+        assert step.graph_view.grab().toImage() != whole  # the comparison covers the curves
+
+    def test_rows_after_the_cut_repaint_only_the_tail(self, qtbot, step):
+        self._tick(step)
+        qtbot.wait(50)
+        paths = self._finished_paths(step)
+        regions = self._paint_regions(step)
+        self._tick(step, rows=1)
+        qtbot.waitUntil(lambda: bool(regions), timeout=2000)
+        qtbot.wait(50)
+
+        assert self._finished_paths(step) == paths
+        viewport = step.graph_view.viewport().rect()
+        painted = sum(r.width() * r.height() for r in regions)
+        assert painted < 0.15 * viewport.width() * viewport.height(), regions
+
+    def test_partial_repaints_leave_the_same_pixels_as_a_full_one(self, qtbot, step):
+        """What the window shows after many tail-only repaints (the backing store) is what a
+        whole repaint draws: no stale pixels around the tail."""
+        from qtpy.QtWidgets import QApplication
+
+        for _ in range(12):
+            self._tick(step, rows=2)
+            qtbot.wait(20)
+        assert all(s.curve.live_points() for s in step.series_list)
+        view = step.graph_view
+        shown = QApplication.primaryScreen().grabWindow(step.window().winId()).toImage()
+        origin = view.mapTo(step.window(), view.rect().topLeft())
+        shown = shown.copy(origin.x(), origin.y(), view.width(), view.height())
+        full = view.grab().toImage().convertToFormat(shown.format())
+        assert shown == full
+
+    def test_rows_within_the_cut_grid_keep_the_finished_part(self, step):
+        self._tick(step)
+        s = step.series_list[0]
+        # Just past a move of the cut: the next ones are a grid step (60 rows) away
+        cut = s.curve._live[0][1]
+        for _ in range(80):
+            self._tick(step, rows=1)
+            if s.curve._live[0][1] != cut:
+                break
+        cut = s.curve._live[0][1]
+        paths = self._finished_paths(step)
+        newest = []
+        for _ in range(5):
+            self._tick(step, rows=1)
+            assert s.curve._live[0][1] == cut
+            assert self._finished_paths(step) == paths
+            newest.append(float(s.curve.getData()[0][-1]))
+        assert newest == sorted(set(newest))  # each new row drawn
+
+    def test_the_finished_part_moves_with_the_cut_grid(self, step):
+        self._tick(step)
+        s = step.series_list[0]
+        cut, k = s.curve._live[0][1], s.curve.live_points()
+        paths = self._finished_paths(step)
+        grid_rows = int(step.view_duration * 0.02 * 1e9 / self.SPACING_NS)
+        self._tick(step, rows=grid_rows)
+        assert s.curve._live[0][1] > cut and s.curve.live_points() > k
+        assert all(a is not b for a, b in zip(self._finished_paths(step), paths))
+
+    def test_a_step_draws_the_finished_part_again(self, step):
+        self._tick(step)
+        # The view ends just before now (less the data latency): the next redraw steps
+        anchor_s = (step.gui_context.registry.now_ns() - step.data_update_interval_ns) / 1e9
+        step.series_list[0].plot_item.setXRange(anchor_s - 60.05, anchor_s - 0.05, padding=0)
+        paths = self._finished_paths(step)
+        first_view = step._current_view_range_s()
+        self._tick(step)
+        assert step._current_view_range_s() != first_view
+        assert all(a is not b for a, b in zip(self._finished_paths(step), paths))
+
+    def test_a_new_window_length_draws_the_finished_part_again(self, step):
+        self._tick(step)
+        paths = self._finished_paths(step)
+        step.duration_combo.setCurrentText("30s")
+        self._tick(step)
+        assert all(a is not b for a, b in zip(self._finished_paths(step), paths))
+        assert all(s.curve._live[0][0][1] - s.curve._live[0][0][0] < 31 for s in step.series_list)
+
+    def test_an_earlier_point_that_changed_draws_the_finished_part_again(self, step):
+        """Whatever changes a point before the cut (here: values rewritten in the pyramid) shows as
+        a render that starts differently."""
+        self._tick(step)
+        s = step.series_list[0]
+        paths = self._finished_paths(step)
+        history = step.histories[step.module]
+        assert s._drawn_kind == plotter_module.SOURCE_PYRAMID
+        with history.lock:
+            pyramid = history.pyramid
+            for values in (pyramid.mn, pyramid.mx, pyramid.first, pyramid.last):
+                values[:, s.index] += 1000.0
+            history.version += 1
+        self._tick(step, rows=0)
+        assert self._finished_paths(step)[0] is not paths[0]
+        assert s.curve.getData()[1].min() > 900.0
+
+    def test_a_backfill_into_the_view_draws_the_finished_part_again(self, step):
+        self._tick(step)
+        paths = self._finished_paths(step)
+        history = step.histories[step.module]
+        with history.lock:
+            history.history_version += 1  # older rows were loaded
+        self._tick(step)
+        assert all(a is not b for a, b in zip(self._finished_paths(step), paths))
+
+    def test_a_discrete_series_draws_its_finished_part_again(self, step):
+        self._tick(step)
+        s = step.series_list[0]
+        paths = self._finished_paths(step)
+        step.toggle_discrete(s, True)
+        self._tick(step)
+        assert self._finished_paths(step)[0] is not paths[0]
+        assert s.curve._live[0][0][4] is True
+
+    def test_clear_draws_the_curves_whole_until_rows_after_it_fill_a_cut(self, step):
+        self._tick(step)
+        step.clear()
+        assert not any(s.curve.live_points() for s in step.series_list)
+        self._tick(step, rows=400)
+        assert all(s.curve.live_points() for s in step.series_list)
+        floor_s = step._clear_floor_ns[step.module] / 1e9
+        assert step.series_list[0].curve.getData()[0][0] >= floor_s - 1.0
+
+    def test_a_new_session_draws_the_curves_whole(self, step, registry):
+        self._tick(step)
+        registry.rotate_session()
+        step.apply_updates(force=True)
+        assert not any(s.curve.live_points() for s in step.series_list)
+
+    def test_a_scroll_draws_the_curves_whole(self, step):
+        self._tick(step)
+        assert all(s.curve.live_points() for s in step.series_list)
+        step.set_follow_mode("scroll")
+        self._tick(step)
+        for s in step.series_list:
+            assert not s.curve.live_points()
+            assert len(s.curve.getData()[0]) > 100
+        step.set_follow_mode("step")
+        self._tick(step)
+        assert all(s.curve.live_points() for s in step.series_list)
+
+    def test_replay_draws_the_curves_whole(self, step, registry):
+        self._tick(step)
+        clock = registry.playback_clock
+        clock.tick(registry.now_ns())
+        clock.enter_replay(step._newest_ns - 3_000_000_000)
+        step.apply_updates(force=True)
+        for s in step.series_list:
+            assert not s.curve.live_points()
+            assert len(s.curve.getData()[0]) > 0
+
+    def test_not_following_draws_the_curves_whole(self, step):
+        self._tick(step)
+        step.set_autoscroll(False)
+        newest_s = step._newest_ns / 1e9
+        step.series_list[0].plot_item.setXRange(newest_s - 5.0, newest_s + 1.0, padding=0)
+        step._on_main_plot_range_changed()
+        assert not any(s.curve.live_points() for s in step.series_list)
+
+    def test_one_legend_entry_per_series(self, step):
+        self._tick(step)
+        legend = step.series_list[0].plot_item.legend
+        assert legend is not None
+        assert [label.text for _, label in legend.items] == [s.name for s in step.series_list]
+
+    def test_hiding_a_series_hides_its_curve(self, step):
+        self._tick(step)
+        s = step.series_list[0]
+        step.toggle_series(s, False)
+        assert not s.curve.isVisible()
+        step.toggle_series(s, True)
+        assert s.curve.isVisible()
+        self._tick(step)
+        assert s.curve.live_points()
+
+    def test_split_plots_keep_a_finished_part_in_each_plot(self, step):
+        step.set_split_mode(True)
+        self._tick(step)
+        assert len({s.plot_item for s in step.series_list}) == 2
+        assert all(s.curve.live_points() for s in step.series_list)
+        # Back to one plot: the rebuilt curves start whole and keep a finished part again
+        step.set_split_mode(False)
+        self._tick(step)
+        assert all(s.curve.live_points() for s in step.series_list)

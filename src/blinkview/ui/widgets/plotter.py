@@ -38,6 +38,7 @@ if TYPE_CHECKING:
     import pyqtgraph as pg
 
     from blinkview.core.warmup import NumbaWarmupHelper
+    from blinkview.ui.widgets.plot_items import LiveCurveItem
 
 from qtpy.QtCore import Qt, QTimer, Signal
 from qtpy.QtGui import QAction, QActionGroup, QColor
@@ -110,6 +111,17 @@ def follow_step_s(duration_s: float, interval_s: float) -> float:
 
 
 FOLLOW_LABELS = {PLOT_FOLLOW_SCROLL: "Scroll", PLOT_FOLLOW_STEP: "Step"}
+
+# Between a step follow's steps the view holds still and only the newest rows change: each curve
+# keeps its finished part, set again only when it has to change, and repaints only the rect of
+# its tail, the newest points (plot_items.LiveCurveItem). A whole-curve repaint was most of a
+# Step 15 Hz tick on a 4K plot (wiki:reports/plot-scroll-profile). The cut moves on a grid of
+# this share of the view, 1-2 grid steps behind the newest point: the tail holds 1-2 % of the
+# curve, and the finished part is set again about every 9 redraws of a 60 s view at 15 Hz.
+LIVE_TAIL_SHARE = 0.01
+# At least this many render bins per grid step on a narrow plot: the bins behind the cut are then
+# closed (newer rows exist), so their points no longer change
+LIVE_TAIL_MIN_BINS = 8
 
 # Room, as a share of its span, the overview's x range leaves right of the newest data when it
 # refits: with a 10 min buffer it refits every ~6 s instead of every redraw (_fit_overview_x).
@@ -191,7 +203,7 @@ class SeriesContainer:
     color: str
     visible: bool = True
     is_discrete: bool = False
-    curve: Optional["pg.PlotDataItem"] = None
+    curve: Optional["LiveCurveItem"] = None
     overview_curve: Optional["pg.PlotDataItem"] = None
     plot_item: Optional["pg.PlotItem"] = None
     last_seq: dtypes.SEQ_TYPE = SEQ_NONE
@@ -1382,6 +1394,9 @@ class TelemetryPlotter(QWidget):
             self.node.delete()
 
     def set_split_mode(self, split: bool):
+        # Imports pyqtgraph, as the plot's construction does
+        from blinkview.ui.widgets.plot_items import LiveCurveItem
+
         pg = self._pg
         self.is_split = split
         self._schedule_view_save()
@@ -1508,7 +1523,7 @@ class TelemetryPlotter(QWidget):
 
             # Create/Update Main Curves
             # s.curve = s.plot_item.plot(pen=s.color, name=s.name, clipToView=True, skipFiniteCheck=True, antialias=False)
-            s.curve = pg.PlotCurveItem(pen=s.color, name=title_text, clipToView=True, skipFiniteCheck=True)
+            s.curve = LiveCurveItem(pen=s.color, name=title_text, clipToView=True, skipFiniteCheck=True)
             s.curve.setZValue(len(self.series_list) - i)
             s.plot_item.addItem(s.curve)
             s.curve.setVisible(s.visible)
@@ -1608,6 +1623,10 @@ class TelemetryPlotter(QWidget):
 
         if self.is_auto_scroll and not in_replay:
             t_max += (self.data_update_interval_ns / 1_000_000_000.0) * 1.2
+
+        # Only a still view whose newest rows arrive keeps its finished part: a scroll moves
+        # (and repaints) every curve on every redraw, and REPLAY redraws a view the playhead moved
+        live_tail = self.is_auto_scroll and not in_replay and self.follow_mode == PLOT_FOLLOW_STEP
 
         num_bins = self._get_target_resolution(plot_item_primary)
         t_min_ns = int(round(t_min * 1e9))
@@ -1710,7 +1729,14 @@ class TelemetryPlotter(QWidget):
                                     if s.is_discrete
                                     else PLOT_INTERPOLATION_MODE_LINEAR,
                                 )
-                        s.curve.setData(out_x[:n], out_y[:n])
+                        # The render differs for a new view, source, discrete flag, backfill or
+                        # Clear: a finished part drawn for another key is drawn again
+                        tail_key = (
+                            (t_min, t_max, num_bins, kind, s.is_discrete, drawn_history_version, floor_ns)
+                            if live_tail
+                            else None
+                        )
+                        self._draw_curve(s, out_x[:n], out_y[:n], tail_key)
 
                         s._last_t_min, s._last_t_max, s._last_bins = t_min, t_max, num_bins
                         s._last_drawn_newest = newest_ns / 1e9
@@ -1761,6 +1787,31 @@ class TelemetryPlotter(QWidget):
 
         finally:
             self.graph_view.blockSignals(False)
+
+    def _draw_curve(self, s: SeriesContainer, x: np.ndarray, y: np.ndarray, tail_key: Optional[tuple]):
+        """Sets series `s`'s main curve to x, y. With `tail_key` (a LIVE step follow, see
+        LIVE_TAIL_SHARE) its points before a cut are its finished part, kept while the render
+        starts with the same points, and only the tail after them is repainted. Without, or
+        with too few points to cut, the whole curve is.
+
+        The cut lies on a time grid 1-2 steps behind the newest point. The renders' bins lie on
+        fixed time grids (the pyramid's power-of-two bins, the ring's stable bin edges), so a bin
+        with newer rows after it keeps its points, and the left edge's neighbour holds while the
+        view does; only the open last bin, the right edge's neighbour and a discrete series' end
+        cap move. What can still change an earlier point (rows arriving out of time order, the
+        raw ring dropping rows under the left edge, a pyramid level's ring moving past it) shows
+        as a render that starts differently, which the curve compares (~20 us a series)."""
+        n = len(x)
+        if tail_key is not None and n >= 4:
+            t_min, t_max, num_bins = tail_key[0], tail_key[1], tail_key[2]
+            grid = (t_max - t_min) * max(LIVE_TAIL_SHARE, LIVE_TAIL_MIN_BINS / max(num_bins, 1))
+            cut_s = (math.floor(float(x[-1]) / grid) - 1) * grid
+            # The finished part ends at the first point at or past the cut
+            end = int(np.searchsorted(x, cut_s))
+            if 1 <= end <= n - 3:
+                s.curve.set_live_data(x, y, end + 1, (tail_key, cut_s), t_max)
+                return
+        s.curve.setData(x, y)
 
     def _shade_no_data(
         self,
