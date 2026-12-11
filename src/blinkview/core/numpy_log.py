@@ -23,6 +23,7 @@ from blinkview.core.warmup_registry import register_warmup
 from blinkview.ops.segments import nb_copy_batch_to_segment
 from blinkview.ops.telemetry import (
     nb_count_module_occurrences_backwards,
+    nb_extract_telemetry_segment_before,
     nb_extract_telemetry_segment_to_end,
     nb_extract_telemetry_segment_window_backward,
     nb_extract_telemetry_segment_window_forward,
@@ -577,6 +578,23 @@ class CircularLogPool:
                     first_ts = int(ts[0])
                 return first_ts
 
+    def seq_before_ts(self, ts_ns: int) -> int:
+        """Sequence number of the newest row older than ts_ns, SEQ_NONE when no held row is.
+        Bounds a sequence-ranged fetch (fetch_telemetry_before) to a time range: the rows of
+        [a, b] are those with seq_before_ts(a) < seq <= seq_before_ts(b + 1). Rows are stored in
+        time order (the reorder stage runs before the pool), so a binary search on one segment's
+        timestamps finds it; a row that arrived later than the reorder delay may fall outside."""
+        ts_ns = int(ts_ns)
+        with self.get_reversed_snapshot() as segments:
+            for segment in segments:
+                size = segment.size
+                if size == 0 or segment.start_ts >= ts_ns:
+                    continue
+                bundle = segment.bundle
+                index = int(np.searchsorted(bundle.timestamps[:size], ts_ns, side="left"))
+                return int(bundle.sequences[index - 1])
+        return int(SEQ_NONE)
+
     def set_persist_cold_storage(self, persist: bool) -> None:
         """Switches whether cold storage survives release_all()/process exit. Adjustable live,
         unlike the cold tier's enabled/dir - only consulted at teardown (release_all() and the
@@ -930,7 +948,7 @@ class CircularLogPool:
 def allocate_telemetry_workspace(num_channels: int) -> np.ndarray:
     """
     Allocates a persistent scratchpad for the telemetry extractor.
-    This should be stored in the ModuleBuffer to avoid mid-loop allocations.
+    This should be stored in the ModuleHistory to avoid mid-loop allocations.
     """
     return np.empty(num_channels, dtype=dtypes.PLOT_VAL_TYPE)
 
@@ -1033,6 +1051,85 @@ def fetch_telemetry_arrays(
 
 
 @contextmanager
+def fetch_telemetry_before(
+    array_pool: "NumpyArrayPool",
+    log_pool: "CircularLogPool",
+    target_module_int: int,
+    start_seq: int,
+    end_seq: int,
+    num_channels: int,
+    temp_floats: np.ndarray,
+    max_rows: int,
+    scan_budget: int,
+    effective_mask: np.ndarray,
+):
+    """The newest `max_rows` telemetry rows of a module with start_seq < seq <= end_seq
+    (start_seq SEQ_NONE: down to the oldest row held), examining at most `scan_budget` rows of
+    the pool. Yields (batch, next_end_seq), the batch oldest first: the rows up to next_end_seq
+    were not examined, so a later call with end_seq=next_end_seq goes on where this one stopped;
+    next_end_seq <= start_seq once nothing in the range is left.
+
+    The history store's fetch (core/telemetry_history.py): its live fetch (end_seq = the pool's
+    latest sequence), which learns from next_end_seq exactly which rows a pass that fell behind
+    skipped, and the backfill that walks a module's history backwards in bounded chunks. Sequence
+    bounds rather than fetch_telemetry_window's time windows: rows with equal or out-of-order
+    timestamps at a chunk edge are neither lost nor folded twice, and the edge between the live
+    fetch and the backfill is exact."""
+    start = dtypes.SEQ_TYPE(start_seq)
+    next_end = dtypes.SEQ_TYPE(end_seq)
+    budget = int(scan_budget)
+
+    with ExitStack() as stack:
+        segments = stack.enter_context(log_pool.get_reversed_snapshot())
+        times_handle = stack.enter_context(array_pool.get(max_rows, dtype=dtypes.PLOT_TS_TYPE))
+        times_int64_handle = stack.enter_context(array_pool.get(max_rows, dtype=np.int64))
+        values_handle = stack.enter_context(array_pool.get(max_rows * num_channels, dtype=dtypes.PLOT_VAL_TYPE))
+        out_times = times_handle.array[:max_rows]
+        out_times_int64 = times_int64_handle.array[:max_rows]
+        out_values = values_handle.array[: max_rows * num_channels].reshape((max_rows, num_channels))
+
+        write_idx = max_rows
+        scanned_total = 0
+        if next_end > start:
+            for segment in segments:
+                if segment.size == 0 or segment.first_sequence_id > next_end:
+                    continue
+                if start != SEQ_NONE and segment.last_sequence_id <= start:
+                    next_end = start
+                    break
+                write_idx, next_end, scanned = nb_extract_telemetry_segment_before(
+                    segment.bundle,
+                    target_module_int,
+                    start,
+                    next_end,
+                    num_channels,
+                    out_times,
+                    out_times_int64,
+                    out_values,
+                    temp_floats,
+                    write_idx,
+                    effective_mask,
+                    budget - scanned_total,
+                )
+                scanned_total += scanned
+                if next_end <= start or write_idx <= 0 or scanned_total >= budget:
+                    break
+            else:
+                # Every segment was examined: no row older than these is held
+                next_end = start
+
+        yield (
+            TelemetryBatch(
+                times=out_times[write_idx:],
+                times_int64=out_times_int64[write_idx:],
+                values=out_values[write_idx:],
+                watermark=SEQ_NONE,
+            ),
+            int(next_end),
+        )
+
+
+@contextmanager
 def fetch_telemetry_window(
     array_pool: "NumpyArrayPool",
     log_pool: "CircularLogPool",
@@ -1049,13 +1146,13 @@ def fetch_telemetry_window(
 ):
     """Playback-scrub counterpart to fetch_telemetry_arrays: extracts a bounded time window of
     telemetry samples for one module around anchor_ts_ns, independent of any forward-fetch
-    sequence watermark. Used to populate a ReplayWindowBuffer (core/buffers.py) while following
-    registry.playback_clock, rather than a ModuleBuffer ring's forward-only accumulation.
+    sequence watermark. The history store's worker fills a plot's TelemetryWindow
+    (core/telemetry_history.py) with it: a view, LIVE or REPLAY, finer than the module's ring and
+    pyramid can draw.
 
     before_span_ns/after_span_ns bound the ts range considered on each side of the anchor;
-    before_cap/after_cap additionally cap the sample count per side - kept small while actively
-    following (see TelemetryPlotter.apply_updates), upgraded to a larger cap once the user pans
-    away from following, mirroring log_viewer.py's FOLLOW-window-vs-HISTORY-window split.
+    before_cap/after_cap additionally cap the sample count per side (the rows nearest the anchor
+    are kept).
 
     plus_one - if True, also fetches the single nearest sample immediately outside each edge of
     the [anchor - before_span_ns, anchor + after_span_ns] window (unbounded on the far side, so
@@ -1075,8 +1172,7 @@ def fetch_telemetry_window(
 
     The returned TelemetryBatch's `watermark` field is meaningless here (no forward-fetch
     watermark concept applies to an arbitrary-time-anchored window) and is always SEQ_NONE -
-    ReplayWindowBuffer.update() does not read it, unlike ModuleBuffer.update()'s use of
-    fetch_telemetry_arrays' watermark.
+    TelemetryWindow does not read it.
     """
     if effective_mask is None:
         effective_mask = np.zeros(target_module_int + 1, dtype=dtypes.LEVEL_TYPE)

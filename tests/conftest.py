@@ -9,6 +9,10 @@ import os
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 os.environ.setdefault("QT_API", "pyside6")
 
+# Sets NUMBA_CACHE_DIR, which numba reads once on import: before anything below imports it
+import tests.shared_numba_cache  # noqa: E402, F401
+
+# isort: split
 import pytest  # noqa: E402
 
 from blinkview.core.array_pool import NumpyArrayPool  # noqa: E402

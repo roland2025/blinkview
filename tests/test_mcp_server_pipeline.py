@@ -1159,6 +1159,7 @@ def test_a_plot_view_is_written_by_patch_and_opened(registry, run_dir, gui):
         ({"op": "add", "path": "/series/0/visible", "value": "yes"}, "series/0/visible: expected boolean"),
         ({"op": "replace", "path": "/view_duration", "value": "5 minutes"}, "a time like '60s'"),
         ({"op": "add", "path": "/update_freq", "value": "0 Hz"}, "a rate like '30 Hz'"),
+        ({"op": "add", "path": "/follow", "value": "jump"}, "follow: expected one of scroll, step"),
         ({"op": "add", "path": "/is_split", "value": 1}, "is_split: expected boolean"),
     ]:
         with pytest.raises(AgentApiError, match=message):

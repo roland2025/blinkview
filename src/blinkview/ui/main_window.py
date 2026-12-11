@@ -41,7 +41,7 @@ from blinkview.ui.utils.in_development import set_as_in_development
 from blinkview.ui.utils.ui_state_handler import UIStateHandler
 from blinkview.ui.utils.update_checker import check_for_updates_silently
 from blinkview.ui.utils.view_presets import ViewPresetStore, current_screen_fingerprint, screens_match
-from blinkview.ui.utils.window_manager import WindowManager
+from blinkview.ui.utils.window_manager import WindowManager, bring_to_front_all
 from blinkview.ui.utils.window_title import set_title_prefix, titled
 from blinkview.ui.widget_registry import build_widget_factory_map, import_registerable_widgets
 from blinkview.ui.widgets.config.style_config import StyleConfig
@@ -758,9 +758,9 @@ class BlinkMainWindow(QMainWindow):
         self._reveal_watchdog.stop()
 
         self.setWindowOpacity(1.0)
-        self.raise_()
-        self.activateWindow()
-        self.gui_context.gui_state.reveal_hidden_windows()
+        # This window last, so it is the one that ends up on top of the reveal
+        # (window_manager.bring_to_front_all re-maps them in order where it has to).
+        bring_to_front_all([*self.gui_context.gui_state.reveal_hidden_windows(), self])
         ToastManager.release(self)
         splash.finish()
 

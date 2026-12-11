@@ -36,6 +36,7 @@ if TYPE_CHECKING:
     from blinkview.core.pipeline_manager import PipelineManager
     from blinkview.core.playback_clock import PlaybackClock
     from blinkview.core.playback_ranges import PlaybackRangeStore
+    from blinkview.core.telemetry_history import TelemetryHistoryStore
     from blinkview.storage.file_logger import FileLogger
 
 
@@ -261,6 +262,8 @@ class Registry:
         self.reorder = None
         self.playback_clock: Optional["PlaybackClock"] = None
         self.playback_ranges: Optional["PlaybackRangeStore"] = None
+        # Plot history shared by every plot (core/telemetry_history.py); made with central.
+        self.telemetry_history: Optional["TelemetryHistoryStore"] = None
 
         # Mirrors _dump_temp_logs's reasoning, extended past the pre-init PrintLogger queue: every
         # SystemLogger call made anywhere in this process (registry.logger.info/warn/..., routed
@@ -645,6 +648,10 @@ class Registry:
         they directly know (one file just finished) via their own `on_progress(label)`
         callbacks - this method is what turns those into a single running count across both."""
         if self._is_running:
+            # Before the pool is released below: the worker reads it
+            if self.telemetry_history is not None:
+                self.telemetry_history.stop()
+
             if self.stall_watchdog is not None:
                 self.stall_watchdog.stop()
                 self.stall_watchdog = None
@@ -810,6 +817,18 @@ class Registry:
 
                     self.playback_clock = PlaybackClock(self.central.log_pool)
                     self.playback_ranges = PlaybackRangeStore(on_change=self._save_playback_ranges)
+
+                    from blinkview.core.telemetry_history import DEFAULT_MAX_POINTS, TelemetryHistoryStore
+
+                    self.telemetry_history = TelemetryHistoryStore(
+                        self.central.log_pool,
+                        system_ctx.array_pool,
+                        max_points=system_ctx.settings.get("plot.max_points", DEFAULT_MAX_POINTS),
+                        generation_fn=lambda: self.session_generation,
+                        logger=self.logger,
+                        # The plots' redraw clock: fetches land just before their redraws
+                        now_fn=self.now_ns,
+                    )
             except Exception as e:
                 # print(f"[Registry] Error configuring central storage: {e}")
                 self.logger.exception("Error configuring central storage", exc=e)
@@ -972,6 +991,9 @@ class Registry:
 
         tasks.run_periodic(1.0 / 60, self.module_value_tracker.update_and_print)
         tasks.run_periodic(0.1, self._tick_replay_snapshot)
+
+        if self.telemetry_history is not None:
+            self.telemetry_history.start(tasks)
 
         if self.sources is not None and not self.replay_mode and self.stall_watchdog is None:
             from blinkview.core.source_stall_watchdog import SourceStallWatchdog

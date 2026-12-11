@@ -51,8 +51,6 @@ _INPUT_LINGER_S = 0.3
 # While another app is in front, the NVIDIA driver presents a GL window at ~30 fps and busy-waits
 # in the next frame's first GL call: asking for 60 Hz burnt a whole core. 25 Hz stays under it.
 _BACKGROUND_MAX_HZ = 25
-# Browsing a REPLAY session refetches the visible window; a drag would otherwise fetch every frame.
-_REPLAY_REFETCH_INTERVAL_S = 0.1
 _OVERVIEW_MAX_HEIGHT = 150
 _OVERVIEW_MIN_HEIGHT = 60
 _PLAYHEAD_RGBA = (0.0, 220 / 255, 220 / 255, 1.0)  # pyqtgraph playhead's (0, 220, 220)
@@ -283,8 +281,6 @@ class ImPlotCanvas(QWidget):
         self._hovered = False  # a main plot was hovered last frame
         self._last_input_s = 0.0
         self._last_paint_s = 0.0
-        self._replay_fetched_range: Optional[tuple[float, float]] = None
-        self._last_replay_fetch_s = 0.0
         self._specs: dict = {}
         self._background = (0.13, 0.13, 0.14, 1.0)
         # What the last frame drew: frames so far, and points per series (by id).
@@ -347,7 +343,6 @@ class ImPlotCanvas(QWidget):
         """Taken into use again after being kept hidden: the view starts over like a new canvas's."""
         self._x_range = None
         self._x_pending = None
-        self._replay_fetched_range = None
         self._last_paint_s = 0.0
         self.reset_layout()
 
@@ -586,15 +581,6 @@ class ImPlotCanvas(QWidget):
             # toggle_series refetches and redraws: not from inside a frame.
             QTimer.singleShot(0, lambda: [plotter.toggle_series(s, not s.visible) for s in toggles])
 
-        if in_replay and not plotter.follow_playback and self._x_range is not None:
-            if (
-                self._x_range != self._replay_fetched_range
-                and now - self._last_replay_fetch_s >= _REPLAY_REFETCH_INTERVAL_S
-            ):
-                self._replay_fetched_range = self._x_range
-                self._last_replay_fetch_s = now
-                QTimer.singleShot(0, lambda r=self._x_range: self._refetch_replay(r))
-
     def _detach(self, in_replay: bool):
         plotter = self.plotter
         if in_replay:
@@ -603,14 +589,6 @@ class ImPlotCanvas(QWidget):
         else:
             plotter.set_autoscroll(False)
         self._x_pending = None
-
-    def _refetch_replay(self, view_range: tuple[float, float]):
-        plotter = self.plotter
-        clock = plotter._clock()
-        if clock is None or clock.mode is not PlaybackMode.REPLAY or plotter._canvas is not self:
-            return
-        plotter._refetch_replay_window(*view_range)
-        self.mark_dirty()
 
     @staticmethod
     def _navigating(imgui) -> bool:
@@ -645,7 +623,10 @@ class ImPlotCanvas(QWidget):
         if buf is None or buf.size == 0:
             return 0, 0.0, 0.0
         mode = PLOT_INTERPOLATION_MODE_DISCRETE if series.is_discrete else PLOT_INTERPOLATION_MODE_LINEAR
-        return nb_slice_and_downsample(buf.bundle(), series.index, series.main_x[0], series.main_y[0], lo, hi, bins, mode)
+        with buf.lock:  # the store's worker writes the ring under it
+            return nb_slice_and_downsample(
+                buf.bundle(), series.index, series.main_x[0], series.main_y[0], lo, hi, bins, mode
+            )
 
     def _setup_axes(self, key, forced):
         from imgui_bundle import imgui, implot
@@ -737,18 +718,20 @@ class ImPlotCanvas(QWidget):
             if buf is None or buf.size == 0:
                 continue
             mode = PLOT_INTERPOLATION_MODE_DISCRETE if series.is_discrete else PLOT_INTERPOLATION_MODE_LINEAR
-            n, s_min, s_max = nb_downsample_inplace(
-                buf.x_data,
-                buf.x_data_int64,
-                buf.y_data,
-                series.index,
-                buf.bundle().data_start,
-                buf.size,
-                series.ov_x[0],
-                series.ov_y[0],
-                bins,
-                mode,
-            )
+            with buf.lock:
+                bundle = buf.bundle()
+                n, s_min, s_max = nb_downsample_inplace(
+                    bundle.x_data,
+                    bundle.x_data_int64,
+                    bundle.y_data,
+                    series.index,
+                    bundle.data_start,
+                    bundle.data_size,
+                    series.ov_x[0],
+                    series.ov_y[0],
+                    bins,
+                    mode,
+                )
             self._overview_counts[id(series)] = n
             if n > 0:
                 have_data = True

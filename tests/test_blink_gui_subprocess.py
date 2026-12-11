@@ -38,6 +38,8 @@ from pathlib import Path
 
 import pytest
 
+from tests.shared_numba_cache import child_env_numba_cache
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
 STARTUP_MARKER = "[Registry] Starting central storage..."
@@ -74,9 +76,7 @@ def test_blink_gui_subprocess_starts_and_reaches_registry_start(tmp_path):
     env["PYTHONUNBUFFERED"] = "1"
     # The startup marker is one of BlinkView's own trace lines, which are only printed in dev mode.
     env["BLINKVIEW_DEV"] = "1"
-    # Let the child resolve its own Numba cache from update.path (this repo's warm cache) - an
-    # inherited NUMBA_CACHE_DIR may point at another test's tmp dir and force a cold compile.
-    env.pop("NUMBA_CACHE_DIR", None)
+    child_env_numba_cache(env)
 
     proc = subprocess.Popen(
         [

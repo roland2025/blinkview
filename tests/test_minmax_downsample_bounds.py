@@ -28,7 +28,7 @@ def run(count, num_bins, timestamps=None):
     backing_x = np.full(OUT_LEN + 4 * num_bins + 64, SENTINEL)
     backing_y = np.full(OUT_LEN + 4 * num_bins + 64, SENTINEL)
     n, y_min, y_max = nb_minmax_downsample_inplace(
-        x_plot, x_ts, y, 0, 0, count, backing_x[:OUT_LEN], backing_y[:OUT_LEN], num_bins
+        x_plot, x_ts, y, 0, 0, count, backing_x[:OUT_LEN], backing_y[:OUT_LEN], num_bins, 0
     )
     return n, y_min, y_max, backing_x, backing_y, x_plot, y
 

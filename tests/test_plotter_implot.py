@@ -134,6 +134,13 @@ def _push_samples(registry, module, device, count=200, spacing_ns=20_000_000):
         registry.central.log_pool.batch_append(src)
 
 
+def _fill(plotter):
+    """The plot takes hold of its modules, then one pass of the history store's worker reads
+    them (the registry isn't started here, so its periodic worker doesn't run)."""
+    plotter._sync_histories()
+    plotter.gui_context.registry.telemetry_history.poll()
+
+
 def _state(registry, **extra):
     module = registry.id_registry.get_device("board").get_module("battery")
     return {"modules": [module.name_with_device()], "view_duration": "10s", "update_freq": "60 Hz", **extra}
@@ -352,15 +359,16 @@ class TestSwitching:
         module = device.get_module("battery")
         _push_samples(registry, module, device)
         plotter = make_plotter(_state(registry))
+        _fill(plotter)
         plotter.apply_updates(force=True)
         series_before = list(plotter.series_list)
-        buffer_before = plotter.buffers[module]
+        history_before = plotter.histories[module]
         assert series_before and series_before[0].curve is not None
 
         plotter.set_renderer(RENDERER_IMPLOT)
 
         assert plotter.series_list == series_before
-        assert plotter.buffers[module] is buffer_before
+        assert plotter.histories[module] is history_before
         # No pyqtgraph plot is left behind to be drawn or updated.
         assert all(s.curve is None and s.plot_item is None for s in plotter.series_list)
         assert plotter.region is None and plotter.overview_plot is None
@@ -388,6 +396,7 @@ class TestSwitching:
         module = device.get_module("battery")
         _push_samples(registry, module, device)
         plotter = make_plotter(_state(registry, renderer=RENDERER_IMPLOT))
+        _fill(plotter)
         plotter.apply_updates(force=True)
 
         plotter.set_split_mode(True)
@@ -477,6 +486,7 @@ class TestFrames:
         module = device.get_module("battery")
         _push_samples(registry, module, device)
         plotter = make_plotter(_state(registry, renderer=RENDERER_IMPLOT, show_overview=True))
+        _fill(plotter)
         plotter.apply_updates(force=True)  # discovers the module's channels
         return plotter
 

@@ -12,6 +12,8 @@ from blinkview import __version__
 from blinkview.core import numba_setup
 from blinkview.utils.install_info import UpdateSource
 
+NUMBA_DIR = numba_setup.numba_version_dir_name()
+
 
 class FakeSettings:
     def __init__(self, update_path):
@@ -43,9 +45,41 @@ def test_creates_versioned_cache_dir_and_sets_env_var(tmp_path, monkeypatch):
 
     result = numba_setup.export_numba_cache(settings, UpdateSource.GIT)
 
-    expected = tmp_path / ".numba_cache" / __version__
+    expected = tmp_path / ".numba_cache" / __version__ / NUMBA_DIR
     assert result == expected
     assert result.exists()
+
+
+def test_the_test_run_compiles_into_the_shared_cache():
+    """conftest sets NUMBA_CACHE_DIR before anything imports numba, which reads it only then. An
+    import moved above it would put the in-process tests' kernels back in __pycache__, apart from
+    the blink processes the end-to-end tests start (tests/shared_numba_cache.py)."""
+    import numba
+
+    from tests.shared_numba_cache import NUMBA_CACHE_DIR
+
+    assert os.path.normcase(numba.config.CACHE_DIR) == os.path.normcase(NUMBA_CACHE_DIR)
+
+
+def test_the_dir_is_named_after_the_installed_numba():
+    import importlib.metadata
+
+    numba_version = importlib.metadata.version("numba")
+
+    assert numba_setup.numba_version_dir_name() == f"numba-{numba_version}"
+
+
+def test_environments_with_different_numba_versions_get_separate_dirs(tmp_path, monkeypatch):
+    """An installed blink and the dev venv of one checkout: when they shared one folder, Numba
+    dropped the index the other version wrote, and each run recompiled every kernel."""
+    results = []
+    for numba_version in ("0.65.0", "0.68.1"):
+        monkeypatch.delenv("NUMBA_CACHE_DIR", raising=False)
+        monkeypatch.setattr("importlib.metadata.version", lambda name, v=numba_version: v)
+        results.append(numba_setup.export_numba_cache(FakeSettings(tmp_path), UpdateSource.GIT))
+
+    version_dir = tmp_path / ".numba_cache" / __version__
+    assert results == [version_dir / "numba-0.65.0", version_dir / "numba-0.68.1"]
 
 
 def test_sets_numba_cache_dir_environment_variable(tmp_path, monkeypatch):
@@ -77,7 +111,7 @@ class TestCacheRoot:
         monkeypatch.delenv("NUMBA_CACHE_DIR", raising=False)
         result = numba_setup.export_numba_cache(FakeSettings(tmp_path), UpdateSource.GIT)
 
-        assert result == tmp_path / ".numba_cache" / __version__
+        assert result == tmp_path / ".numba_cache" / __version__ / NUMBA_DIR
 
     def test_package_install_uses_blink_home_not_the_launch_directory(self, tmp_path, monkeypatch):
         """No repo: before this the cache landed in Path('.') / .numba_cache - wherever blink was
@@ -90,16 +124,17 @@ class TestCacheRoot:
 
         result = numba_setup.export_numba_cache(FakeSettings(tmp_path / "ignored"), UpdateSource.PYPI)
 
-        assert result == home / "numba_cache" / __version__
+        assert result == home / "numba_cache" / __version__ / NUMBA_DIR
         assert os.environ["NUMBA_CACHE_DIR"] == str(result.resolve())
         assert not (tmp_path / "ignored").exists()
 
-    def test_last_used_marker_is_written(self, tmp_path, monkeypatch):
+    def test_last_used_marker_is_written_on_the_version_dir(self, tmp_path, monkeypatch):
+        """prune_old_caches() judges the BlinkView version folders, not the Numba ones in them."""
         from blinkview.utils.install_info import UpdateSource
 
         monkeypatch.delenv("NUMBA_CACHE_DIR", raising=False)
         result = numba_setup.export_numba_cache(FakeSettings(tmp_path), UpdateSource.GIT)
-        assert (result / numba_setup.LAST_USED_MARKER).is_file()
+        assert (result.parent / numba_setup.LAST_USED_MARKER).is_file()
 
 
 class TestPruneOldCaches:

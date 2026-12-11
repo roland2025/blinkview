@@ -9,11 +9,11 @@ import time
 
 import numpy as np
 
-from blinkview.utils.fnv1a_64 import fnv1a_64_python, nb_fnv1a_64_fast
+from blinkview.ops.strings import fnv1a_64_python, nb_fnv1a_64_fast
 
-# Note: nb_fnv1a_64_fast is decorated with @app_njit(fallback=fnv1a_64_mv), so if this
+# Note: nb_fnv1a_64_fast is decorated with @app_njit(fallback=fnv1a_64_python), so if this
 # script is run with BLINKVIEW_DISABLE_NUMBA=1, the "numba" column below will actually be
-# running fnv1a_64_mv too and both columns will show ~identical timing.
+# running fnv1a_64_python too and both columns will show ~identical timing.
 
 ITERATIONS = 100_000
 BUFFER_SIZES = [1, 8, 16, 32, 256]
@@ -30,7 +30,7 @@ def time_calls(func, buffer, iterations: int) -> float:
 
 
 def main():
-    print(f"{'size':>6} | {'numba ns/call':>14} | {'mv ns/call':>11} | {'speedup':>8}")
+    print(f"{'size':>6} | {'numba ns/call':>14} | {'python ns/call':>15} | {'speedup':>8}")
     print("-" * 50)
 
     for size in BUFFER_SIZES:
@@ -43,7 +43,7 @@ def main():
         mv_ns = time_calls(fnv1a_64_python, buffer, ITERATIONS)
         speedup = mv_ns / numba_ns
 
-        print(f"{size:>6} | {numba_ns:>14.1f} | {mv_ns:>11.1f} | {speedup:>7.1f}x")
+        print(f"{size:>6} | {numba_ns:>14.1f} | {mv_ns:>15.1f} | {speedup:>7.1f}x")
 
 
 if __name__ == "__main__":

@@ -4,9 +4,11 @@
 #
 # Copyright (c) 2026 Roland Uuesoo
 
+import numpy as np
 import pytest
 
 from blinkview.core.numpy_batch_manager import PooledLogBatch
+from blinkview.ui.widgets import plotter as plotter_module
 from blinkview.ui.widgets.plotter import SeriesContainer, TelemetryPlotter
 from tests.fakes.real_registry import make_real_gui_context, make_real_registry
 
@@ -30,6 +32,13 @@ def _push_samples(registry, module, device, count=20, spacing_ns=100_000_000):
         log_pool.batch_append(src)
 
 
+def _fill(plotter):
+    """The plot takes hold of its modules, then one pass of the history store's worker reads
+    them (the registry isn't started here, so its periodic worker doesn't run)."""
+    plotter._sync_histories()
+    plotter.gui_context.registry.telemetry_history.poll()
+
+
 @pytest.fixture
 def plotter(qapp, qtbot, registry):
     gui_context = make_real_gui_context(registry)
@@ -43,6 +52,7 @@ def plotter(qapp, qtbot, registry):
     w.resize(800, 600)
     w.module = module
     w.device = device
+    _fill(w)
     yield w
 
 
@@ -258,6 +268,196 @@ class TestOverviewXRange:
         assert fit((190.0, 200.0), (195.0, 200.0)) == pytest.approx((190.0, 200.1))
 
 
+class TestFollowStep:
+    """Follow: Step holds the view still and moves it a step ahead when the data (or the
+    playhead) reaches its right edge: most redraws then keep the time axis labels and the
+    transform (_follow_view_range)."""
+
+    @pytest.fixture
+    def shown(self, qtbot, plotter):
+        plotter.show()
+        qtbot.waitExposed(plotter)
+        plotter.apply_updates(force=True)
+        assert plotter._current_view_range_s() is not None
+        return plotter
+
+    def test_the_button_names_the_mode(self, plotter):
+        assert plotter.autoscroll_action.text() == "Follow: Step"
+        plotter.set_follow_mode("scroll")
+        assert plotter.autoscroll_action.text() == "Follow: Scroll"
+        plotter.set_autoscroll(False)
+        assert plotter.autoscroll_action.text() == "Follow: OFF"
+
+    def test_picking_a_mode_starts_following(self, plotter):
+        plotter.set_autoscroll(False)
+        plotter.set_follow_mode("step")
+        assert plotter.is_auto_scroll
+        assert plotter.autoscroll_action.isChecked()
+
+    def test_right_click_on_the_button_opens_the_mode_menu(self, plotter):
+        from qtpy.QtCore import Qt
+
+        button = plotter.toolbar.widgetForAction(plotter.autoscroll_action)
+        assert button.contextMenuPolicy() == Qt.ContextMenuPolicy.CustomContextMenu
+
+    def test_a_scrolling_view_moves_on_every_tick(self, qtbot, shown):
+        shown.set_follow_mode("scroll")
+        shown.apply_updates(force=True)
+        first = shown._current_view_range_s()
+        qtbot.wait(20)
+        shown.apply_updates(force=True)
+        assert shown._current_view_range_s() != first
+
+    @pytest.mark.parametrize("mode", ["scroll", "step"])
+    def test_rows_are_drawn_on_every_tick_at_the_plot_rate(self, shown, mode):
+        # A scroll used to draw rows at most every 250 ms, whatever rate the plot was set to
+        shown.set_follow_mode(mode)
+        shown._on_freq_changed("30 Hz")
+        shown.apply_updates(force=True)
+        draws = []
+        original = shown._update_plots
+        shown._update_plots = lambda *a, **k: (draws.append(1), original(*a, **k))
+        for _ in range(3):
+            shown._last_update_ns = 0  # past the tick gate, well within 250 ms of the last draw
+            shown.apply_updates()
+        assert len(draws) == 3
+
+    def test_a_step_view_holds_while_the_data_is_inside_it(self, qtbot, shown):
+        shown.set_follow_mode("step")
+        first = shown._current_view_range_s()
+        qtbot.wait(20)
+        shown.apply_updates(force=True)
+        assert shown._current_view_range_s() == first
+
+    @pytest.mark.parametrize(
+        "duration_s, step_s",
+        [
+            (600.0, 30.0),  # past 2 min: 5 % of the window, from 10 s up
+            (180.0, 10.0),
+            (120.0, 10.0),
+            (60.0, 10.0),
+            (45.0, 10.0),
+            (30.0, 5.0),
+            (20.0, 5.0),
+            (10.0, 2.0),
+            (5.0, 2.0),  # under 10 s: half the window, up to 2 s
+            (2.0, 1.0),
+        ],
+    )
+    def test_the_step_per_window_length(self, duration_s, step_s):
+        assert plotter_module.follow_step_s(duration_s, 1 / 60) == pytest.approx(step_s)
+
+    def test_the_step_never_shrinks_as_the_window_grows(self):
+        durations = [d / 10 for d in range(5, 6000)]
+        steps = [plotter_module.follow_step_s(d, 1 / 60) for d in durations]
+        assert all(a <= b for a, b in zip(steps, steps[1:]))
+
+    def test_the_step_is_at_least_one_redraw_and_at_most_half_the_window(self):
+        assert plotter_module.follow_step_s(10.0, 3.0) == pytest.approx(3.0)
+        assert plotter_module.follow_step_s(1.0, 1.0) == pytest.approx(0.5)
+
+    def test_a_step_view_moves_a_step_past_the_anchor(self, shown):
+        shown.set_follow_mode("step")
+        shown.view_duration = 10.0
+        shown.series_list[0].plot_item.setXRange(100.0, 110.0, padding=0)
+        shown._update_interval_ns = 1_000_000_000
+
+        assert shown._follow_view_range(105.0, centered=False) is None
+        assert shown._follow_view_range(110.2, centered=False) == pytest.approx((102.2, 112.2))
+
+    def _pan_left(self, plotter, by_s):
+        """What a drag does: the view moves, then the manual-range handler stops following."""
+        item = plotter.series_list[0].plot_item
+        lo, hi = item.viewRange()[0]
+        item.setXRange(lo - by_s, hi - by_s, padding=0)
+        plotter._on_main_plot_range_changed()
+        assert not plotter.is_auto_scroll
+        return lo - by_s, hi - by_s
+
+    def _assert_placed_a_step_ahead(self, plotter, panned):
+        view = plotter._current_view_range_s()
+        assert abs(view[0] - panned[0]) > 0.3
+        assert view[1] - view[0] == pytest.approx(plotter.view_duration)
+        # the anchor (now less the data latency) sits one step from the right edge
+        anchor_s = (plotter.gui_context.registry.now_ns() - plotter.data_update_interval_ns) / 1e9
+        step_s = plotter_module.follow_step_s(plotter.view_duration, plotter._update_interval_ns / 1e9)
+        assert view[1] - anchor_s == pytest.approx(step_s, abs=0.2)
+        assert plotter.region.getRegion() == pytest.approx(view, abs=1e-6)
+
+    def test_resuming_after_a_small_pan_places_the_view_afresh(self, shown):
+        """A view panned a little left still holds the newest data, so the step follow kept it
+        where the pan left it, with the overview's region there too."""
+        panned = self._pan_left(shown, 1.0)
+        shown._on_autoscroll_toggled(True)  # the Follow button
+        self._assert_placed_a_step_ahead(shown, panned)
+
+    def test_picking_step_from_the_menu_after_a_pan_places_the_view_afresh(self, shown):
+        panned = self._pan_left(shown, 1.0)
+        shown.set_follow_mode("step")  # already the mode: only following starts
+        self._assert_placed_a_step_ahead(shown, panned)
+
+    def test_switching_from_scroll_to_step_places_the_view_afresh(self, shown):
+        shown.set_follow_mode("scroll")
+        shown.apply_updates(force=True)
+        scrolled = shown._current_view_range_s()
+        shown.set_follow_mode("step")
+        self._assert_placed_a_step_ahead(shown, scrolled)
+
+    def test_a_step_moves_the_overview_region_with_the_view(self, shown):
+        shown.view_duration = 10.0
+        item = shown.series_list[0].plot_item
+        lo, _ = item.viewRange()[0]
+        item.setXRange(lo - 60.0, lo - 50.0, padding=0)  # a step view far behind the data, still following
+
+        shown._last_update_ns = 0
+        shown.apply_updates()
+
+        view = shown._current_view_range_s()
+        assert view[1] > shown.gui_context.registry.now_ns() / 1e9 - 1.0
+        assert shown.region.getRegion() == pytest.approx(view, abs=1e-6)
+
+    def test_going_back_past_the_left_edge_steps_back(self, shown):
+        shown.set_follow_mode("step")
+        shown.view_duration = 10.0
+        shown._update_interval_ns = 1_000_000_000 // 60
+        shown.series_list[0].plot_item.setXRange(100.0, 110.0, padding=0)
+
+        assert shown._follow_view_range(99.0, centered=False) == pytest.approx((97.0, 107.0))
+
+    def test_a_new_window_length_refits(self, shown):
+        shown.set_follow_mode("step")
+        shown.view_duration = 20.0
+        shown._update_interval_ns = 1_000_000_000 // 60
+        shown.series_list[0].plot_item.setXRange(100.0, 110.0, padding=0)
+
+        assert shown._follow_view_range(105.0, centered=False) == pytest.approx((90.0, 110.0))
+
+    def test_scroll_ends_at_or_centres_on_the_anchor(self, shown):
+        shown.set_follow_mode("scroll")
+        shown.view_duration = 10.0
+        assert shown._follow_view_range(105.0, centered=False) == pytest.approx((95.0, 105.0))
+        assert shown._follow_view_range(105.0, centered=True) == pytest.approx((100.0, 110.0))
+
+    def test_the_mode_is_saved_with_the_view(self, plotter):
+        assert plotter._setup_state()["follow"] == "step"
+        plotter.set_follow_mode("scroll")
+        assert plotter._setup_state()["follow"] == "scroll"
+
+        plotter._restore_setup({"follow": "scroll"})
+        assert plotter.follow_mode == "scroll"
+        plotter._restore_setup({"follow": "jump"})
+        assert plotter.follow_mode == "step"
+        plotter._restore_setup({"follow": "scroll"})
+        plotter._restore_setup({})
+        assert plotter.follow_mode == "step"
+
+    def test_a_step_view_shows_its_time_labels_at_any_rate(self, plotter):
+        plotter.set_follow_mode("step")
+        plotter._on_freq_changed("60 Hz")
+        plotter.apply_updates(force=True)
+        assert plotter.series_list[0].plot_item.getAxis("bottom").style["showValues"]
+
+
 class TestToggleSeries:
     def test_toggle_series_hides_curve_and_overview_curve(self, plotter):
         plotter.apply_updates(force=True)
@@ -311,11 +511,70 @@ class TestAutoscroll:
     def test_set_autoscroll_updates_flag_and_button(self, plotter):
         plotter.set_autoscroll(False)
         assert plotter.is_auto_scroll is False
-        assert plotter.autoscroll_action.text() == "Auto-Scroll: OFF"
+        assert plotter.autoscroll_action.text() == "Follow: OFF"
 
     def test_on_autoscroll_toggled_in_live_mode_delegates_to_set_autoscroll(self, plotter):
         plotter._on_autoscroll_toggled(False)
         assert plotter.is_auto_scroll is False
+
+
+class TestFollowOff:
+    """Not following, the view holds still. Rows that land in it are drawn on the tick after
+    the store's worker folded them in, at the plot's rate. Rows past its right edge, which
+    nobody sees, cause no redraw."""
+
+    @pytest.fixture
+    def still(self, qtbot, plotter, registry):
+        plotter.show()
+        qtbot.waitExposed(plotter)
+        plotter._on_freq_changed("60 Hz")
+        plotter.apply_updates(force=True)
+        plotter.set_autoscroll(False)
+        newest_s = plotter._get_latest_timestamp()
+        plotter.series_list[0].plot_item.setXRange(newest_s - 5.0, newest_s + 5.0, padding=0)
+        plotter.apply_updates(force=True)
+        return plotter, int(newest_s * 1_000_000_000)
+
+    @staticmethod
+    def _push_at(plotter, registry, ts_ns, value):
+        device = plotter.device
+        src = registry.system_ctx.array_pool.create(
+            PooledLogBatch, 1, 4096, has_levels=True, has_modules=True, has_devices=True
+        )
+        with src:
+            src.insert_any(ts_ns, ts_ns, f"{value}".encode("ascii"), level=0, module=plotter.module.id, device=device.id)
+            registry.central.log_pool.batch_append(src)
+
+    @staticmethod
+    def _tick(plotter):
+        _fill(plotter)
+        plotter._last_update_ns = 0  # past the frame-rate gate, without force
+        plotter.apply_updates()
+
+    @staticmethod
+    def _drawn_newest_y(plotter):
+        _, y = plotter.series_list[0].curve.getData()
+        return float(y[-1])
+
+    def test_rows_in_view_are_drawn_on_the_tick_they_arrive(self, still, registry):
+        plotter, newest_ns = still
+        for k in range(1, 4):
+            self._push_at(plotter, registry, newest_ns + k * 100_000_000, 100.0 + k)
+            self._tick(plotter)
+            assert self._drawn_newest_y(plotter) == 100.0 + k
+
+    def test_rows_past_the_view_are_not_redrawn(self, still, registry):
+        plotter, newest_ns = still
+        series = plotter.series_list[0]
+        self._push_at(plotter, registry, newest_ns + 6_000_000_000, 1.0)
+        self._tick(plotter)  # the newest drawn row now lies past the view
+        drawn = series._drawn_version
+
+        self._push_at(plotter, registry, newest_ns + 7_000_000_000, 2.0)
+        self._tick(plotter)
+
+        assert plotter.histories[plotter.module].version > drawn
+        assert series._drawn_version == drawn
 
 
 class TestAxisVisibility:
@@ -332,6 +591,322 @@ class TestAxisVisibility:
 
         bottom = plotter.series_list[-1].plot_item.getAxis("bottom")
         assert bottom.style["showValues"] is True
+
+
+class TestYGrid:
+    """The y grid's lines are stroked by a child of the left axis (plot_items.GridAxisItem), so the
+    axis' cached pixmap holds its labels' strip only, not one the size of the plot."""
+
+    @pytest.fixture
+    def shown(self, qtbot, plotter):
+        plotter.show()
+        qtbot.waitExposed(plotter)
+        plotter.apply_updates(force=True)
+        return plotter
+
+    @staticmethod
+    def _plots(plotter):
+        return list(dict.fromkeys(s.plot_item for s in plotter.series_list))
+
+    @staticmethod
+    def _grid_ys(axis):
+        """Scene y of each grid line, with its alpha."""
+        lines = []
+        for pen, start, end in axis.grid_specs():
+            assert start.y() == end.y()
+            lines.append((round(axis.mapToScene(start).y(), 3), pen.color().alpha()))
+        return lines
+
+    @staticmethod
+    def _tick_ys(axis):
+        """Scene y of each tick value pyqtgraph's grid would draw a line at."""
+        from qtpy.QtCore import QPointF
+
+        vb = axis.linkedView()
+        lo, hi = vb.viewRange()[1]
+        ys = set()
+        for _, values in axis.tickValues(lo, hi, axis.size().height()):
+            for v in values:
+                ys.add(round(vb.mapViewToScene(QPointF(0, v)).y(), 3))
+        return ys
+
+    @pytest.mark.parametrize("split", [False, True])
+    def test_lines_are_at_the_y_ticks_across_the_view(self, shown, split):
+        shown.set_split_mode(split)
+        shown.apply_updates(force=True)
+        for plot in self._plots(shown):
+            axis = plot.getAxis("left")
+            vb_rect = plot.vb.sceneBoundingRect()
+            lines = self._grid_ys(axis)
+            assert lines
+            assert {y for y, _ in lines} == self._tick_ys(axis)
+            # Major lines stronger than minor ones, as pyqtgraph's grid draws them
+            assert max(a for _, a in lines) > min(a for _, a in lines) > 0
+            for pen, start, end in axis.grid_specs():
+                xs = sorted((axis.mapToScene(start).x(), axis.mapToScene(end).x()))
+                assert xs[0] <= vb_rect.left() + 1
+                assert xs[1] >= vb_rect.right() - 1
+
+    def test_axis_keeps_its_own_strip_and_the_lines_cover_the_view(self, shown):
+        from qtpy.QtWidgets import QGraphicsItem
+
+        from blinkview.ui.widgets.plot_items import GridAxisItem
+
+        plot = self._plots(shown)[0]
+        axis = plot.getAxis("left")
+        assert isinstance(axis, GridAxisItem)
+        assert axis.cacheMode() == QGraphicsItem.CacheMode.DeviceCoordinateCache
+        assert axis.mapRectToScene(axis.boundingRect()).width() <= axis.width() + 1
+        lines = axis._grid_lines
+        assert lines.isVisible()
+        assert lines.mapRectToScene(lines.boundingRect()).contains(plot.vb.sceneBoundingRect())
+
+    def test_a_new_y_range_moves_the_lines(self, shown):
+        plot = self._plots(shown)[0]
+        axis = plot.getAxis("left")
+        plot.setYRange(-10, 10, padding=0)
+        before = self._grid_ys(axis)
+        plot.setYRange(-1000, 3000, padding=0)
+        after = self._grid_ys(axis)
+        assert after != before
+        assert {y for y, _ in after} == self._tick_ys(axis)
+
+    def test_a_resized_plot_moves_the_lines_rect(self, qtbot, shown):
+        plot = self._plots(shown)[0]
+        lines = plot.getAxis("left")._grid_lines
+        before = lines.mapRectToScene(lines.boundingRect())
+        shown.resize(shown.width() + 120, shown.height() + 80)
+        qtbot.waitUntil(lambda: lines.mapRectToScene(lines.boundingRect()) != before)
+        assert lines.mapRectToScene(lines.boundingRect()).contains(plot.vb.sceneBoundingRect())
+
+    def test_grid_off_draws_no_lines(self, shown):
+        plot = self._plots(shown)[0]
+        axis = plot.getAxis("left")
+        plot.showGrid(x=False, y=False)
+        assert axis.grid_specs() == ()
+        assert axis._grid_lines.boundingRect().isEmpty()
+        plot.showGrid(x=False, y=True)
+        assert axis.grid_specs()
+
+    @pytest.mark.parametrize("split", [False, True])
+    def test_looks_as_the_axis_drew_its_grid_itself(self, qapp, monkeypatch, shown, split):
+        """Same pixels as pyqtgraph's axis drawing its grid itself, uncached. (Cached, as the
+        plots had it, lines moved by a device pixel at fractional DPRs.)"""
+        from qtpy.QtWidgets import QGraphicsItem
+
+        from blinkview.ui.widgets.plot_items import GridAxisItem
+
+        shown.set_split_mode(split)
+        shown.apply_updates(force=True)
+        plots = self._plots(shown)
+        # Only the grid: the curves, legend and shading are not part of the comparison
+        for plot in plots:
+            for item in plot.vb.addedItems:
+                item.setVisible(False)
+            if plot.legend is not None:
+                plot.legend.setVisible(False)
+        qapp.processEvents()
+        got = shown.graph_view.grab().toImage()
+
+        monkeypatch.setattr(GridAxisItem, "_grid_shown", lambda self: False)
+        for plot in plots:
+            axis = plot.getAxis("left")
+            axis.setCacheMode(QGraphicsItem.CacheMode.NoCache)
+            axis.prepareGeometryChange()
+            axis.picture = None
+            axis.update()
+        qapp.processEvents()
+        want = shown.graph_view.grab().toImage()
+        for plot in plots:
+            axis = plot.getAxis("left")
+            assert axis._grid_lines.boundingRect().isEmpty()
+            assert axis.boundingRect().contains(axis.mapRectFromScene(plot.vb.sceneBoundingRect()))
+        assert got == want
+
+    @pytest.mark.parametrize("scale", [1.0, 1.25, 1.5, 2.0])
+    def test_filled_lines_have_the_stroked_lines_pixels(self, qapp, scale):
+        """The lines are filled rects (plot_items._line_fills): the pixels Qt's aliased stroker
+        gives them, at any DPR's scale and any offset."""
+        import numpy as np
+        import pyqtgraph as pg
+        from qtpy.QtCore import QPointF
+        from qtpy.QtGui import QImage, QPainter, QTransform
+
+        from blinkview.ui.widgets.plot_items import _line_fills
+
+        pen = pg.AxisItem("left").tickPen()
+        rng = np.random.default_rng(7)
+        specs = []
+        for _ in range(60):
+            y = float(rng.uniform(2, 40))
+            xa, xb = float(rng.uniform(1, 20)), float(rng.uniform(30, 70))
+            if rng.random() < 0.4:  # on the pixel grid, where rounding could go either way
+                y, xa, xb = round(y * 4) / 4, round(xa * 2) / 2, round(xb * 2) / 2
+            if rng.random() < 0.5:
+                xa, xb = xb, xa
+            specs.append((pen, QPointF(xa, y), QPointF(xb, y)))
+
+        def draw(offset, fill):
+            img = QImage(200, 120, QImage.Format.Format_ARGB32_Premultiplied)
+            img.fill(0)
+            painter = QPainter(img)
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
+            painter.setTransform(QTransform(scale, 0, 0, scale, *offset))
+            if fill:
+                fills = _line_fills(specs, painter.deviceTransform())
+                assert all(rect is not None for rect, *_ in fills)
+                for rect, color, *_ in fills:
+                    painter.fillRect(rect, color)
+            else:
+                for p, start, end in specs:
+                    painter.setPen(p)
+                    painter.drawLine(start, end)
+            painter.end()
+            return img
+
+        for offset in [(0.0, 0.0), (0.5, 0.5), (0.37, 0.81), (3.0, 1.25)]:
+            assert draw(offset, fill=True) == draw(offset, fill=False), offset
+
+    def test_a_line_on_the_views_edge_is_drawn_as_pyqtgraph_draws_it(self, qapp, qtbot):
+        """Qt strokes a line on the view's top edge on the pixel row above the view: the lines'
+        rect reaches a pixel past the view."""
+        import pyqtgraph as pg
+        from qtpy.QtWidgets import QGraphicsItem
+
+        from blinkview.ui.widgets.plot_items import GridAxisItem
+
+        widgets = []
+        for axis_cls in (pg.AxisItem, GridAxisItem):
+            w = pg.GraphicsLayoutWidget()
+            qtbot.addWidget(w)
+            w.resize(900, 700)
+            p = w.addPlot(
+                axisItems={"left": axis_cls(orientation="left"), "bottom": pg.DateAxisItem(orientation="bottom")}
+            )
+            p.showGrid(x=False, y=True)
+            p.getAxis("left").setWidth(65)
+            if axis_cls is GridAxisItem:
+                p.getAxis("left").setCacheMode(QGraphicsItem.CacheMode.DeviceCoordinateCache)
+            p.setYRange(-0.003, 0.004, padding=0)
+            w.show()
+            qtbot.waitExposed(w)
+            widgets.append((w, p))
+        qapp.processEvents()
+        _, (_, p) = widgets
+        axis = p.getAxis("left")
+        top = p.vb.sceneBoundingRect().top()
+        assert top == round(top)
+        line_ys = [round(axis.mapToScene(spec[1]).y(), 6) for spec in axis.grid_specs()]
+        assert top in line_ys, (top, sorted(line_ys))
+        assert widgets[0][0].grab().toImage() == widgets[1][0].grab().toImage()
+
+
+class TestHiddenTimeAxis:
+    """While a fast scroll hides the main plots' time labels, their tick marks go too, and a new
+    range is only stored: no ticks are worked out for each redraw (plot_items.TimeAxisItem)."""
+
+    @pytest.fixture
+    def scroll(self, qtbot, registry):
+        return TestLiveTail.live_plot(qtbot, registry, "scroll")
+
+    @staticmethod
+    def _bottoms(plotter):
+        return list(dict.fromkeys(s.plot_item.getAxis("bottom") for s in plotter.series_list))
+
+    @staticmethod
+    def _count_tick_values(monkeypatch):
+        import pyqtgraph as pg
+
+        calls = []
+        tick_values = pg.DateAxisItem.tickValues
+
+        def counted(self, *args):
+            calls.append(self)
+            return tick_values(self, *args)
+
+        monkeypatch.setattr(pg.DateAxisItem, "tickValues", counted)
+        return calls
+
+    @staticmethod
+    def _specs(axis):
+        from qtpy.QtGui import QPainter, QPicture
+
+        picture = QPicture()
+        painter = QPainter(picture)
+        try:
+            return axis.generateDrawSpecs(painter)
+        finally:
+            painter.end()
+
+    @pytest.mark.parametrize("split", [False, True])
+    def test_scrolling_works_out_no_ticks(self, qapp, monkeypatch, scroll, split):
+        scroll.set_split_mode(split)
+        scroll.apply_updates(force=True)
+        qapp.processEvents()
+        axes = self._bottoms(scroll)
+        assert all(not a.style["showValues"] and a._ticks_hidden for a in axes)
+        calls = self._count_tick_values(monkeypatch)
+        ranges = []
+        for _ in range(5):
+            TestLiveTail._tick(scroll)
+            qapp.processEvents()
+            ranges.append(list(axes[0].range))
+        assert not [a for a in calls if a in axes]
+        # The view moved, and the axes kept its range
+        assert ranges[0] != ranges[-1]
+        for axis in axes:
+            assert axis.range == axis.linkedView().viewRange()[0]
+            _, ticks, texts = self._specs(axis)
+            assert ticks == [] and texts == []
+        assert len(axes) == (2 if split else 1)
+
+    @pytest.mark.parametrize("split", [False, True])
+    def test_labels_come_back_for_the_current_range(self, qapp, scroll, split):
+        scroll.set_split_mode(split)
+        scroll.apply_updates(force=True)
+        qapp.processEvents()
+        hidden_heights = [a.height() for a in self._bottoms(scroll)]
+        for _ in range(3):
+            TestLiveTail._tick(scroll)
+        scroll.set_follow_mode("step")
+        scroll.apply_updates(force=True)
+        qapp.processEvents()
+        axes = self._bottoms(scroll)
+        bottom = axes[-1]
+        assert bottom.style["showValues"]
+        assert bottom.range == bottom.linkedView().viewRange()[0]
+        _, ticks, texts = self._specs(bottom)
+        assert ticks and texts
+        # The labels' room is pyqtgraph's: as tall as a plain axis showing them
+        import pyqtgraph as pg
+
+        plain = pg.DateAxisItem(orientation="bottom")
+        assert bottom.height() == plain.height() > hidden_heights[-1]
+        # Split plots above the bottom one keep their tick marks without labels
+        for axis in axes[:-1]:
+            assert not axis.style["showValues"]
+            _, ticks, texts = self._specs(axis)
+            assert ticks and not texts
+
+    def test_a_paused_plot_shows_them(self, qapp, scroll):
+        scroll.set_autoscroll(False)
+        qapp.processEvents()
+        (axis,) = self._bottoms(scroll)
+        assert axis.style["showValues"] and not axis._ticks_hidden
+        _, ticks, texts = self._specs(axis)
+        assert ticks and texts
+
+    def test_an_x_grid_keeps_the_ticks(self, monkeypatch, qapp, scroll):
+        plot = scroll.series_list[0].plot_item
+        plot.showGrid(x=True, y=True)
+        axis = plot.getAxis("bottom")
+        assert axis._ticks_hidden
+        calls = self._count_tick_values(monkeypatch)
+        TestLiveTail._tick(scroll)
+        qapp.processEvents()
+        assert axis in calls
+        _, ticks, _ = self._specs(axis)
+        assert ticks
 
 
 class TestApplyViewRange:
@@ -541,6 +1116,7 @@ class TestDragAndDrop:
         assert drop.isAccepted()
         assert module in plotter.modules
 
+        _fill(plotter)
         plotter.apply_updates(force=True)
         assert any(s.module == module for s in plotter.series_list)
 
@@ -590,18 +1166,28 @@ class TestApplyHysteresisToPlot:
 
 
 class TestClearLiveMode:
-    def test_clear_resets_buffers_and_curves(self, plotter):
+    def test_clear_empties_the_curves_and_shows_only_newer_rows(self, plotter, registry):
         plotter.apply_updates(force=True)
-        buf = plotter.buffers[plotter.module]
-        assert buf.size > 0
+        history = plotter.histories[plotter.module]
+        assert history.size > 0
+        newest_s = plotter._get_latest_timestamp()
+        plotter.set_autoscroll(False)
+        plotter.series_list[0].plot_item.setXRange(newest_s - 5.0, newest_s + 5.0, padding=0)
 
         plotter.clear()
 
-        assert buf.size == 0
-        assert buf.is_dirty is True
+        # The ring is shared with other plots of the module: Clear hides its rows, keeps them
+        assert history.size > 0
         for s in plotter.series_list:
             if s.curve:
                 assert s.curve.xData is None or len(s.curve.xData) == 0
+
+        TestFollowOff._push_at(plotter, registry, int((newest_s + 1.0) * 1e9), 42.0)
+        _fill(plotter)
+        plotter.apply_updates(force=True)
+
+        _, y = plotter.series_list[0].curve.getData()
+        assert y is not None and set(y.tolist()) == {42.0}
 
 
 class TestOnRegionChanged:
@@ -627,14 +1213,570 @@ class TestOnRegionChanged:
 class TestInitModuleChannelsDropsStaleSeries:
     def test_stale_series_referencing_removed_channels_are_dropped(self, plotter):
         plotter.apply_updates(force=True)
-        buf = plotter.buffers[plotter.module]
-        num_channels = buf.num_channels
+        num_channels = plotter.histories[plotter.module].num_channels
 
         # Simulate a persisted series referencing a channel index that no longer exists.
         plotter.series_list.append(
             SeriesContainer(module=plotter.module, index=num_channels + 5, name="stale", color="#123456")
         )
 
-        plotter._init_module_channels(plotter.module, num_channels, buf.last_seq)
+        plotter._init_module_channels(plotter.module, num_channels)
 
         assert all(s.index < num_channels for s in plotter.series_list if s.module == plotter.module)
+
+
+class TestStoreHolds:
+    """A plot asks the history store for its modules at its redraw interval while shown, at a slow
+    one while hidden (wiki:plans/plot-history-pyramid.md, worker cadence)."""
+
+    def _tabs(self, qtbot, registry, rates=("10 Hz", "2 Hz")):
+        from qtpy.QtWidgets import QTabWidget
+
+        device = registry.id_registry.get_device("plottertest")
+        module = device.get_module("floats")
+        tabs = QTabWidget()
+        qtbot.addWidget(tabs)
+        plots = []
+        for rate in rates:
+            plot = TelemetryPlotter(make_real_gui_context(registry))
+            plot.modules = [module]
+            plot._on_freq_changed(rate)
+            tabs.addTab(plot, rate)
+            plots.append(plot)
+        tabs.resize(800, 600)
+        tabs.show()
+        qtbot.waitExposed(tabs)
+        for plot in plots:
+            plot.apply_updates()
+        return tabs, plots, module
+
+    def test_a_shown_plot_holds_at_its_rate_and_a_hidden_one_slowly(self, qtbot, registry):
+        from blinkview.core.telemetry_history import HIDDEN_HOLD_INTERVAL_NS
+
+        tabs, (shown, hidden), module = self._tabs(qtbot, registry)
+        store = registry.telemetry_history
+        history = shown.histories[module]
+        assert hidden.histories[module] is history
+        assert history.hold_intervals == {100_000_000: 1, HIDDEN_HOLD_INTERVAL_NS: 1}
+        assert history.hold_interval_ns == 100_000_000
+
+        tabs.setCurrentIndex(1)
+        for plot in (shown, hidden):
+            plot.apply_updates()
+        assert history.hold_intervals == {500_000_000: 1, HIDDEN_HOLD_INTERVAL_NS: 1}
+        assert history.hold_interval_ns == 500_000_000
+
+        hidden._on_freq_changed("20 Hz")
+        hidden.apply_updates()
+        assert history.hold_intervals == {50_000_000: 1, HIDDEN_HOLD_INTERVAL_NS: 1}
+
+        hidden.close()
+        assert history.hold_intervals == {HIDDEN_HOLD_INTERVAL_NS: 1}
+        shown.close()
+        assert store.held_module_ids() == []
+
+    def test_a_plot_in_replay_holds_slowly_and_at_its_rate_again_in_live(self, qtbot, registry):
+        from blinkview.core.telemetry_history import HIDDEN_HOLD_INTERVAL_NS
+
+        tabs, (shown, hidden), module = self._tabs(qtbot, registry)
+        history = shown.histories[module]
+        clock = registry.playback_clock
+        clock.tick(registry.now_ns())
+        clock.enter_replay(registry.now_ns())
+        for plot in (shown, hidden):
+            plot.apply_updates()
+        # Drawing the past, the shown plot needs the newest rows no sooner than a hidden one
+        assert history.hold_intervals == {HIDDEN_HOLD_INTERVAL_NS: 2}
+
+        clock.go_live()
+        for plot in (shown, hidden):
+            plot.apply_updates()
+        assert history.hold_intervals == {100_000_000: 1, HIDDEN_HOLD_INTERVAL_NS: 1}
+
+    def test_a_plot_in_a_minimized_window_holds_like_a_hidden_one(self, qtbot, registry):
+        from blinkview.core.telemetry_history import HIDDEN_HOLD_INTERVAL_NS
+
+        tabs, (shown, hidden), module = self._tabs(qtbot, registry)
+        history = shown.histories[module]
+        tabs.showMinimized()
+        qtbot.waitUntil(tabs.isMinimized, timeout=5_000)
+        assert shown.isVisible()  # what a minimized window's widgets still say
+        shown.apply_updates()
+        assert history.hold_intervals == {HIDDEN_HOLD_INTERVAL_NS: 2}
+
+        tabs.showNormal()
+        qtbot.waitUntil(lambda: not tabs.isMinimized(), timeout=5_000)
+        shown.apply_updates()
+        assert history.hold_intervals == {100_000_000: 1, HIDDEN_HOLD_INTERVAL_NS: 1}
+
+    def test_a_deleted_plot_gives_its_hold_back_at_the_interval_it_held(self, qtbot, registry):
+        import shiboken6
+
+        tabs, (shown, hidden), module = self._tabs(qtbot, registry, rates=("5 Hz", "1 Hz"))
+        history = shown.histories[module]
+        shiboken6.delete(shown)
+        assert history.hold_intervals == {1_000_000_000: 1}
+        assert history.ref_count == 1
+
+    def test_redraws_fall_on_the_first_tick_past_each_multiple_of_the_interval(self, qtbot, plotter, monkeypatch):
+        registry = plotter.gui_context.registry
+        plotter.show()
+        qtbot.waitExposed(plotter)
+        plotter._on_freq_changed("5 Hz")
+        interval = 200_000_000
+        base = (registry.now_ns() // interval + 10) * interval
+        clock = [base + 3_000_000]
+        monkeypatch.setattr(registry, "now_ns", lambda: clock[0])
+        plotter.apply_updates(force=True)
+        assert plotter._last_update_ns == clock[0]
+
+        redraws = []
+        for tick in range(1, 60):  # 16 ms GUI ticks, about 0.95 s
+            clock[0] = base + 3_000_000 + tick * 16_000_000
+            before = plotter._last_update_ns
+            plotter.apply_updates()
+            if plotter._last_update_ns != before:
+                redraws.append(clock[0] - base)
+        # One redraw per interval, each on the first tick past a multiple of it
+        assert [t // interval for t in redraws] == [1, 2, 3, 4]
+        assert all(t % interval < 16_000_000 for t in redraws)
+
+    def test_a_forced_redraw_just_before_a_multiple_is_not_followed_by_another_at_once(
+        self, qtbot, plotter, monkeypatch
+    ):
+        registry = plotter.gui_context.registry
+        plotter.show()
+        qtbot.waitExposed(plotter)
+        plotter._on_freq_changed("1 Hz")
+        base = (registry.now_ns() // 1_000_000_000 + 10) * 1_000_000_000
+        clock = [base - 5_000_000]
+        monkeypatch.setattr(registry, "now_ns", lambda: clock[0])
+        plotter.apply_updates(force=True)
+        clock[0] = base + 11_000_000
+        plotter.apply_updates()
+        assert plotter._last_update_ns == base - 5_000_000
+        clock[0] = base + 1_000_000_000 + 2_000_000
+        plotter.apply_updates()
+        assert plotter._last_update_ns == clock[0]
+
+
+def _plot_of(qtbot, registry, series, split=False):
+    """A plot of `series` ((module, channel) pairs) laid out before any data, as a saved view
+    opens, then one pass of the store's worker."""
+    modules = list(dict.fromkeys(module for module, _ in series))
+    state = {
+        "modules": [m.name_with_device() for m in modules],
+        "is_split": split,
+        "series": [{"module": m.name_with_device(), "index": i} for m, i in series],
+    }
+    w = TelemetryPlotter(make_real_gui_context(registry), state=state)
+    qtbot.addWidget(w)
+    w.resize(800, 600)
+    w.set_split_mode(split)
+    _fill(w)
+    w.apply_updates(force=True)
+    return w
+
+
+def _shading(plotter, plot_item):
+    """(lo, hi, loading) of each shown no-data region."""
+    return [
+        (*item.getRegion(), item._loading) for item in plotter._no_data_items.get(plot_item, []) if item.isVisible()
+    ]
+
+
+def _shaded_whole(plotter, plot_item) -> bool:
+    (view_lo, view_hi), _ = plot_item.viewRange()
+    return any(lo <= view_lo and hi >= view_hi and not loading for lo, hi, loading in _shading(plotter, plot_item))
+
+
+class TestNoDataShading:
+    """Grey marks time a plot shows no rows of: none loaded, hidden by a Clear, or none at all
+    for its modules (wiki:plans/plot-history-pyramid.md, "No-data shading")."""
+
+    @pytest.fixture
+    def modules(self, registry):
+        device = registry.id_registry.get_device("plottertest")
+        sensor = device.get_module("floats")
+        _push_samples(registry, sensor, device)
+        return sensor, device.get_module("idle")
+
+    def test_a_split_plot_whose_module_sent_nothing_is_shaded_whole(self, qtbot, registry, modules):
+        sensor, idle = modules
+        plotter = _plot_of(qtbot, registry, [(sensor, 0), (idle, 0)], split=True)
+        sensor_plot, idle_plot = (s.plot_item for s in plotter.series_list)
+        assert sensor_plot is not idle_plot
+
+        assert _shaded_whole(plotter, idle_plot)
+        history = plotter.histories[sensor]
+        with history.lock:
+            covered_s = history.covered_from_ns() / 1e9
+        [(_, hi, _)] = _shading(plotter, sensor_plot)
+        assert hi == pytest.approx(covered_s, abs=1e-6)
+
+    def test_a_plot_whose_only_module_sent_nothing_is_shaded_whole_in_the_overview_too(self, qtbot, registry, modules):
+        _, idle = modules
+        plotter = _plot_of(qtbot, registry, [(idle, 0)])
+        plot_item = plotter.series_list[0].plot_item
+        assert plot_item is not None
+
+        assert _shaded_whole(plotter, plot_item)
+        plotter._update_overview()
+        assert _shaded_whole(plotter, plotter.overview_plot)
+
+    def test_a_shared_plot_is_shaded_by_its_series_with_rows_not_over_them(self, qtbot, registry, modules):
+        sensor, idle = modules
+        plotter = _plot_of(qtbot, registry, [(sensor, 0), (idle, 0)])
+        plot_item = plotter.series_list[0].plot_item
+        assert all(s.plot_item is plot_item for s in plotter.series_list)
+
+        x, _ = plotter.series_list[0].curve.getData()
+        assert x is not None and len(x) > 0
+        [(_, hi, _)] = _shading(plotter, plot_item)
+        assert hi <= x[0] + 1e-6
+        plotter._update_overview()
+        [(_, ov_hi, _)] = _shading(plotter, plotter.overview_plot)
+        assert ov_hi <= x[0] + 1e-6
+
+    def test_after_a_session_rotation_the_plot_is_shaded_whole_until_rows_arrive(self, qtbot, registry, modules):
+        sensor, _ = modules
+        plotter = _plot_of(qtbot, registry, [(sensor, 0)])
+        plot_item = plotter.series_list[0].plot_item
+        assert not _shaded_whole(plotter, plot_item)
+
+        registry.rotate_session()
+        plotter.apply_updates(force=True)  # the store's rings still hold the old session's rows
+        assert _shaded_whole(plotter, plot_item)
+        assert _shaded_whole(plotter, plotter.overview_plot)
+        _fill(plotter)  # the worker empties them
+        plotter.apply_updates(force=True)
+        assert _shaded_whole(plotter, plot_item)
+
+        _push_samples(registry, sensor, registry.id_registry.get_device("plottertest"), count=5)
+        _fill(plotter)
+        plotter.apply_updates(force=True)
+        assert not _shaded_whole(plotter, plot_item)
+        assert not _shaded_whole(plotter, plotter.overview_plot)
+
+    def test_clear_shades_the_rows_it_hides(self, qtbot, registry, modules):
+        sensor, _ = modules
+        plotter = _plot_of(qtbot, registry, [(sensor, 0)])
+        plot_item = plotter.series_list[0].plot_item
+
+        plotter.clear()
+        plotter.apply_updates(force=True)
+        floor_s = plotter._clear_floor_ns[sensor] / 1e9
+        for item in (plot_item, plotter.overview_plot):
+            [(_, hi, loading)] = _shading(plotter, item)
+            assert hi == pytest.approx(floor_s, abs=1e-6)
+            assert not loading
+
+    def test_time_a_clear_hides_is_not_shaded_as_loading(self, plotter):
+        plotter.apply_updates(force=True)
+        plot_item = plotter.series_list[0].plot_item
+
+        plotter._shade_no_data(plot_item, 2_000_000_000, (), loading=True, floor_ns=3_000_000_000)
+        [(_, hi, loading)] = _shading(plotter, plot_item)
+        assert (hi, loading) == (3.0, False)
+
+        # The floor older than the loaded rows: the time before them is still loading
+        plotter._shade_no_data(plot_item, 2_000_000_000, (), loading=True, floor_ns=1_000_000_000)
+        [(_, hi, loading)] = _shading(plotter, plot_item)
+        assert (hi, loading) == (2.0, True)
+
+
+class TestLiveTail:
+    """Between a step follow's steps each main curve keeps its finished part, set only when it has
+    to change, and repaints only the rect of its tail, the newest points (_draw_curve,
+    plot_items.LiveCurveItem)."""
+
+    SPACING_NS = 10_000_000
+
+    @pytest.fixture
+    def step(self, qtbot, registry):
+        """A shown plot of two channels, 6 s of rows 10 ms apart up to now, on a step follow."""
+        return self.live_plot(qtbot, registry, "step")
+
+    @classmethod
+    def live_plot(cls, qtbot, registry, follow):
+        gui_context = make_real_gui_context(registry)
+        device = registry.id_registry.get_device("plottertest")
+        module = device.get_module("waves")
+        plotter = TelemetryPlotter(gui_context)
+        qtbot.addWidget(plotter)
+        plotter.modules = [module]
+        plotter.resize(900, 600)
+        plotter.module, plotter.device = module, device
+        plotter._newest_ns = registry.now_ns() - 6_000_000_000
+        cls._push(plotter, 600)
+        _fill(plotter)
+        plotter.show()
+        qtbot.waitExposed(plotter)
+        plotter.set_follow_mode(follow)
+        plotter._on_freq_changed("15 Hz")
+        plotter.apply_updates(force=True)
+        assert len(plotter.series_list) == 2
+        return plotter
+
+    @classmethod
+    def _push(cls, plotter, count):
+        """`count` rows after the newest one, two channels of waves."""
+        import math
+
+        registry = plotter.gui_context.registry
+        src = registry.system_ctx.array_pool.create(
+            PooledLogBatch, count, count * 32, has_levels=True, has_modules=True, has_devices=True
+        )
+        with src:
+            for _ in range(count):
+                plotter._newest_ns += cls.SPACING_NS
+                ts = plotter._newest_ns
+                phase = ts / 1e8
+                line = f"{math.sin(phase) * 50:.3f} {math.cos(phase * 0.7) * 30:.3f}"
+                ids = {"module": plotter.module.id, "device": plotter.device.id}
+                src.insert_any(ts, ts, line.encode("ascii"), level=0, **ids)
+            registry.central.log_pool.batch_append(src)
+
+    @classmethod
+    def _tick(cls, plotter, rows=3):
+        if rows:
+            cls._push(plotter, rows)
+        _fill(plotter)
+        plotter._last_update_ns = 0  # past the frame-rate gate, without force
+        plotter.apply_updates()
+
+    @staticmethod
+    def _rendered(s):
+        """The arrays the last redraw rendered."""
+        x, y = s.curve.getData()
+        assert np.shares_memory(x, s.main_x[s.buf_idx])
+        return x, y
+
+    @staticmethod
+    def _finished_paths(plotter):
+        """The path object of each series' finished part (None when drawn whole)."""
+        return [None if s.curve._live is None else s.curve._live[2] for s in plotter.series_list]
+
+    @staticmethod
+    def _paint_regions(plotter):
+        from qtpy.QtCore import QEvent, QObject
+
+        regions = []
+
+        class Counter(QObject):
+            def eventFilter(self, obj, event):
+                if event.type() == QEvent.Type.Paint:
+                    regions.append(event.region().boundingRect())
+                return False
+
+        counter = Counter(plotter)
+        plotter.graph_view.viewport().installEventFilter(counter)
+        return regions
+
+    def test_a_step_follow_keeps_a_finished_part_of_each_curve(self, step):
+        self._tick(step)
+        for s in step.series_list:
+            k = s.curve.live_points()
+            x, y = self._rendered(s)
+            assert 2 <= k <= len(x) - 2
+            # The cut sits 1-2 % of the view behind the newest point
+            assert x[-1] - x[k - 1] <= 2 * plotter_module.LIVE_TAIL_SHARE * step.view_duration * 1.05
+
+    def test_the_joined_path_paints_the_same_pixels_as_one_built_whole(self, step):
+        self._tick(step)
+        assert all(s.curve.live_points() for s in step.series_list)
+        joined = step.graph_view.grab().toImage()
+
+        for s in step.series_list:
+            s.curve.setData(*s.curve.getData())
+            assert not s.curve.live_points()
+        whole = step.graph_view.grab().toImage()
+
+        assert joined == whole
+        for s in step.series_list:
+            s.curve.hide()
+        assert step.graph_view.grab().toImage() != whole  # the comparison covers the curves
+
+    def test_rows_after_the_cut_repaint_only_the_tail(self, qtbot, step):
+        self._tick(step)
+        qtbot.wait(50)
+        paths = self._finished_paths(step)
+        regions = self._paint_regions(step)
+        self._tick(step, rows=1)
+        qtbot.waitUntil(lambda: bool(regions), timeout=2000)
+        qtbot.wait(50)
+
+        assert self._finished_paths(step) == paths
+        viewport = step.graph_view.viewport().rect()
+        painted = sum(r.width() * r.height() for r in regions)
+        assert painted < 0.15 * viewport.width() * viewport.height(), regions
+
+    def test_partial_repaints_leave_the_same_pixels_as_a_full_one(self, qtbot, step):
+        """What the window shows after many tail-only repaints (the backing store) is what a
+        whole repaint draws: no stale pixels around the tail."""
+        from qtpy.QtWidgets import QApplication
+
+        for _ in range(12):
+            self._tick(step, rows=2)
+            qtbot.wait(20)
+        assert all(s.curve.live_points() for s in step.series_list)
+        view = step.graph_view
+        shown = QApplication.primaryScreen().grabWindow(step.window().winId()).toImage()
+        origin = view.mapTo(step.window(), view.rect().topLeft())
+        shown = shown.copy(origin.x(), origin.y(), view.width(), view.height())
+        full = view.grab().toImage().convertToFormat(shown.format())
+        assert shown == full
+
+    def test_rows_within_the_cut_grid_keep_the_finished_part(self, step):
+        self._tick(step)
+        s = step.series_list[0]
+        # Just past a move of the cut: the next ones are a grid step (60 rows) away
+        cut = s.curve._live[0][1]
+        for _ in range(80):
+            self._tick(step, rows=1)
+            if s.curve._live[0][1] != cut:
+                break
+        cut = s.curve._live[0][1]
+        paths = self._finished_paths(step)
+        newest = []
+        for _ in range(5):
+            self._tick(step, rows=1)
+            assert s.curve._live[0][1] == cut
+            assert self._finished_paths(step) == paths
+            newest.append(float(s.curve.getData()[0][-1]))
+        assert newest == sorted(set(newest))  # each new row drawn
+
+    def test_the_finished_part_moves_with_the_cut_grid(self, step):
+        self._tick(step)
+        s = step.series_list[0]
+        cut, k = s.curve._live[0][1], s.curve.live_points()
+        paths = self._finished_paths(step)
+        grid_rows = int(step.view_duration * 0.02 * 1e9 / self.SPACING_NS)
+        self._tick(step, rows=grid_rows)
+        assert s.curve._live[0][1] > cut and s.curve.live_points() > k
+        assert all(a is not b for a, b in zip(self._finished_paths(step), paths))
+
+    def test_a_step_draws_the_finished_part_again(self, step):
+        self._tick(step)
+        # The view ends just before now (less the data latency): the next redraw steps
+        anchor_s = (step.gui_context.registry.now_ns() - step.data_update_interval_ns) / 1e9
+        step.series_list[0].plot_item.setXRange(anchor_s - 60.05, anchor_s - 0.05, padding=0)
+        paths = self._finished_paths(step)
+        first_view = step._current_view_range_s()
+        self._tick(step)
+        assert step._current_view_range_s() != first_view
+        assert all(a is not b for a, b in zip(self._finished_paths(step), paths))
+
+    def test_a_new_window_length_draws_the_finished_part_again(self, step):
+        self._tick(step)
+        paths = self._finished_paths(step)
+        step.duration_combo.setCurrentText("30s")
+        self._tick(step)
+        assert all(a is not b for a, b in zip(self._finished_paths(step), paths))
+        assert all(s.curve._live[0][0][1] - s.curve._live[0][0][0] < 31 for s in step.series_list)
+
+    def test_an_earlier_point_that_changed_draws_the_finished_part_again(self, step):
+        """Whatever changes a point before the cut (here: values rewritten in the pyramid) shows as
+        a render that starts differently."""
+        self._tick(step)
+        s = step.series_list[0]
+        paths = self._finished_paths(step)
+        history = step.histories[step.module]
+        assert s._drawn_kind == plotter_module.SOURCE_PYRAMID
+        with history.lock:
+            pyramid = history.pyramid
+            for values in (pyramid.mn, pyramid.mx, pyramid.first, pyramid.last):
+                values[:, s.index] += 1000.0
+            history.version += 1
+        self._tick(step, rows=0)
+        assert self._finished_paths(step)[0] is not paths[0]
+        assert s.curve.getData()[1].min() > 900.0
+
+    def test_a_backfill_into_the_view_draws_the_finished_part_again(self, step):
+        self._tick(step)
+        paths = self._finished_paths(step)
+        history = step.histories[step.module]
+        with history.lock:
+            history.history_version += 1  # older rows were loaded
+        self._tick(step)
+        assert all(a is not b for a, b in zip(self._finished_paths(step), paths))
+
+    def test_a_discrete_series_draws_its_finished_part_again(self, step):
+        self._tick(step)
+        s = step.series_list[0]
+        paths = self._finished_paths(step)
+        step.toggle_discrete(s, True)
+        self._tick(step)
+        assert self._finished_paths(step)[0] is not paths[0]
+        assert s.curve._live[0][0][4] is True
+
+    def test_clear_draws_the_curves_whole_until_rows_after_it_fill_a_cut(self, step):
+        self._tick(step)
+        step.clear()
+        assert not any(s.curve.live_points() for s in step.series_list)
+        self._tick(step, rows=400)
+        assert all(s.curve.live_points() for s in step.series_list)
+        floor_s = step._clear_floor_ns[step.module] / 1e9
+        assert step.series_list[0].curve.getData()[0][0] >= floor_s - 1.0
+
+    def test_a_new_session_draws_the_curves_whole(self, step, registry):
+        self._tick(step)
+        registry.rotate_session()
+        step.apply_updates(force=True)
+        assert not any(s.curve.live_points() for s in step.series_list)
+
+    def test_a_scroll_draws_the_curves_whole(self, step):
+        self._tick(step)
+        assert all(s.curve.live_points() for s in step.series_list)
+        step.set_follow_mode("scroll")
+        self._tick(step)
+        for s in step.series_list:
+            assert not s.curve.live_points()
+            assert len(s.curve.getData()[0]) > 100
+        step.set_follow_mode("step")
+        self._tick(step)
+        assert all(s.curve.live_points() for s in step.series_list)
+
+    def test_replay_draws_the_curves_whole(self, step, registry):
+        self._tick(step)
+        clock = registry.playback_clock
+        clock.tick(registry.now_ns())
+        clock.enter_replay(step._newest_ns - 3_000_000_000)
+        step.apply_updates(force=True)
+        for s in step.series_list:
+            assert not s.curve.live_points()
+            assert len(s.curve.getData()[0]) > 0
+
+    def test_not_following_draws_the_curves_whole(self, step):
+        self._tick(step)
+        step.set_autoscroll(False)
+        newest_s = step._newest_ns / 1e9
+        step.series_list[0].plot_item.setXRange(newest_s - 5.0, newest_s + 1.0, padding=0)
+        step._on_main_plot_range_changed()
+        assert not any(s.curve.live_points() for s in step.series_list)
+
+    def test_one_legend_entry_per_series(self, step):
+        self._tick(step)
+        legend = step.series_list[0].plot_item.legend
+        assert legend is not None
+        assert [label.text for _, label in legend.items] == [s.name for s in step.series_list]
+
+    def test_hiding_a_series_hides_its_curve(self, step):
+        self._tick(step)
+        s = step.series_list[0]
+        step.toggle_series(s, False)
+        assert not s.curve.isVisible()
+        step.toggle_series(s, True)
+        assert s.curve.isVisible()
+        self._tick(step)
+        assert s.curve.live_points()
+
+    def test_split_plots_keep_a_finished_part_in_each_plot(self, step):
+        step.set_split_mode(True)
+        self._tick(step)
+        assert len({s.plot_item for s in step.series_list}) == 2
+        assert all(s.curve.live_points() for s in step.series_list)
+        # Back to one plot: the rebuilt curves start whole and keep a finished part again
+        step.set_split_mode(False)
+        self._tick(step)
+        assert all(s.curve.live_points() for s in step.series_list)

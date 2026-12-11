@@ -39,14 +39,30 @@ def numba_cache_root(settings, update_source=None) -> Path:
     return get_blink_home() / "numba_cache"
 
 
+def numba_version_dir_name() -> str:
+    """The subfolder for this environment's Numba, read from the package metadata: importing
+    numba here would read its config before NUMBA_CACHE_DIR is set."""
+    from importlib.metadata import PackageNotFoundError, version
+
+    try:
+        return f"numba-{version('numba')}"
+    except PackageNotFoundError:
+        return "numba-unknown"
+
+
 def export_numba_cache(settings, update_source=None):
     """
-    Calculates the versioned cache path and exports it to the environment.
+    Calculates the versioned cache path and exports it to the environment:
+    <root>/<BlinkView version>/numba-<Numba version>. Two environments of one checkout with
+    different Numba versions (an installed blink and the dev venv) shared one folder, and Numba
+    drops an index another version wrote: each run threw the other's compiled kernels away.
     """
     global EXPORTED_CACHE_DIR
 
     cache_root = numba_cache_root(settings, update_source)
-    versioned_dir = cache_root / __version__
+    # prune_old_caches() works on the BlinkView version folders and their marker
+    version_dir = cache_root / __version__
+    versioned_dir = version_dir / numba_version_dir_name()
 
     versioned_dir.mkdir(parents=True, exist_ok=True)
 
@@ -67,7 +83,7 @@ def export_numba_cache(settings, update_source=None):
         EXPORTED_CACHE_DIR = os.environ["NUMBA_CACHE_DIR"]
         dev_print(f"DEBUG: Numba cache redirected to: {os.environ['NUMBA_CACHE_DIR']}")
 
-        _touch_last_used(versioned_dir)
+        _touch_last_used(version_dir)
         # Background: rmtree of a 100+ MB dir shouldn't delay startup.
         threading.Thread(
             target=prune_old_caches, args=(cache_root, __version__), name="numba-cache-prune", daemon=True

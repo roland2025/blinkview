@@ -30,7 +30,7 @@ uv tool install ".[all]"          # add --editable to run straight from the work
 ```
 
 A source install updates from git tags in the checkout rather than from PyPI. The first GUI launch asks
-for the checkout path (`update.path`), and the Numba cache lives in `<checkout>/.numba_cache/<version>`.
+for the checkout path (`update.path`), and the Numba cache lives in `<checkout>/.numba_cache/<version>/numba-<numba version>` (one per Numba version, so an installed blink and the dev venv don't evict each other's kernels).
 To make a source install follow PyPI instead, run `blink config --global update.source pypi`.
 
 ## Releasing

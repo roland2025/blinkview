@@ -196,6 +196,8 @@ class TestDataArrivesLater:
 
         _push_samples(registry, module, device)
         plotter.apply_updates(force=True)
+        registry.telemetry_history.poll()  # the worker's pass; the registry isn't started here
+        plotter.apply_updates(force=True)
 
         assert [s.name for s in plotter.series_list] == ["cells 0", "cells 1"]
         qtbot.waitUntil(lambda: len(_plots(gui_context)[plot_id].get("series", [])) == 2, timeout=TIMEOUT_MS)

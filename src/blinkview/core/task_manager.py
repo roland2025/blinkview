@@ -25,6 +25,9 @@ class TaskManager:
         # Replace the Lock and Event with a single Condition object
         self._condition = threading.Condition()
         self._running = True
+        # When the scheduler next wakes by itself (None: only when notified). A task moved later
+        # than that needs no notify, which would only wake the scheduler to sleep again.
+        self._wakeup_at = None
 
         self._scheduler_thread = threading.Thread(target=self._scheduler_loop, daemon=True)
         self._scheduler_thread.start()
@@ -52,6 +55,74 @@ class TaskManager:
 
         return task_id
 
+    def run_self_scheduled(self, func: Callable, delay_s: float = 0.0, fallback_s: float = 1.0) -> str:
+        """Runs func in the thread pool after delay_s, then again after the delay in seconds it
+        returns each time; after fallback_s when it returns None or raises. For work whose cadence
+        depends on what it found, which a fixed interval would run too often or too late. Stopped
+        with stop_periodic(); wake() brings a run forward."""
+        import uuid
+
+        task_id = str(uuid.uuid4())
+        with self._condition:
+            self._periodic_tasks[task_id] = {
+                "func": func,
+                "args": (),
+                "kwargs": {},
+                "next_run": time.time() + max(0.0, delay_s),
+                "is_running": False,
+                "self_scheduled": True,
+                "fallback": fallback_s,
+                # A wake() while the task runs: applied when the run returns its own delay
+                "wake_at": None,
+            }
+            self._condition.notify()
+        return task_id
+
+    def wake(self, task_id: str, delay_s: float = 0.0):
+        """Brings a self-scheduled task's next run forward to delay_s from now, if that is
+        sooner than it is due; never later."""
+        with self._condition:
+            task = self._periodic_tasks.get(task_id)
+            if task is None or not task.get("self_scheduled"):
+                return
+            at = time.time() + max(0.0, delay_s)
+            if task["is_running"]:
+                if task["wake_at"] is None or at < task["wake_at"]:
+                    task["wake_at"] = at
+            elif at < task["next_run"]:
+                task["next_run"] = at
+                self._notify_if_sooner(at)
+
+    def _notify_if_sooner(self, at: float):
+        """Caller holds the condition."""
+        if self._wakeup_at is None or at < self._wakeup_at:
+            self._condition.notify()
+
+    def _dispatch_self_scheduled(self, task: dict):
+        """Caller holds the condition. The next run is set when this one returns, so a run
+        longer than its delay is never skipped or overlapped, only followed at once."""
+        task["is_running"] = True
+        task["next_run"] = float("inf")
+        future = self.executor.submit(task["func"])
+
+        def callback(f, t=task):
+            try:
+                delay = f.result()
+            except BaseException:
+                delay = None
+            if delay is None:
+                delay = t["fallback"]
+            with self._condition:
+                t["is_running"] = False
+                at = time.time() + max(0.0, delay)
+                if t["wake_at"] is not None:
+                    at = min(at, t["wake_at"])
+                    t["wake_at"] = None
+                t["next_run"] = at
+                self._notify_if_sooner(at)
+
+        future.add_done_callback(callback)
+
     def stop_periodic(self, task_id: str):
         """Removes a periodic task and updates the scheduler."""
         with self._condition:
@@ -71,6 +142,12 @@ class TaskManager:
 
                 # SINGLE PASS: Dispatch tasks and calculate the next wakeup time
                 for task in self._periodic_tasks.values():
+                    if task.get("self_scheduled"):
+                        if not task["is_running"] and now >= task["next_run"]:
+                            self._dispatch_self_scheduled(task)
+                        if next_wakeup is None or task["next_run"] < next_wakeup:
+                            next_wakeup = task["next_run"]
+                        continue
                     if now >= task["next_run"]:
                         if not task["is_running"]:
                             task["is_running"] = True
@@ -102,14 +179,17 @@ class TaskManager:
                     break
 
                 # Sleep until the next task is due, or until interrupted
-                if next_wakeup is None:
+                if next_wakeup is None or next_wakeup == float("inf"):
+                    self._wakeup_at = None
                     self._condition.wait()
                 else:
+                    self._wakeup_at = next_wakeup
                     # Recalculate time just before sleeping to account for the few
                     # microseconds spent dispatching tasks in the loop above
                     sleep_time = next_wakeup - time.time()
                     if sleep_time > 0:
                         self._condition.wait(timeout=sleep_time)
+                self._wakeup_at = None
 
     def shutdown(self, wait=True):
         """Kills the scheduler immediately and shuts down the worker pool."""

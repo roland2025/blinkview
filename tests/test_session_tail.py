@@ -24,6 +24,7 @@ from blinkview.core.agent_api import AgentApiError, call_instance
 from blinkview.utils import session_tail
 from blinkview.utils.session_export import line_timestamp
 from blinkview.utils.session_tail import run_tail, setup_tail_parser
+from tests.shared_numba_cache import child_env_numba_cache
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -387,7 +388,7 @@ def test_tail_follows_a_running_blink_across_a_session_rotation(tmp_path):
     env["HOME"] = env["USERPROFILE"] = str(fake_home)
     env["BLINK_PROJECT_ROOT"] = str(tmp_path / "fake_project_root")
     env["PYTHONUNBUFFERED"] = "1"
-    env.pop("NUMBA_CACHE_DIR", None)
+    child_env_numba_cache(env)
 
     gui_log_path = tmp_path / "gui.log"
     procs = []
