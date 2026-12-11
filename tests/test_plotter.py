@@ -1027,3 +1027,128 @@ class TestStoreHolds:
         clock[0] = base + 1_000_000_000 + 2_000_000
         plotter.apply_updates()
         assert plotter._last_update_ns == clock[0]
+
+
+def _plot_of(qtbot, registry, series, split=False):
+    """A plot of `series` ((module, channel) pairs) laid out before any data, as a saved view
+    opens, then one pass of the store's worker."""
+    modules = list(dict.fromkeys(module for module, _ in series))
+    state = {
+        "modules": [m.name_with_device() for m in modules],
+        "is_split": split,
+        "series": [{"module": m.name_with_device(), "index": i} for m, i in series],
+    }
+    w = TelemetryPlotter(make_real_gui_context(registry), state=state)
+    qtbot.addWidget(w)
+    w.resize(800, 600)
+    w.set_split_mode(split)
+    _fill(w)
+    w.apply_updates(force=True)
+    return w
+
+
+def _shading(plotter, plot_item):
+    """(lo, hi, loading) of each shown no-data region."""
+    return [
+        (*item.getRegion(), item._loading) for item in plotter._no_data_items.get(plot_item, []) if item.isVisible()
+    ]
+
+
+def _shaded_whole(plotter, plot_item) -> bool:
+    (view_lo, view_hi), _ = plot_item.viewRange()
+    return any(lo <= view_lo and hi >= view_hi and not loading for lo, hi, loading in _shading(plotter, plot_item))
+
+
+class TestNoDataShading:
+    """Grey marks time a plot shows no rows of: none loaded, hidden by a Clear, or none at all
+    for its modules (wiki:plans/plot-history-pyramid.md, "No-data shading")."""
+
+    @pytest.fixture
+    def modules(self, registry):
+        device = registry.id_registry.get_device("plottertest")
+        sensor = device.get_module("floats")
+        _push_samples(registry, sensor, device)
+        return sensor, device.get_module("idle")
+
+    def test_a_split_plot_whose_module_sent_nothing_is_shaded_whole(self, qtbot, registry, modules):
+        sensor, idle = modules
+        plotter = _plot_of(qtbot, registry, [(sensor, 0), (idle, 0)], split=True)
+        sensor_plot, idle_plot = (s.plot_item for s in plotter.series_list)
+        assert sensor_plot is not idle_plot
+
+        assert _shaded_whole(plotter, idle_plot)
+        history = plotter.histories[sensor]
+        with history.lock:
+            covered_s = history.covered_from_ns() / 1e9
+        [(_, hi, _)] = _shading(plotter, sensor_plot)
+        assert hi == pytest.approx(covered_s, abs=1e-6)
+
+    def test_a_plot_whose_only_module_sent_nothing_is_shaded_whole_in_the_overview_too(self, qtbot, registry, modules):
+        _, idle = modules
+        plotter = _plot_of(qtbot, registry, [(idle, 0)])
+        plot_item = plotter.series_list[0].plot_item
+        assert plot_item is not None
+
+        assert _shaded_whole(plotter, plot_item)
+        plotter._update_overview()
+        assert _shaded_whole(plotter, plotter.overview_plot)
+
+    def test_a_shared_plot_is_shaded_by_its_series_with_rows_not_over_them(self, qtbot, registry, modules):
+        sensor, idle = modules
+        plotter = _plot_of(qtbot, registry, [(sensor, 0), (idle, 0)])
+        plot_item = plotter.series_list[0].plot_item
+        assert all(s.plot_item is plot_item for s in plotter.series_list)
+
+        x, _ = plotter.series_list[0].curve.getData()
+        assert x is not None and len(x) > 0
+        [(_, hi, _)] = _shading(plotter, plot_item)
+        assert hi <= x[0] + 1e-6
+        plotter._update_overview()
+        [(_, ov_hi, _)] = _shading(plotter, plotter.overview_plot)
+        assert ov_hi <= x[0] + 1e-6
+
+    def test_after_a_session_rotation_the_plot_is_shaded_whole_until_rows_arrive(self, qtbot, registry, modules):
+        sensor, _ = modules
+        plotter = _plot_of(qtbot, registry, [(sensor, 0)])
+        plot_item = plotter.series_list[0].plot_item
+        assert not _shaded_whole(plotter, plot_item)
+
+        registry.rotate_session()
+        plotter.apply_updates(force=True)  # the store's rings still hold the old session's rows
+        assert _shaded_whole(plotter, plot_item)
+        assert _shaded_whole(plotter, plotter.overview_plot)
+        _fill(plotter)  # the worker empties them
+        plotter.apply_updates(force=True)
+        assert _shaded_whole(plotter, plot_item)
+
+        _push_samples(registry, sensor, registry.id_registry.get_device("plottertest"), count=5)
+        _fill(plotter)
+        plotter.apply_updates(force=True)
+        assert not _shaded_whole(plotter, plot_item)
+        assert not _shaded_whole(plotter, plotter.overview_plot)
+
+    def test_clear_shades_the_rows_it_hides(self, qtbot, registry, modules):
+        sensor, _ = modules
+        plotter = _plot_of(qtbot, registry, [(sensor, 0)])
+        plot_item = plotter.series_list[0].plot_item
+
+        plotter.clear()
+        plotter.apply_updates(force=True)
+        floor_s = plotter._clear_floor_ns[sensor] / 1e9
+        for item in (plot_item, plotter.overview_plot):
+            [(_, hi, loading)] = _shading(plotter, item)
+            assert hi == pytest.approx(floor_s, abs=1e-6)
+            assert not loading
+
+    def test_time_a_clear_hides_is_not_shaded_as_loading(self, plotter):
+        plotter.apply_updates(force=True)
+        plot_item = plotter.series_list[0].plot_item
+
+        plotter._shade_no_data(plot_item, 2_000_000_000, (), loading=True, floor_ns=3_000_000_000)
+        [(_, hi, loading)] = _shading(plotter, plot_item)
+        assert (hi, loading) == (3.0, False)
+
+        # The floor older than the loaded rows: the time before them is still loading
+        plotter._shade_no_data(plot_item, 2_000_000_000, (), loading=True, floor_ns=1_000_000_000)
+        [(_, hi, loading)] = _shading(plotter, plot_item)
+        assert (hi, loading) == (2.0, True)

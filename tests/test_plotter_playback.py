@@ -1109,3 +1109,48 @@ class TestOwnLevelThroughTheWorker(_FoldRows):
             self._redraw_served(plotter)
             assert series._drawn_kind == SOURCE_FOLD
         assert fold.request_id == 1
+
+
+class TestNoDataShadingInReplay:
+    def test_a_module_that_sent_nothing_is_shaded_whole(self, qtbot, registry, plotter):
+        idle = registry.id_registry.get_device("plottertest").get_module("idle")
+        state = {
+            "modules": [plotter.module.name_with_device(), idle.name_with_device()],
+            "is_split": True,
+            "series": [
+                {"module": plotter.module.name_with_device(), "index": 0},
+                {"module": idle.name_with_device(), "index": 0},
+            ],
+        }
+        w = TelemetryPlotter(make_real_gui_context(registry), state=state)
+        qtbot.addWidget(w)
+        w.resize(800, 600)
+        w.set_split_mode(True)
+        _fill(w)
+        clock = registry.playback_clock
+        clock.enter_replay(clock.bounds_min_ns + 1_000_000_000)
+        w.apply_updates(force=True)
+
+        sensor_plot, idle_plot = (s.plot_item for s in w.series_list)
+        (view_lo, view_hi), _ = idle_plot.viewRange()
+        assert _visible_shading(w, idle_plot, loading=True) == []
+        [(lo, hi)] = _visible_shading(w, idle_plot)
+        assert lo <= view_lo and hi >= view_hi
+        x, _ = w.series_list[0].curve.getData()
+        assert x is not None and len(x) > 0
+        assert all(hi <= x[0] + 1e-6 for _, hi in _visible_shading(w, sensor_plot))
+
+    def test_a_clear_does_not_shade_the_rows_replay_shows(self, plotter):
+        plotter.apply_updates(force=True)
+        plotter.clear()
+        history = plotter.histories[plotter.module]
+        with history.lock:
+            covered_s = history.covered_from_ns() / 1e9
+
+        clock = plotter.gui_context.registry.playback_clock
+        clock.enter_replay(clock.bounds_min_ns + 1_000_000_000)
+        plotter.apply_updates(force=True)
+
+        plot_item = plotter.series_list[0].plot_item
+        [(_, hi)] = _visible_shading(plotter, plot_item)
+        assert hi == pytest.approx(covered_s, abs=1e-6)

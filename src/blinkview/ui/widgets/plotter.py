@@ -1613,8 +1613,10 @@ class TelemetryPlotter(QWidget):
         # Format: { plot_object: [current_min, current_max, has_data_flag] }
         frame_bounds = {}
         # plot item -> (newest "drawn from" time of its series, gaps, loading, spans still being
-        # fetched): what to shade as not loaded
+        # fetched, newest Clear floor): what to shade as not loaded
         no_data = {}
+        # plot item -> whether one of its shown series has rows: one without any is all no data
+        has_rows = {}
 
         # Read before the draws: a window answered during them only causes one more redraw
         for module, window in self.windows.items():
@@ -1627,6 +1629,9 @@ class TelemetryPlotter(QWidget):
             for module in self.modules:
                 history = self._live_history(module)
                 if history is None or history.size == 0:
+                    for s in series_list:
+                        if s.module == module and s.visible and s.plot_item is not None:
+                            has_rows.setdefault(s.plot_item, False)
                     continue
                 floor_ns = 0 if in_replay else self._clear_floor_ns.get(module, 0)
                 kind, window, loading_spans = self._pick_source(module, history, t_min_ns, t_max_ns, num_bins, floor_ns)
@@ -1719,15 +1724,17 @@ class TelemetryPlotter(QWidget):
                             s._last_y_min = None
                             s._last_y_max = None
 
+                    has_rows[s.plot_item] = True
                     shading = no_data.get(s.plot_item)
                     if shading is None:
-                        shading = no_data[s.plot_item] = [0, (), False, ()]
+                        shading = no_data[s.plot_item] = [0, (), False, (), 0]
                     if s._drawn_kind != SOURCE_WINDOW and s._covered_ns:
                         shading[0] = max(shading[0], s._covered_ns)
                         shading[1] += history.gaps
                         shading[2] = shading[2] or (s._drawn_from_pyramid and history.loading)
                     if loading_spans:
                         shading[3] += loading_spans
+                    shading[4] = max(shading[4], floor_ns)
 
                     # Cached bounds count for the frame even when the series wasn't redrawn now
                     if getattr(s, "_last_y_min", None) is not None:
@@ -1744,28 +1751,50 @@ class TelemetryPlotter(QWidget):
                 self._apply_hysteresis_to_plot(p_item, y_min, y_max)
 
             for p_item in {s.plot_item for s in series_list if s.plot_item is not None}:
-                covered, gaps, loading, fetching = no_data.get(p_item, (0, (), False, ()))
-                self._shade_no_data(p_item, covered, gaps, loading, fetching)
+                covered, gaps, loading, fetching, floor = no_data.get(p_item, (0, (), False, (), 0))
+                self._shade_no_data(
+                    p_item, covered, gaps, loading, fetching, floor_ns=floor, empty=has_rows.get(p_item) is False
+                )
 
         finally:
             self.graph_view.blockSignals(False)
 
-    def _shade_no_data(self, plot_item, covered_ns: int, gaps: tuple, loading: bool = False, fetching: tuple = ()):
+    def _shade_no_data(
+        self,
+        plot_item,
+        covered_ns: int,
+        gaps: tuple,
+        loading: bool = False,
+        fetching: tuple = (),
+        floor_ns: int = 0,
+        empty: bool = False,
+    ):
         """Shades the time a plot's data doesn't reach: before `covered_ns`, the newest time one
         of its series is drawn from (rows the store never loaded, or older than the raw ring when
         zoomed in), and the `gaps` the worker skipped. A blank stretch outside them is time the
         device sent nothing. With `loading`, the store is still backfilling that time, and it is
         shaded so, rather than as never loaded. `fetching`: spans (ns) of a view whose raw rows
-        the worker is fetching, shaded as loading."""
+        the worker is fetching, shaded as loading. `floor_ns`: a Clear's floor, before which the
+        rows are hidden. With `empty`, none of the plot's shown series has a row (in this
+        session), so the whole view is shaded."""
         regions = []
-        if covered_ns > 0:
+        if empty or covered_ns > 0 or floor_ns > 0:
             (view_lo, view_hi), _ = plot_item.getViewBox().viewRange()
-            covered_s = covered_ns / 1e9
             # Not unbounded: the item paints its whole rect, however far off screen it reaches
-            regions.append((min(view_lo, covered_s) - max(view_hi - view_lo, 1.0), covered_s, loading))
-            for gap_lo, gap_hi in gaps:
-                if gap_hi > covered_ns:
-                    regions.append((max(gap_lo, covered_ns) / 1e9, gap_hi / 1e9, loading))
+            pad = max(view_hi - view_lo, 1.0)
+            if empty:
+                # Never loading: a module that never sent keeps its history `loading` for good
+                regions.append((view_lo - pad, view_hi + pad, False))
+            else:
+                # The rows a Clear hides read as "sent nothing" when left blank; no backfill
+                # brings them back, so they are not loading either
+                before_loading = loading and covered_ns > floor_ns
+                covered_ns = max(covered_ns, floor_ns)
+                covered_s = covered_ns / 1e9
+                regions.append((min(view_lo, covered_s) - pad, covered_s, before_loading))
+                for gap_lo, gap_hi in gaps:
+                    if gap_hi > covered_ns:
+                        regions.append((max(gap_lo, covered_ns) / 1e9, gap_hi / 1e9, loading))
         for span_lo, span_hi in fetching:
             regions.append((span_lo / 1e9, span_hi / 1e9, True))
 
@@ -1815,8 +1844,11 @@ class TelemetryPlotter(QWidget):
         x_last = float("-inf")
         has_data = False
         covered_max = 0
+        floor_max = 0
         gaps = ()
         loading = False
+        # As _update_plots: shaded whole when none of the shown series has a row
+        shown = has_rows = False
         # As _update_plots: REPLAY ignores a Clear
         in_replay = self._in_replay()
         # Read before the draws: a fold landing during them only causes one more redraw
@@ -1826,12 +1858,15 @@ class TelemetryPlotter(QWidget):
         for module in self.modules:
             history = self._live_history(module)
             if history is None or history.size == 0:
+                shown = shown or any(s.module == module and s.overview_curve and s.visible for s in series_list)
                 continue
             floor_ns = 0 if in_replay else self._clear_floor_ns.get(module, 0)
 
             for s in series_list:
                 if s.module != module or not s.overview_curve or not s.visible:
                     continue
+                shown = has_rows = True
+                floor_max = max(floor_max, floor_ns)
                 out_x = s.ov_x[s.buf_idx]
                 out_y = s.ov_y[s.buf_idx]
                 mode = PLOT_INTERPOLATION_MODE_DISCRETE if s.is_discrete else PLOT_INTERPOLATION_MODE_LINEAR
@@ -1881,7 +1916,9 @@ class TelemetryPlotter(QWidget):
         if has_data:
             self._apply_hysteresis_to_plot(self.overview_plot, ov_min, ov_max, track_view=True)
             self._overview_data_x = (x_first, x_last)
-        self._shade_no_data(self.overview_plot, covered_max, gaps, loading)
+        self._shade_no_data(
+            self.overview_plot, covered_max, gaps, loading, floor_ns=floor_max, empty=shown and not has_rows
+        )
 
         if self.region and self.series_list and self.series_list[0].plot_item:
             v_range = self.series_list[0].plot_item.viewRange()
