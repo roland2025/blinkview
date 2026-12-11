@@ -1396,7 +1396,7 @@ class TelemetryPlotter(QWidget):
 
     def set_split_mode(self, split: bool):
         # Imports pyqtgraph, as the plot's construction does
-        from blinkview.ui.widgets.plot_items import GridAxisItem, LiveCurveItem
+        from blinkview.ui.widgets.plot_items import GridAxisItem, LiveCurveItem, TimeAxisItem
 
         pg = self._pg
         self.is_split = split
@@ -1471,7 +1471,7 @@ class TelemetryPlotter(QWidget):
             shared_plot = self.graph_view.addPlot(
                 row=current_row,
                 col=0,
-                axisItems={"left": GridAxisItem(orientation="left"), "bottom": pg.DateAxisItem(orientation="bottom")},
+                axisItems={"left": GridAxisItem(orientation="left"), "bottom": TimeAxisItem(orientation="bottom")},
             )
 
             _show_y_grid(shared_plot)
@@ -1501,7 +1501,7 @@ class TelemetryPlotter(QWidget):
                     col=0,
                     axisItems={
                         "left": GridAxisItem(orientation="left"),
-                        "bottom": pg.DateAxisItem(orientation="bottom"),
+                        "bottom": TimeAxisItem(orientation="bottom"),
                     },
                 )
                 p.setTitle(title_text)
@@ -2267,29 +2267,34 @@ class TelemetryPlotter(QWidget):
 
     def _update_axis_visibility(self):
         """Shows labels only when paused (not auto-scrolling) to save CPU. A step follow keeps
-        them: its view, and so its labels, change only at a step."""
+        them: its view, and so its labels, change only at a step. While they are hidden so, the
+        tick marks are too (TimeAxisItem.hide_ticks)."""
         show_labels = (
             (not self.is_auto_scroll)
             or self._update_interval_ns >= 250_000_000
             or self.follow_mode == PLOT_FOLLOW_STEP
         )
 
-        # 1. Update the main plots
         if self.series_list:
             # In split mode, we only ever want labels on the bottom-most plot anyway
             if self.is_split:
                 for i, s in enumerate(self.series_list):
                     if s.plot_item:
                         is_bottom = i == len(self.series_list) - 1
-                        # Show values only if it's the bottom plot AND we are paused
-                        s.plot_item.getAxis("bottom").setStyle(showValues=(show_labels and is_bottom))
+                        self._show_time_axis(s.plot_item, show_labels, show_labels and is_bottom)
             elif self.series_list[0].plot_item:
                 # Single plot mode. No plot item yet: restored series before their first data.
-                self.series_list[0].plot_item.getAxis("bottom").setStyle(showValues=show_labels)
+                self._show_time_axis(self.series_list[0].plot_item, show_labels, show_labels)
 
-        # 2. Update the overview plot (Usually keep labels on here for context, or hide if you're hardcore)
+        # Usually keep labels on here for context, or hide if you're hardcore
         if self.overview_plot:
             self.overview_plot.getAxis("bottom").setStyle(showValues=True)
+
+    @staticmethod
+    def _show_time_axis(plot_item, ticks: bool, labels: bool):
+        axis = plot_item.getAxis("bottom")
+        axis.setStyle(showValues=labels)
+        axis.hide_ticks(not ticks)
 
     def _apply_view_range(self, start_time: float, end_time: float, force=False):
         """Safely updates both the region and the main plots without triggering feedback loops."""

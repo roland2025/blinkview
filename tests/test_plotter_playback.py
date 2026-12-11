@@ -408,6 +408,47 @@ def test_step_follow_in_replay_holds_the_view_until_the_playhead_reaches_its_edg
     assert high - low == pytest.approx(duration)
 
 
+def test_step_follow_in_replay_draws_each_curve_whole(plotter):
+    """A live tail (plot_items.LiveCurveItem) is a LIVE step follow's: the newest rows arrive at
+    its right edge. A playhead moves through older rows, and the curve is set whole."""
+    plotter.set_follow_mode("step")
+    plotter.apply_updates(force=True)
+    clock = plotter.gui_context.registry.playback_clock
+    clock.enter_replay(clock.bounds_min_ns + 1_000_000_000)
+    clock.play(speed=1.0)
+    for _ in range(3):
+        clock.tick(plotter.gui_context.registry.now_ns())
+        plotter.apply_updates(force=True)
+        curve = plotter.series_list[0].curve
+        assert curve.live_points() == 0
+        x, _ = curve.getData()
+        assert x is not None and len(x) > 0
+
+
+def test_scroll_in_replay_keeps_the_time_axis_range_while_its_labels_are_hidden(plotter, qapp):
+    """A fast scroll hides the time labels and tick marks in REPLAY as in LIVE; the axis keeps the
+    view's range without working out ticks, and shows the labels for it when they come back."""
+    plotter.show()
+    plotter.set_follow_mode("scroll")
+    plotter._on_freq_changed("15 Hz")
+    plotter.apply_updates(force=True)
+    clock = plotter.gui_context.registry.playback_clock
+    clock.enter_replay(clock.bounds_min_ns + 500_000_000)
+    clock.play(speed=1.0)
+    axis = plotter.series_list[0].plot_item.getAxis("bottom")
+    for _ in range(3):
+        clock.seek(clock.current_ts_ns + 200_000_000)
+        plotter.apply_updates(force=True)
+        qapp.processEvents()
+        assert not axis.style["showValues"] and axis._ticks_hidden
+        assert axis.range == axis.linkedView().viewRange()[0]
+
+    plotter.set_follow_mode("step")
+    qapp.processEvents()
+    assert axis.style["showValues"] and not axis._ticks_hidden
+    assert axis.range == axis.linkedView().viewRange()[0]
+
+
 def test_replay_follow_window_reaches_one_sample_past_each_displayed_edge(small_ring_plotter):
     """Regression test: the REPLAY-follow fetch used to request exactly the span later applied
     as the view range, so nb_slice_and_downsample_linear's edge-snap logic (which needs one real

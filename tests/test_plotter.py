@@ -757,6 +757,114 @@ class TestYGrid:
         assert widgets[0][0].grab().toImage() == widgets[1][0].grab().toImage()
 
 
+class TestHiddenTimeAxis:
+    """While a fast scroll hides the main plots' time labels, their tick marks go too, and a new
+    range is only stored: no ticks are worked out for each redraw (plot_items.TimeAxisItem)."""
+
+    @pytest.fixture
+    def scroll(self, qtbot, registry):
+        return TestLiveTail.live_plot(qtbot, registry, "scroll")
+
+    @staticmethod
+    def _bottoms(plotter):
+        return list(dict.fromkeys(s.plot_item.getAxis("bottom") for s in plotter.series_list))
+
+    @staticmethod
+    def _count_tick_values(monkeypatch):
+        import pyqtgraph as pg
+
+        calls = []
+        tick_values = pg.DateAxisItem.tickValues
+
+        def counted(self, *args):
+            calls.append(self)
+            return tick_values(self, *args)
+
+        monkeypatch.setattr(pg.DateAxisItem, "tickValues", counted)
+        return calls
+
+    @staticmethod
+    def _specs(axis):
+        from qtpy.QtGui import QPainter, QPicture
+
+        picture = QPicture()
+        painter = QPainter(picture)
+        try:
+            return axis.generateDrawSpecs(painter)
+        finally:
+            painter.end()
+
+    @pytest.mark.parametrize("split", [False, True])
+    def test_scrolling_works_out_no_ticks(self, qapp, monkeypatch, scroll, split):
+        scroll.set_split_mode(split)
+        scroll.apply_updates(force=True)
+        qapp.processEvents()
+        axes = self._bottoms(scroll)
+        assert all(not a.style["showValues"] and a._ticks_hidden for a in axes)
+        calls = self._count_tick_values(monkeypatch)
+        ranges = []
+        for _ in range(5):
+            TestLiveTail._tick(scroll)
+            qapp.processEvents()
+            ranges.append(list(axes[0].range))
+        assert not [a for a in calls if a in axes]
+        # The view moved, and the axes kept its range
+        assert ranges[0] != ranges[-1]
+        for axis in axes:
+            assert axis.range == axis.linkedView().viewRange()[0]
+            _, ticks, texts = self._specs(axis)
+            assert ticks == [] and texts == []
+        assert len(axes) == (2 if split else 1)
+
+    @pytest.mark.parametrize("split", [False, True])
+    def test_labels_come_back_for_the_current_range(self, qapp, scroll, split):
+        scroll.set_split_mode(split)
+        scroll.apply_updates(force=True)
+        qapp.processEvents()
+        hidden_heights = [a.height() for a in self._bottoms(scroll)]
+        for _ in range(3):
+            TestLiveTail._tick(scroll)
+        scroll.set_follow_mode("step")
+        scroll.apply_updates(force=True)
+        qapp.processEvents()
+        axes = self._bottoms(scroll)
+        bottom = axes[-1]
+        assert bottom.style["showValues"]
+        assert bottom.range == bottom.linkedView().viewRange()[0]
+        _, ticks, texts = self._specs(bottom)
+        assert ticks and texts
+        # The labels' room is pyqtgraph's: as tall as a plain axis showing them
+        import pyqtgraph as pg
+
+        plain = pg.DateAxisItem(orientation="bottom")
+        assert bottom.height() == plain.height() > hidden_heights[-1]
+        # Split plots above the bottom one keep their tick marks without labels
+        for axis in axes[:-1]:
+            assert not axis.style["showValues"]
+            _, ticks, texts = self._specs(axis)
+            assert ticks and not texts
+
+    def test_a_paused_plot_shows_them(self, qapp, scroll):
+        scroll.set_autoscroll(False)
+        qapp.processEvents()
+        (axis,) = self._bottoms(scroll)
+        assert axis.style["showValues"] and not axis._ticks_hidden
+        _, ticks, texts = self._specs(axis)
+        assert ticks and texts
+
+    def test_an_x_grid_keeps_the_ticks(self, monkeypatch, qapp, scroll):
+        plot = scroll.series_list[0].plot_item
+        plot.showGrid(x=True, y=True)
+        axis = plot.getAxis("bottom")
+        assert axis._ticks_hidden
+        calls = self._count_tick_values(monkeypatch)
+        TestLiveTail._tick(scroll)
+        qapp.processEvents()
+        assert axis in calls
+        _, ticks, _ = self._specs(axis)
+        assert ticks
+
+
 class TestApplyViewRange:
     def test_enforces_a_minimum_span(self, plotter):
         plotter.apply_updates(force=True)
@@ -1343,6 +1451,10 @@ class TestLiveTail:
     @pytest.fixture
     def step(self, qtbot, registry):
         """A shown plot of two channels, 6 s of rows 10 ms apart up to now, on a step follow."""
+        return self.live_plot(qtbot, registry, "step")
+
+    @classmethod
+    def live_plot(cls, qtbot, registry, follow):
         gui_context = make_real_gui_context(registry)
         device = registry.id_registry.get_device("plottertest")
         module = device.get_module("waves")
@@ -1352,11 +1464,11 @@ class TestLiveTail:
         plotter.resize(900, 600)
         plotter.module, plotter.device = module, device
         plotter._newest_ns = registry.now_ns() - 6_000_000_000
-        self._push(plotter, 600)
+        cls._push(plotter, 600)
         _fill(plotter)
         plotter.show()
         qtbot.waitExposed(plotter)
-        plotter.set_follow_mode("step")
+        plotter.set_follow_mode(follow)
         plotter._on_freq_changed("15 Hz")
         plotter.apply_updates(force=True)
         assert len(plotter.series_list) == 2

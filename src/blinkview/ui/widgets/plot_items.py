@@ -7,6 +7,7 @@
 """pyqtgraph items of the TelemetryPlotter (ui/widgets/plotter.py). Imported when a plot is built,
 as pyqtgraph itself is."""
 
+import math
 import weakref
 
 import numpy as np
@@ -276,3 +277,44 @@ class _GridLines(QGraphicsItem):
         for pen, start, end in specs:
             p.setPen(pen)
             p.drawLine(start, end)
+
+
+class TimeAxisItem(pg.DateAxisItem):
+    """A main plot's time axis. While its tick marks are hidden (hide_ticks), along with its
+    labels, it draws its line only and a new range just stores it: a scrolling view's range
+    changes on every redraw, and DateAxisItem worked out its ticks for each one, ~0.5 ms a tick
+    at 15 Hz (wiki:reports/plot-scroll-profile), for marks a reader can't place in time without
+    labels. Its height stays pyqtgraph's for hidden labels, so they come back as before. A grid,
+    which the ticks draw, keeps them."""
+
+    _ticks_hidden = False
+
+    def hide_ticks(self, hidden: bool):
+        if hidden == self._ticks_hidden:
+            return
+        self._ticks_hidden = hidden
+        self.picture = None
+        self.update()
+
+    def _line_only(self) -> bool:
+        return self._ticks_hidden and not self.style["showValues"] and self.grid is False
+
+    def setRange(self, mn: float, mx: float):
+        if not self._line_only():
+            super().setRange(mn, mx)
+            return
+        if not (math.isfinite(mn) and math.isfinite(mx)):
+            raise ValueError(f"Not setting range to [{mn}, {mx}]")
+        # The line doesn't depend on it: the picture stays, for the ticks shown again
+        self.range = [mn, mx]
+
+    def generateDrawSpecs(self, p):
+        if not self._line_only():
+            return super().generateDrawSpecs(p)
+        # Given tick levels, none, are used instead of working them out
+        levels = self._tickLevels
+        self._tickLevels = []
+        try:
+            return super().generateDrawSpecs(p)
+        finally:
+            self._tickLevels = levels
