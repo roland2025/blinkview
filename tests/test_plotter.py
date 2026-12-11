@@ -593,6 +593,170 @@ class TestAxisVisibility:
         assert bottom.style["showValues"] is True
 
 
+class TestYGrid:
+    """The y grid's lines are stroked by a child of the left axis (plot_items.GridAxisItem), so the
+    axis' cached pixmap holds its labels' strip only, not one the size of the plot."""
+
+    @pytest.fixture
+    def shown(self, qtbot, plotter):
+        plotter.show()
+        qtbot.waitExposed(plotter)
+        plotter.apply_updates(force=True)
+        return plotter
+
+    @staticmethod
+    def _plots(plotter):
+        return list(dict.fromkeys(s.plot_item for s in plotter.series_list))
+
+    @staticmethod
+    def _grid_ys(axis):
+        """Scene y of each grid line, with its alpha."""
+        lines = []
+        for pen, start, end in axis.grid_specs():
+            assert start.y() == end.y()
+            lines.append((round(axis.mapToScene(start).y(), 3), pen.color().alpha()))
+        return lines
+
+    @staticmethod
+    def _tick_ys(axis):
+        """Scene y of each tick value pyqtgraph's grid would draw a line at."""
+        from qtpy.QtCore import QPointF
+
+        vb = axis.linkedView()
+        lo, hi = vb.viewRange()[1]
+        ys = set()
+        for _, values in axis.tickValues(lo, hi, axis.size().height()):
+            for v in values:
+                ys.add(round(vb.mapViewToScene(QPointF(0, v)).y(), 3))
+        return ys
+
+    @pytest.mark.parametrize("split", [False, True])
+    def test_lines_are_at_the_y_ticks_across_the_view(self, shown, split):
+        shown.set_split_mode(split)
+        shown.apply_updates(force=True)
+        for plot in self._plots(shown):
+            axis = plot.getAxis("left")
+            vb_rect = plot.vb.sceneBoundingRect()
+            lines = self._grid_ys(axis)
+            assert lines
+            assert {y for y, _ in lines} == self._tick_ys(axis)
+            # Major lines stronger than minor ones, as pyqtgraph's grid draws them
+            assert max(a for _, a in lines) > min(a for _, a in lines) > 0
+            for pen, start, end in axis.grid_specs():
+                xs = sorted((axis.mapToScene(start).x(), axis.mapToScene(end).x()))
+                assert xs[0] <= vb_rect.left() + 1
+                assert xs[1] >= vb_rect.right() - 1
+
+    def test_axis_keeps_its_own_strip_and_the_lines_cover_the_view(self, shown):
+        from qtpy.QtWidgets import QGraphicsItem
+
+        from blinkview.ui.widgets.plot_items import GridAxisItem
+
+        plot = self._plots(shown)[0]
+        axis = plot.getAxis("left")
+        assert isinstance(axis, GridAxisItem)
+        assert axis.cacheMode() == QGraphicsItem.CacheMode.DeviceCoordinateCache
+        assert axis.mapRectToScene(axis.boundingRect()).width() <= axis.width() + 1
+        lines = axis._grid_lines
+        assert lines.isVisible()
+        assert lines.mapRectToScene(lines.boundingRect()).contains(plot.vb.sceneBoundingRect())
+
+    def test_a_new_y_range_moves_the_lines(self, shown):
+        plot = self._plots(shown)[0]
+        axis = plot.getAxis("left")
+        plot.setYRange(-10, 10, padding=0)
+        before = self._grid_ys(axis)
+        plot.setYRange(-1000, 3000, padding=0)
+        after = self._grid_ys(axis)
+        assert after != before
+        assert {y for y, _ in after} == self._tick_ys(axis)
+
+    def test_a_resized_plot_moves_the_lines_rect(self, qtbot, shown):
+        plot = self._plots(shown)[0]
+        lines = plot.getAxis("left")._grid_lines
+        before = lines.mapRectToScene(lines.boundingRect())
+        shown.resize(shown.width() + 120, shown.height() + 80)
+        qtbot.waitUntil(lambda: lines.mapRectToScene(lines.boundingRect()) != before)
+        assert lines.mapRectToScene(lines.boundingRect()).contains(plot.vb.sceneBoundingRect())
+
+    def test_grid_off_draws_no_lines(self, shown):
+        plot = self._plots(shown)[0]
+        axis = plot.getAxis("left")
+        plot.showGrid(x=False, y=False)
+        assert axis.grid_specs() == ()
+        assert axis._grid_lines.boundingRect().isEmpty()
+        plot.showGrid(x=False, y=True)
+        assert axis.grid_specs()
+
+    @pytest.mark.parametrize("split", [False, True])
+    def test_looks_as_the_axis_drew_its_grid_itself(self, qapp, monkeypatch, shown, split):
+        """Same pixels as pyqtgraph's axis drawing its grid itself, uncached. (Cached, as the
+        plots had it, lines moved by a device pixel at fractional DPRs.)"""
+        from qtpy.QtWidgets import QGraphicsItem
+
+        from blinkview.ui.widgets.plot_items import GridAxisItem
+
+        shown.set_split_mode(split)
+        shown.apply_updates(force=True)
+        plots = self._plots(shown)
+        # Only the grid: the curves, legend and shading are not part of the comparison
+        for plot in plots:
+            for item in plot.vb.addedItems:
+                item.setVisible(False)
+            if plot.legend is not None:
+                plot.legend.setVisible(False)
+        qapp.processEvents()
+        got = shown.graph_view.grab().toImage()
+
+        monkeypatch.setattr(GridAxisItem, "_grid_shown", lambda self: False)
+        for plot in plots:
+            axis = plot.getAxis("left")
+            axis.setCacheMode(QGraphicsItem.CacheMode.NoCache)
+            axis.prepareGeometryChange()
+            axis.picture = None
+            axis.update()
+        qapp.processEvents()
+        want = shown.graph_view.grab().toImage()
+        for plot in plots:
+            axis = plot.getAxis("left")
+            assert axis._grid_lines.boundingRect().isEmpty()
+            assert axis.boundingRect().contains(axis.mapRectFromScene(plot.vb.sceneBoundingRect()))
+        assert got == want
+
+    def test_a_line_on_the_views_edge_is_drawn_as_pyqtgraph_draws_it(self, qapp, qtbot):
+        """Qt strokes a line on the view's top edge on the pixel row above the view: the lines'
+        rect reaches a pixel past the view."""
+        import pyqtgraph as pg
+        from qtpy.QtWidgets import QGraphicsItem
+
+        from blinkview.ui.widgets.plot_items import GridAxisItem
+
+        widgets = []
+        for axis_cls in (pg.AxisItem, GridAxisItem):
+            w = pg.GraphicsLayoutWidget()
+            qtbot.addWidget(w)
+            w.resize(900, 700)
+            p = w.addPlot(
+                axisItems={"left": axis_cls(orientation="left"), "bottom": pg.DateAxisItem(orientation="bottom")}
+            )
+            p.showGrid(x=False, y=True)
+            p.getAxis("left").setWidth(65)
+            if axis_cls is GridAxisItem:
+                p.getAxis("left").setCacheMode(QGraphicsItem.CacheMode.DeviceCoordinateCache)
+            p.setYRange(-0.003, 0.004, padding=0)
+            w.show()
+            qtbot.waitExposed(w)
+            widgets.append((w, p))
+        qapp.processEvents()
+        _, (_, p) = widgets
+        axis = p.getAxis("left")
+        top = p.vb.sceneBoundingRect().top()
+        assert top == round(top)
+        line_ys = [round(axis.mapToScene(spec[1]).y(), 6) for spec in axis.grid_specs()]
+        assert top in line_ys, (top, sorted(line_ys))
+        assert widgets[0][0].grab().toImage() == widgets[1][0].grab().toImage()
+
+
 class TestApplyViewRange:
     def test_enforces_a_minimum_span(self, plotter):
         plotter.apply_updates(force=True)

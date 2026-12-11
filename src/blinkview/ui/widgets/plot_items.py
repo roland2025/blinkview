@@ -7,11 +7,14 @@
 """pyqtgraph items of the TelemetryPlotter (ui/widgets/plotter.py). Imported when a plot is built,
 as pyqtgraph itself is."""
 
+import weakref
+
 import numpy as np
 import pyqtgraph as pg
 from pyqtgraph import functions as fn
-from qtpy.QtCore import QRectF
-from qtpy.QtGui import QPainterPath
+from qtpy.QtCore import QRectF, Qt
+from qtpy.QtGui import QPainter, QPainterPath, QPicture
+from qtpy.QtWidgets import QGraphicsItem
 
 # Room around a repainted tail, in pixels: a 1 px pen, its half-pixel end caps, and the line
 # Qt's stroker draws from the last point it drew when the points before were under a pixel apart
@@ -150,3 +153,126 @@ def _data_rect(x: np.ndarray, y: np.ndarray) -> QRectF:
     else:
         y_lo = y_hi = 0.0
     return QRectF(x_lo, y_lo, x_hi - x_lo, y_hi - y_lo)
+
+
+class GridAxisItem(pg.AxisItem):
+    """A y axis whose grid lines (setGrid) are stroked by a child item, _GridLines, instead of
+    being part of the axis' own picture. With them the axis spans the whole plot, so its cached
+    pixmap (_show_y_grid in plotter.py) was a plot-sized one, blitted with alpha on every repaint
+    of the plot: ~1.3 ms a tick at 15 Hz on a 4K plot (wiki:reports/plot-scroll-profile).
+    Uncached it replayed its labels' text on every repaint, ~3 ms a plot
+    (wiki:findings/blinkview/py-plotter-y-grid-uncached-axis-repaint-cost.md). Now the cache
+    holds the labels' strip only, and the few lines are stroked as they are.
+
+    The lines are pyqtgraph's own: generateDrawSpecs works out the grid's tick lines as for a
+    grid it draws itself, and hands them to the child item, in the axis' coordinates."""
+
+    # Set before AxisItem.__init__ clears the picture the first time
+    _grid_lines = None
+    _grid_specs = ()
+
+    def __init__(self, orientation="left", **kwargs):
+        super().__init__(orientation, **kwargs)
+        self._grid_lines = _GridLines(self)
+
+    # pyqtgraph clears the picture wherever the axis' drawing changes (range, size, style, pen,
+    # ticks): the grid lines are redrawn with it
+    @property
+    def picture(self):
+        return self._axis_picture
+
+    @picture.setter
+    def picture(self, picture):
+        self._axis_picture = picture
+        if picture is None and self._grid_lines is not None:
+            self._grid_lines.follow_axis()
+
+    def grid_specs(self) -> list:
+        """(pen, start, end) of each grid line, in the axis' coordinates."""
+        self._build_picture()
+        return self._grid_specs
+
+    def paint(self, p, opt, widget):
+        self._build_picture()
+        self.picture.play(p)
+
+    def _build_picture(self):
+        """AxisItem.paint's picture: the grid lines' item may need them first."""
+        if self.picture is not None:
+            return
+        picture = QPicture()
+        painter = QPainter(picture)
+        try:
+            if self.style["tickFont"]:
+                painter.setFont(self.style["tickFont"])
+            specs = self.generateDrawSpecs(painter)
+            if specs is not None:
+                self.drawPicture(painter, *specs)
+        finally:
+            painter.end()
+        self._axis_picture = picture
+
+    def generateDrawSpecs(self, p):
+        specs = super().generateDrawSpecs(p)
+        if specs is None or not self._grid_shown():
+            self._grid_specs = ()
+            return specs
+        axis_spec, tick_specs, text_specs = specs
+        self._grid_specs = tick_specs
+        return axis_spec, [], text_specs
+
+    def boundingRect(self):
+        if not self._grid_shown():
+            return super().boundingRect()
+        # The rect pyqtgraph gives an axis with a grid, without the view: the two share their
+        # extent along the axis, so the labels it lets through are the same
+        return self.mapRectFromParent(self.geometry())
+
+    def grid_rect(self) -> QRectF:
+        """The rect pyqtgraph gives an axis with a grid: its own and the view's."""
+        view = self.linkedView()
+        rect = self.mapRectFromParent(self.geometry())
+        if view is None:
+            return rect
+        return rect | view.mapRectToItem(self, view.boundingRect())
+
+    def _grid_shown(self) -> bool:
+        return self.grid is not False and self.linkedView() is not None
+
+
+class _GridLines(QGraphicsItem):
+    """The grid lines of a GridAxisItem, a child of it: drawn after it, over the view, as
+    pyqtgraph draws an axis' grid. Clipped to the rect the axis' cached pixmap covered: the
+    axis' and the view's, and the pixel around them where Qt puts a line on their edge."""
+
+    def __init__(self, axis: GridAxisItem):
+        super().__init__(axis)
+        self._axis = weakref.ref(axis)
+        self._rect = QRectF()
+
+    def follow_axis(self):
+        """The axis' drawing changed: repaint, over the rect the axis spans now."""
+        axis = self._axis()
+        if axis is None:
+            return
+        rect = axis.grid_rect().adjusted(-1, -1, 1, 1) if axis._grid_shown() else QRectF()
+        if rect != self._rect:
+            self.prepareGeometryChange()
+            self._rect = rect
+        self.update()
+
+    def boundingRect(self):
+        return self._rect
+
+    def paint(self, p, opt, widget=None):
+        axis = self._axis()
+        if axis is None:
+            return
+        specs = axis.grid_specs()
+        if not specs:
+            return
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, False)
+        p.setClipRect(self._rect.toAlignedRect(), Qt.ClipOperation.IntersectClip)
+        for pen, start, end in specs:
+            p.setPen(pen)
+            p.drawLine(start, end)

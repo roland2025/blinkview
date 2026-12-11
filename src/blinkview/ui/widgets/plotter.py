@@ -159,9 +159,10 @@ def _release_histories(gui_context, histories: dict, hold_interval: list, window
 
 
 def _show_y_grid(plot_item: "pg.PlotItem") -> None:
-    """Horizontal grid lines, drawn by the left axis across the whole plot area. Without a
-    cache every curve redraw replays the axis' QPicture under it: ~3 ms per plot row, most of
-    a split plot's repaint. Cached, it re-renders only when the y range or size changes."""
+    """Horizontal grid lines across the plot area, from the left axis (a GridAxisItem). Without
+    a cache every curve redraw replays the axis' labels' QPicture: ~3 ms per plot row, most of a
+    split plot's repaint. Cached, they re-render only when the y range or size changes; the
+    lines themselves are stroked on each repaint, which costs less than blitting them."""
     plot_item.showGrid(x=False, y=True)
     plot_item.getAxis("left").setCacheMode(QGraphicsItem.CacheMode.DeviceCoordinateCache)
 
@@ -1395,7 +1396,7 @@ class TelemetryPlotter(QWidget):
 
     def set_split_mode(self, split: bool):
         # Imports pyqtgraph, as the plot's construction does
-        from blinkview.ui.widgets.plot_items import LiveCurveItem
+        from blinkview.ui.widgets.plot_items import GridAxisItem, LiveCurveItem
 
         pg = self._pg
         self.is_split = split
@@ -1468,7 +1469,9 @@ class TelemetryPlotter(QWidget):
         if not self.is_split:
             # SINGLE PLOT MODE
             shared_plot = self.graph_view.addPlot(
-                row=current_row, col=0, axisItems={"bottom": pg.DateAxisItem(orientation="bottom")}
+                row=current_row,
+                col=0,
+                axisItems={"left": GridAxisItem(orientation="left"), "bottom": pg.DateAxisItem(orientation="bottom")},
             )
 
             _show_y_grid(shared_plot)
@@ -1494,7 +1497,12 @@ class TelemetryPlotter(QWidget):
             if self.is_split:
                 # MULTI-PLOT MODE (One per channel)
                 p = self.graph_view.addPlot(
-                    row=current_row + i, col=0, axisItems={"bottom": pg.DateAxisItem(orientation="bottom")}
+                    row=current_row + i,
+                    col=0,
+                    axisItems={
+                        "left": GridAxisItem(orientation="left"),
+                        "bottom": pg.DateAxisItem(orientation="bottom"),
+                    },
                 )
                 p.setTitle(title_text)
                 p.enableAutoRange(axis="y", enable=False)
