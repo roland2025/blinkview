@@ -14,7 +14,7 @@ import numpy as np
 import pyqtgraph as pg
 from pyqtgraph import functions as fn
 from qtpy.QtCore import QRectF, Qt
-from qtpy.QtGui import QPainter, QPainterPath, QPicture
+from qtpy.QtGui import QPainter, QPainterPath, QPen, QPicture, QTransform
 from qtpy.QtWidgets import QGraphicsItem
 
 # Room around a repainted tail, in pixels: a 1 px pen, its half-pixel end caps, and the line
@@ -157,13 +157,14 @@ def _data_rect(x: np.ndarray, y: np.ndarray) -> QRectF:
 
 
 class GridAxisItem(pg.AxisItem):
-    """A y axis whose grid lines (setGrid) are stroked by a child item, _GridLines, instead of
+    """A y axis whose grid lines (setGrid) are drawn by a child item, _GridLines, instead of
     being part of the axis' own picture. With them the axis spans the whole plot, so its cached
     pixmap (_show_y_grid in plotter.py) was a plot-sized one, blitted with alpha on every repaint
     of the plot: ~1.3 ms a tick at 15 Hz on a 4K plot (wiki:reports/plot-scroll-profile).
     Uncached it replayed its labels' text on every repaint, ~3 ms a plot
     (wiki:findings/blinkview/py-plotter-y-grid-uncached-axis-repaint-cost.md). Now the cache
-    holds the labels' strip only, and the few lines are stroked as they are.
+    holds the labels' strip only, and the few lines are filled as they are, each a rect of the
+    pixels Qt would stroke for it.
 
     The lines are pyqtgraph's own: generateDrawSpecs works out the grid's tick lines as for a
     grid it draws itself, and hands them to the child item, in the axis' coordinates."""
@@ -250,6 +251,9 @@ class _GridLines(QGraphicsItem):
         super().__init__(axis)
         self._axis = weakref.ref(axis)
         self._rect = QRectF()
+        # What paint fills for the axis' grid specs at a device transform, and that key
+        self._fills = []
+        self._fills_key = None
 
     def follow_axis(self):
         """The axis' drawing changed: repaint, over the rect the axis spans now."""
@@ -274,9 +278,55 @@ class _GridLines(QGraphicsItem):
             return
         p.setRenderHint(QPainter.RenderHint.Antialiasing, False)
         p.setClipRect(self._rect.toAlignedRect(), Qt.ClipOperation.IntersectClip)
-        for pen, start, end in specs:
-            p.setPen(pen)
-            p.drawLine(start, end)
+        to_device = p.deviceTransform()
+        key = (specs, to_device)
+        if self._fills_key is None or self._fills_key[0] is not specs or self._fills_key[1] != to_device:
+            self._fills = _line_fills(specs, to_device)
+            self._fills_key = key
+        for rect, color, pen, start, end in self._fills:
+            if rect is not None:
+                p.fillRect(rect, color)
+            else:
+                p.setPen(pen)
+                p.drawLine(start, end)
+
+
+def _line_fills(specs, to_device: QTransform) -> list:
+    """(rect, color, None, None, None) to fill for each grid line, or (None, None, pen, start,
+    end) to stroke one that isn't a horizontal hairline.
+
+    The rect holds the pixels Qt's aliased stroker gives a horizontal hairline. The stroker
+    blends them one by one: ~1.2 ms a repaint for a 4K plot's lines (wiki:reports/plot-step-tail),
+    more than the blit of the plot-sized pixmap they replace. Filled, ~0.05 ms."""
+    from_device, invertible = to_device.inverted()
+    plain = invertible and to_device.type() in _NO_ROTATION
+    fills = []
+    for pen, start, end in specs:
+        a, b = to_device.map(start), to_device.map(end)
+        if plain and a.y() == b.y() and _hairline(pen):
+            left = math.floor(min(a.x(), b.x()))
+            width = math.floor(max(a.x(), b.x())) - left + 1
+            rect = from_device.mapRect(QRectF(left, math.floor(a.y()), width, 1))
+            fills.append((rect, pen.color(), None, None, None))
+        else:
+            fills.append((None, None, pen, start, end))
+    return fills
+
+
+_NO_ROTATION = (
+    QTransform.TransformationType.TxNone,
+    QTransform.TransformationType.TxTranslate,
+    QTransform.TransformationType.TxScale,
+)
+
+
+def _hairline(pen: QPen) -> bool:
+    """A solid pen one device pixel wide, whatever the painter's transform."""
+    return (
+        pen.style() == Qt.PenStyle.SolidLine
+        and pen.brush().style() == Qt.BrushStyle.SolidPattern
+        and (pen.widthF() == 0 or (pen.isCosmetic() and pen.widthF() == 1))
+    )
 
 
 class TimeAxisItem(pg.DateAxisItem):

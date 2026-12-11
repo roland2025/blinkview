@@ -723,6 +723,50 @@ class TestYGrid:
             assert axis.boundingRect().contains(axis.mapRectFromScene(plot.vb.sceneBoundingRect()))
         assert got == want
 
+    @pytest.mark.parametrize("scale", [1.0, 1.25, 1.5, 2.0])
+    def test_filled_lines_have_the_stroked_lines_pixels(self, qapp, scale):
+        """The lines are filled rects (plot_items._line_fills): the pixels Qt's aliased stroker
+        gives them, at any DPR's scale and any offset."""
+        import numpy as np
+        import pyqtgraph as pg
+        from qtpy.QtCore import QPointF
+        from qtpy.QtGui import QImage, QPainter, QTransform
+
+        from blinkview.ui.widgets.plot_items import _line_fills
+
+        pen = pg.AxisItem("left").tickPen()
+        rng = np.random.default_rng(7)
+        specs = []
+        for _ in range(60):
+            y = float(rng.uniform(2, 40))
+            xa, xb = float(rng.uniform(1, 20)), float(rng.uniform(30, 70))
+            if rng.random() < 0.4:  # on the pixel grid, where rounding could go either way
+                y, xa, xb = round(y * 4) / 4, round(xa * 2) / 2, round(xb * 2) / 2
+            if rng.random() < 0.5:
+                xa, xb = xb, xa
+            specs.append((pen, QPointF(xa, y), QPointF(xb, y)))
+
+        def draw(offset, fill):
+            img = QImage(200, 120, QImage.Format.Format_ARGB32_Premultiplied)
+            img.fill(0)
+            painter = QPainter(img)
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
+            painter.setTransform(QTransform(scale, 0, 0, scale, *offset))
+            if fill:
+                fills = _line_fills(specs, painter.deviceTransform())
+                assert all(rect is not None for rect, *_ in fills)
+                for rect, color, *_ in fills:
+                    painter.fillRect(rect, color)
+            else:
+                for p, start, end in specs:
+                    painter.setPen(p)
+                    painter.drawLine(start, end)
+            painter.end()
+            return img
+
+        for offset in [(0.0, 0.0), (0.5, 0.5), (0.37, 0.81), (3.0, 1.25)]:
+            assert draw(offset, fill=True) == draw(offset, fill=False), offset
+
     def test_a_line_on_the_views_edge_is_drawn_as_pyqtgraph_draws_it(self, qapp, qtbot):
         """Qt strokes a line on the view's top edge on the pixel row above the view: the lines'
         rect reaches a pixel past the view."""

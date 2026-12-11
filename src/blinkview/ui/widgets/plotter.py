@@ -162,7 +162,7 @@ def _show_y_grid(plot_item: "pg.PlotItem") -> None:
     """Horizontal grid lines across the plot area, from the left axis (a GridAxisItem). Without
     a cache every curve redraw replays the axis' labels' QPicture: ~3 ms per plot row, most of a
     split plot's repaint. Cached, they re-render only when the y range or size changes; the
-    lines themselves are stroked on each repaint, which costs less than blitting them."""
+    lines themselves are filled on each repaint, which costs less than blitting them."""
     plot_item.showGrid(x=False, y=True)
     plot_item.getAxis("left").setCacheMode(QGraphicsItem.CacheMode.DeviceCoordinateCache)
 
