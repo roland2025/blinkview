@@ -28,6 +28,10 @@ from blinkview.ui.widgets.message_box import MessageBox
 from blinkview.ui.widgets.plotter import (
     RENDERER_IMPLOT,
     RENDERER_PYQTGRAPH,
+    SOURCE_FOLD,
+    SOURCE_PYRAMID,
+    SOURCE_RING,
+    SOURCE_WINDOW,
     VIEW_SAVE_DELAY_MS,
     TelemetryPlotter,
 )
@@ -112,8 +116,9 @@ def make_plotter(qapp, qtbot, gui_context):
             shiboken6.delete(w)
 
 
-@pytest.fixture
+@pytest.fixture(autouse=True)
 def no_dialogs(monkeypatch):
+    """A canvas failure's warning is modal: shown for real it would hang the run."""
     shown = []
     monkeypatch.setattr(MessageBox, "warning", lambda *args, **kwargs: shown.append(args))
     return shown
@@ -310,20 +315,35 @@ class TestSwitching:
     def test_in_the_background_the_canvas_draws_at_most_25_hz(self, make_plotter, registry):
         """The NVIDIA driver presents a background GL window at ~30 fps and busy-waits on faster
         frames: a 60 Hz plot behind another app burnt a whole core."""
+        import time
+
         plotter = make_plotter(_state(registry, renderer=RENDERER_IMPLOT, update_freq="120 Hz"))
         canvas = plotter._canvas
         canvas._on_app_state(Qt.ApplicationState.ApplicationActive)  # no window is active under pytest
-        assert canvas._timer.interval() == 1000 // 120
+        canvas._last_paint_s = time.perf_counter()
+        assert canvas.effective_rate_hz() == 120
+        assert canvas._frame_wait_s() == 0.0
 
         canvas._on_app_state(Qt.ApplicationState.ApplicationInactive)
-        assert canvas._timer.interval() == 1000 // 25
+        assert canvas.effective_rate_hz() == 25
+        assert 0.0 < canvas._frame_wait_s() <= 1 / 25
         canvas.set_rate_hz(10)  # already under the cap
-        assert canvas._timer.interval() == 1000 // 10
-        canvas.set_rate_hz(60)
-        assert canvas._timer.interval() == 1000 // 25
+        assert canvas.effective_rate_hz() == 10
 
         canvas._on_app_state(Qt.ApplicationState.ApplicationActive)
-        assert canvas._timer.interval() == 1000 // 60
+        canvas.set_rate_hz(60)
+        assert canvas.effective_rate_hz() == 60
+
+    def test_a_rate_above_the_heartbeat_drives_the_plot_itself(self, make_plotter, registry):
+        """The GUI heartbeat ticks the plots at ~60 Hz; 120 Hz and up need the canvas' own timer."""
+        plotter = make_plotter(_state(registry, renderer=RENDERER_IMPLOT, update_freq="120 Hz"))
+        canvas = plotter._canvas
+        canvas._on_app_state(Qt.ApplicationState.ApplicationActive)
+        assert canvas._drive_timer.interval() == 1000 // 120
+        ticks = []
+        plotter.apply_updates = lambda force=False: ticks.append(force)
+        canvas._drive()
+        assert ticks == [False]
 
     def test_switching_back_and_forth_reuses_the_canvas(self, make_plotter, registry):
         """A new GL window's first present froze the UI for 0.1-0.3 s on every switch to GPU."""
@@ -471,9 +491,10 @@ def _shown_canvas(qtbot, plotter):
 
 
 def _frame(qtbot, canvas):
-    """Waits for the canvas' next frame (its own timer draws it)."""
+    """Asks for a frame and waits for it."""
     before = canvas.frame_count
     canvas.mark_dirty()
+    canvas.flush()
     qtbot.waitUntil(lambda: canvas.frame_count > before, timeout=TIMEOUT_MS)
 
 
@@ -503,7 +524,9 @@ class TestFrames:
         assert len(points) == 2 and all(n > 50 for n in points), points
 
     def test_live_range_trails_now(self, qtbot, live_plotter):
+        live_plotter.set_follow_mode("scroll")
         canvas = _shown_canvas(qtbot, live_plotter)
+        live_plotter.apply_updates(force=True)
         _frame(qtbot, canvas)
 
         lo, hi = canvas._x_range
@@ -529,7 +552,7 @@ class TestFrames:
         assert live_plotter.is_auto_scroll
 
         QTest.mouseMove(window, center)
-        qtbot.waitUntil(lambda: canvas._hovered, timeout=TIMEOUT_MS)
+        _frame(qtbot, canvas)
         QTest.mousePress(window, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, center)
         qtbot.wait(50)
         for step in range(1, 8):
@@ -540,13 +563,44 @@ class TestFrames:
         qtbot.waitUntil(lambda: not live_plotter.is_auto_scroll, timeout=TIMEOUT_MS)
         assert not live_plotter.autoscroll_action.isChecked()
 
+    def test_shading_is_drawn_behind_the_curves(self, qtbot, live_plotter):
+        canvas = _shown_canvas(qtbot, live_plotter)
+        live_plotter.clear()  # the time before the floor turns grey
+        live_plotter.apply_updates(force=True)
+
+        _frame(qtbot, canvas)
+
+        assert canvas.error is None
+        assert canvas.last_frame_shaded >= 2  # the main plot and the overview
+
+    def test_dragging_the_overview_region_browses(self, qtbot, live_plotter):
+        canvas = _shown_canvas(qtbot, live_plotter)
+        window = canvas._window
+        live_plotter.apply_updates(force=True)
+        _frame(qtbot, canvas)
+        lo, _ = live_plotter._current_view_range_s()
+        x0, y0, x1, y1 = canvas.last_region_px
+        start = QPoint(int((x0 + x1) / 2), int((y0 + y1) / 2))
+
+        QTest.mouseMove(window, start)
+        _frame(qtbot, canvas)
+        QTest.mousePress(window, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, start)
+        qtbot.wait(50)
+        for step in range(1, 8):
+            QTest.mouseMove(window, start - QPoint(5 * step, 0))
+            qtbot.wait(30)
+        QTest.mouseRelease(window, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, start - QPoint(35, 0))
+
+        qtbot.waitUntil(lambda: not live_plotter.is_auto_scroll, timeout=TIMEOUT_MS)
+        assert live_plotter._current_view_range_s()[0] < lo
+
     def test_idle_browsed_plot_stops_drawing(self, qtbot, live_plotter):
         canvas = _shown_canvas(qtbot, live_plotter)
         live_plotter.set_autoscroll(False)
         _frame(qtbot, canvas)
         qtbot.wait(int(implot_canvas._INPUT_LINGER_S * 1000) + 100)
 
-        assert canvas._needs_frame() is False
+        assert canvas.is_idle()
 
     def test_close_frees_the_imgui_contexts(self, qtbot, live_plotter):
         canvas = _shown_canvas(qtbot, live_plotter)
@@ -554,6 +608,389 @@ class TestFrames:
         live_plotter.close()
 
         assert canvas._ctx is None and canvas._renderer is None
+
+
+# Both renderers of a pair draw at this many pixels: pyqtgraph's ViewBox width and the canvas'
+# plot width would otherwise differ (no frame has run offscreen).
+PAIR_PX = 700
+
+
+def _push_rows(registry, module, base_ns, count, spacing_ns, value=lambda i: (float(i), float(2 * i))):
+    """Two-channel rows of `module`, row i at base_ns + i * spacing_ns, valued value(i)."""
+    device = registry.id_registry.get_device("board")
+    src = registry.system_ctx.array_pool.create(
+        PooledLogBatch, count, max(8192, count * 24), has_levels=True, has_modules=True, has_devices=True
+    )
+    with src:
+        for i in range(count):
+            ts = base_ns + i * spacing_ns
+            a, b = value(i)
+            src.insert_any(ts, ts, f"{a} {b}".encode("ascii"), level=0, module=module.id, device=device.id)
+        registry.central.log_pool.batch_append(src)
+
+
+def _pq_shading(plotter, plot_item):
+    items = plotter._no_data_items.get(plot_item, [])
+    return [(*item.getRegion(), item._loading) for item in items if item.isVisible()]
+
+
+def _clip(spans, view):
+    """Shaded spans as seen in `view`: pyqtgraph pads them past the view, the canvas leaves them
+    unbounded."""
+    out = []
+    for lo, hi, loading in spans:
+        lo, hi = max(lo, view[0]), min(hi, view[1])
+        if hi > lo:
+            out.append((pytest.approx(lo, abs=1e-6), pytest.approx(hi, abs=1e-6), loading))
+    return out
+
+
+def _points(x, y):
+    if x is None:
+        return np.empty(0), np.empty(0)
+    return np.asarray(x), np.asarray(y)
+
+
+def _assert_same_main(pq, gpu):
+    """Each shown series drawn from the same source into the same points, each plot with the
+    same shading and y range."""
+    canvas = gpu._canvas
+    view = pq._current_view_range_s()
+    assert gpu._current_view_range_s() == pytest.approx(view, abs=1e-9)
+    assert len(pq.series_list) == len(gpu.series_list)
+    for a, b in zip(pq.series_list, gpu.series_list):
+        assert (a.index, a.visible, a.is_discrete) == (b.index, b.visible, b.is_discrete)
+        if not a.visible:
+            continue
+        assert a._drawn_kind == b._drawn_kind
+        x, y = _points(*a.curve.getData())
+        gx, gy = _points(b.gpu_x, b.gpu_y)
+        assert np.array_equal(x, gx) and np.array_equal(y, gy)
+        plot = canvas.plot_for(b)
+        assert _clip(plot.shading, view) == _clip(_pq_shading(pq, a.plot_item), view)
+        y_state = pq.plot_range_states.get(a.plot_item)
+        if y_state is not None and y_state.get("init"):
+            assert plot.y_view == pytest.approx((y_state["min"], y_state["max"]))
+
+
+def _assert_same_overview(pq, gpu):
+    """The overview's curves, y range, x range and shading."""
+    canvas = gpu._canvas
+    for a, b in zip(pq.series_list, gpu.series_list):
+        if not a.visible:
+            continue
+        x, y = _points(*a.overview_curve.getData())
+        gx, gy = _points(b.gpu_ov_x, b.gpu_ov_y)
+        assert np.array_equal(x, gx) and np.array_equal(y, gy)
+    ov_view = tuple(pq.overview_plot.getViewBox().viewRange()[0])
+    assert canvas.overview.x_range == pytest.approx(ov_view)
+    y_state = pq.plot_range_states.get(pq.overview_plot)
+    if y_state is not None and y_state.get("init"):
+        assert canvas.overview.y_view == pytest.approx((y_state["min"], y_state["max"]))
+    assert _clip(canvas.overview.shading, ov_view) == _clip(_pq_shading(pq, pq.overview_plot), ov_view)
+
+
+def _serve(pair):
+    pair[0].gui_context.registry.telemetry_history.poll()
+
+
+def _view(pair, lo_s, hi_s):
+    """Both plots browse [lo_s, hi_s] (as a pan would) and draw it."""
+    for p in pair:
+        p._apply_view_range(lo_s, hi_s)
+        p._update_plots()
+        p._apply_view_transforms()
+
+
+def _tick(pair):
+    """A redraw of both plots past their gates, as the heartbeat's next tick."""
+    for p in pair:
+        p._last_update_ns = 0
+        p.apply_updates()
+
+
+@needs_implot
+@pytest.mark.usefixtures("gpu_available")
+class TestSameDrawingAsPyqtgraph:
+    """The GPU mode draws what pyqtgraph is given (wiki:plans/implot-plotter.md): two plots of one
+    setup, one per renderer, run through the same views of one shared history store. Each
+    source's points, the overview, the y ranges and the no-data / loading shading must match.
+    Offscreen: the pyqtgraph plot is shown (it sets y ranges only once laid out), the GPU one
+    counts as shown without a GL window."""
+
+    @pytest.fixture
+    def make_pair(self, qtbot, make_plotter, registry, monkeypatch):
+        # A following plot's range comes from the clock, and the two plots are made and drawn a
+        # moment apart: one instant for both (a test moving the clock patches over this)
+        frozen_ns = registry.now_ns()
+        monkeypatch.setattr(registry, "now_ns", lambda: frozen_ns)
+        monkeypatch.setattr(TelemetryPlotter, "_get_target_resolution", lambda self, plot_item: PAIR_PX)
+        init = implot_canvas.CanvasPlot.__init__
+
+        def sized(plot):
+            init(plot)
+            plot.width_px = PAIR_PX
+
+        monkeypatch.setattr(implot_canvas.CanvasPlot, "__init__", sized)
+
+        def make(**state):
+            pq = make_plotter(_state(registry, **state))
+            gpu = make_plotter(_state(registry, renderer=RENDERER_IMPLOT, **state))
+            assert gpu._canvas is not None
+            pq.show()
+            qtbot.waitExposed(pq)
+            monkeypatch.setattr(gpu, "_is_shown", lambda: True)
+            for p in (pq, gpu):
+                p.set_split_mode(p.is_split)  # laid out before any data, as a saved view opens
+                _fill(p)
+            _serve((pq,))  # the backfill of what the ring doesn't hold
+            for p in (pq, gpu):
+                p.apply_updates(force=True)
+            return pq, gpu
+
+        return make
+
+    @pytest.fixture
+    def small_ring(self, registry):
+        """20 rows 100 ms apart ending ~0.5 s ago, a ring of 5: finer views older than the ring
+        come from a window, views of the newest rows from the ring."""
+        store = registry.telemetry_history
+        store.max_points = 5
+        store.backfill_budget_s = 60.0
+        module = registry.id_registry.get_device("board").get_module("battery")
+        base_ns = registry.now_ns() - 2_500_000_000
+        _push_rows(registry, module, base_ns, 20, 100_000_000, lambda i: (float(i % 7), float(-i)))
+        return base_ns / 1e9
+
+    def test_the_ring_s_rows(self, make_pair, small_ring):
+        pair = make_pair(follow="scroll")
+        for p in pair:
+            p.set_autoscroll(False)
+        _view(pair, small_ring + 1.55, small_ring + 1.85)
+
+        assert pair[0].series_list[0]._drawn_kind == SOURCE_RING
+        _assert_same_main(*pair)
+
+    def test_the_pyramid_with_the_time_before_the_history_shaded(self, make_pair, small_ring):
+        pair = make_pair(follow="scroll")
+        for p in pair:
+            p.set_autoscroll(False)
+        _view(pair, small_ring - 5.0, small_ring + 5.0)
+        _tick(pair)
+
+        assert pair[0].series_list[0]._drawn_kind == SOURCE_PYRAMID
+        assert _pq_shading(pair[0], pair[0].series_list[0].plot_item)  # before the first row
+        _assert_same_main(*pair)
+        _assert_same_overview(*pair)
+
+    def test_a_window_of_raw_rows_shaded_loading_until_it_arrives(self, make_pair, small_ring):
+        pair = make_pair(follow="scroll")
+        for p in pair:
+            p.set_autoscroll(False)
+        _view(pair, small_ring + 0.35, small_ring + 0.85)
+
+        pq_series = pair[0].series_list[0]
+        assert pq_series._drawn_kind == SOURCE_PYRAMID  # standing in
+        assert any(loading for _, _, loading in _pq_shading(pair[0], pq_series.plot_item))
+        _assert_same_main(*pair)
+
+        _serve(pair)
+        _tick(pair)
+        assert pq_series._drawn_kind == SOURCE_WINDOW
+        _assert_same_main(*pair)
+
+    def test_a_fold_window_drawn_piecewise_then_whole(self, make_pair, registry, monkeypatch):
+        """3000 rows 1 ms apart, a window bound of 20 rows a side and a 64-bucket pyramid: an old
+        coarse view neither resolves nor fits a window, so it is folded; one fetch per pass folds
+        it in parts, the pyramid standing in for the rest, shaded as loading."""
+        import blinkview.core.telemetry_history as history_module
+        import blinkview.ui.widgets.plotter as plotter_module
+
+        monkeypatch.setattr(plotter_module, "WINDOW_ROWS_PER_SIDE", 20)
+        monkeypatch.setattr(history_module, "FOLD_FETCH_ROWS", 200)
+        store = registry.telemetry_history
+        store.max_points = 100
+        store.pyramid_buckets = 64
+        store.backfill_budget_s = 60.0
+        module = registry.id_registry.get_device("board").get_module("battery")
+        base_ns = registry.now_ns() - 3_000_000_000
+        _push_rows(registry, module, base_ns, 3000, 1_000_000, lambda i: (float((i * 7919) % 1000), float(i % 50)))
+        pair = make_pair(follow="scroll")
+        for p in pair:
+            p.set_autoscroll(False)
+        _serve(pair)  # the rest of the backfill
+
+        store.fold_max_fetches = 1
+        _view(pair, base_ns / 1e9 + 0.5, base_ns / 1e9 + 1.5)
+        _assert_same_main(*pair)
+        _serve(pair)
+        _tick(pair)
+        folds = [p.fold_windows[module] for p in pair]
+        assert folds[0].folding and folds[0].version == folds[1].version
+        assert pair[0].series_list[0]._drawn_kind == SOURCE_FOLD
+        assert any(loading for _, _, loading in _pq_shading(pair[0], pair[0].series_list[0].plot_item))
+        _assert_same_main(*pair)
+
+        store.fold_max_fetches = None
+        _serve(pair)
+        _tick(pair)
+        assert not folds[0].folding and not folds[1].folding
+        _assert_same_main(*pair)
+
+    def test_a_plot_whose_module_sent_nothing_is_grey_whole(self, make_pair, registry):
+        idle = registry.id_registry.get_device("board").get_module("idle")
+        # Its series come from a saved setup; it never sent a row
+        pair = make_pair(
+            modules=[idle.name_with_device()],
+            series=[{"module": idle.name_with_device(), "index": 0}],
+            show_overview=True,
+        )
+
+        pq, gpu = pair
+        view = pq._current_view_range_s()
+        [(lo, hi, loading)] = _clip(gpu._canvas.plot_for(gpu.series_list[0]).shading, view)
+        assert (lo, hi, loading) == (view[0], view[1], False)
+        _assert_same_main(*pair)
+        assert gpu._canvas.overview.shading == ((-np.inf, np.inf, False),)
+
+    def test_a_clear_shades_the_rows_it_hides(self, make_pair, registry):
+        module = registry.id_registry.get_device("board").get_module("battery")
+        _push_samples(registry, module, registry.id_registry.get_device("board"))
+        pair = make_pair(show_overview=True, follow="scroll")
+        for p in pair:
+            p.clear()
+            p.apply_updates(force=True)
+
+        pq, gpu = pair
+        floor_s = gpu._clear_floor_ns[module] / 1e9
+        assert pq._clear_floor_ns[module] == gpu._clear_floor_ns[module]
+        [(_, hi, loading)] = gpu._canvas.plot_for(gpu.series_list[0]).shading
+        assert (hi, loading) == (pytest.approx(floor_s), False)
+        _assert_same_main(*pair)
+        _assert_same_overview(*pair)
+
+    def test_split_discrete_and_hidden_series(self, make_pair, registry):
+        module = registry.id_registry.get_device("board").get_module("battery")
+        _push_samples(registry, module, registry.id_registry.get_device("board"))
+        pair = make_pair(show_overview=True, follow="scroll")
+        for p in pair:
+            p.set_autoscroll(False)
+            p.set_split_mode(True)
+            p.toggle_discrete(p.series_list[1], True)
+        pq, gpu = pair
+        assert len({id(gpu._canvas.plot_for(s)) for s in gpu.series_list}) == 2
+        _assert_same_main(*pair)
+        _assert_same_overview(*pair)
+
+        for p in pair:
+            p.toggle_series(p.series_list[0], False)
+        assert gpu.series_list[0].visible is False
+        _assert_same_main(*pair)
+        _assert_same_overview(*pair)
+
+    @pytest.mark.parametrize("follow", ["scroll", "step"])
+    def test_following_lands_on_the_same_range(self, make_pair, registry, monkeypatch, follow):
+        module = registry.id_registry.get_device("board").get_module("battery")
+        _push_samples(registry, module, registry.id_registry.get_device("board"))
+        now = [registry.now_ns()]
+        monkeypatch.setattr(registry, "now_ns", lambda: now[0])
+        pair = make_pair(follow=follow, show_overview=True)
+        for step_ns in (0, 300_000_000, 5_000_000_000):
+            now[0] += step_ns
+            _tick(pair)
+            _assert_same_main(*pair)
+        _assert_same_overview(*pair)
+
+    def test_replay_follows_the_playhead_to_the_same_range(self, make_pair, registry):
+        module = registry.id_registry.get_device("board").get_module("battery")
+        _push_samples(registry, module, registry.id_registry.get_device("board"))
+        registry.playback_clock.tick(registry.now_ns())
+        pair = make_pair(follow="scroll", show_overview=True)
+        clock = registry.playback_clock
+        clock.enter_replay(clock.bounds_min_ns + 1_000_000_000)
+        for p in pair:
+            p.apply_updates(force=True)
+        _assert_same_main(*pair)
+        lo, hi = pair[1]._current_view_range_s()
+        assert lo < clock.current_ts_ns / 1e9 < hi
+        assert pair[1]._canvas.is_idle() is False  # the playhead is drawn on the next frame
+
+        clock.seek(clock.bounds_min_ns + 2_000_000_000)
+        _tick(pair)
+        _assert_same_main(*pair)
+
+
+@needs_implot
+@pytest.mark.usefixtures("gpu_available")
+class TestCanvasNavigation:
+    """What the canvas hands back to the plotter: a mouse pan or zoom, a drag of the overview's
+    region. Called as the frame would call them (no GL offscreen)."""
+
+    @pytest.fixture
+    def gpu(self, make_plotter, registry, monkeypatch):
+        module = registry.id_registry.get_device("board").get_module("battery")
+        _push_samples(registry, module, registry.id_registry.get_device("board"))
+        plotter = make_plotter(_state(registry, renderer=RENDERER_IMPLOT, follow="scroll"))
+        monkeypatch.setattr(plotter, "_is_shown", lambda: True)
+        _fill(plotter)
+        plotter.apply_updates(force=True)
+        return plotter
+
+    def test_a_pan_stops_following_and_draws_the_new_range(self, gpu):
+        canvas = gpu._canvas
+        lo, hi = gpu._current_view_range_s()
+        drawn = gpu.series_list[0].gpu_x
+        canvas._x_range = (lo - 2.0, hi - 2.0)  # what ImPlot's input made of it this frame
+
+        gpu._on_canvas_range_changed()
+
+        assert not gpu.is_auto_scroll and not gpu.autoscroll_action.isChecked()
+        assert gpu.series_list[0]._last_t_min == pytest.approx(lo - 2.0)
+        assert gpu.series_list[0].gpu_x is not drawn
+
+    def test_a_pan_in_replay_stops_following_the_playhead(self, gpu, registry):
+        registry.playback_clock.tick(registry.now_ns())
+        clock = registry.playback_clock
+        clock.enter_replay(clock.bounds_min_ns + 1_000_000_000)
+        gpu.apply_updates(force=True)
+        lo, hi = gpu._current_view_range_s()
+        gpu._canvas._x_range = (lo - 1.0, hi - 1.0)
+
+        gpu._on_canvas_range_changed()
+
+        assert gpu.follow_playback is False
+        gpu._last_update_ns = 0
+        gpu.apply_updates()
+        assert gpu._current_view_range_s() == pytest.approx((lo - 1.0, hi - 1.0))
+
+    def test_dragging_the_region_browses_there(self, gpu):
+        lo, hi = gpu._current_view_range_s()
+
+        gpu._on_canvas_region_changed(lo - 3.0, hi - 3.0)
+
+        assert not gpu.is_auto_scroll
+        assert gpu._current_view_range_s() == pytest.approx((lo - 3.0, hi - 3.0))
+        assert gpu.series_list[0]._last_t_min == pytest.approx(lo - 3.0)
+
+    def test_a_still_view_asks_for_no_frames(self, gpu):
+        canvas = gpu._canvas
+        gpu.set_autoscroll(False)
+        gpu._last_update_ns = 0
+        gpu.apply_updates()  # a following view reaches past now; detached, it doesn't
+        canvas._dirty = False
+        gpu._last_update_ns = 0
+        gpu.apply_updates()  # nothing new: no curve redrawn, no range moved
+        assert canvas.is_idle()
+
+    def test_switching_keeps_a_browsed_range(self, gpu):
+        gpu.set_autoscroll(False)
+        lo, hi = gpu._current_view_range_s()
+        gpu._on_canvas_region_changed(lo - 3.0, hi - 3.0)
+
+        gpu.set_renderer(RENDERER_PYQTGRAPH)
+        assert gpu._current_view_range_s() == pytest.approx((lo - 3.0, hi - 3.0))
+        gpu.set_renderer(RENDERER_IMPLOT)
+        assert gpu._current_view_range_s() == pytest.approx((lo - 3.0, hi - 3.0))
 
 
 def test_empty_arrays_are_float64():

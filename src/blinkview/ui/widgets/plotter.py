@@ -42,7 +42,6 @@ if TYPE_CHECKING:
 
 from qtpy.QtCore import Qt, QTimer, Signal
 from qtpy.QtGui import QAction, QActionGroup, QColor
-from shiboken6 import isValid
 from qtpy.QtWidgets import (
     QComboBox,
     QGraphicsItem,
@@ -56,6 +55,7 @@ from qtpy.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
+from shiboken6 import isValid
 
 from blinkview.core.config_schema import (
     PLOT_FOLLOW_DEFAULT,
@@ -69,6 +69,7 @@ from blinkview.core.config_schema import (
 from blinkview.core.device_identity import ModuleIdentity
 from blinkview.ui.constants import WidgetName
 from blinkview.ui.gui_context import GUIContext
+from blinkview.ui.utils.plot_y_range import update_hysteresis_range
 from blinkview.ui.utils.window_title import titled
 from blinkview.ui.widget_registry import register_widget_factory
 from blinkview.ui.widgets.message_box import MessageBox
@@ -168,6 +169,11 @@ def _freq_items(renderer: str) -> list:
     return _FREQ_ITEMS_GPU if renderer == RENDERER_IMPLOT else _FREQ_ITEMS
 
 
+def _plot_item_of(series: "SeriesContainer"):
+    """The pyqtgraph plot item a series is drawn on (the GPU mode's is ImPlotCanvas.plot_for)."""
+    return series.plot_item
+
+
 def _release_histories(gui_context, histories: dict, hold_interval: list, windows: dict, fold_windows: dict):
     """Gives back a plot's holds on the shared history store (made at hold_interval[0]) and its
     windows; also run from `destroyed`, for a plot deleted without a closeEvent."""
@@ -239,6 +245,12 @@ class SeriesContainer:
     ov_x: List[np.ndarray] = field(default_factory=list)
     ov_y: List[np.ndarray] = field(default_factory=list)
     buf_idx: int = 0  # Toggle between 0 and 1
+    # GPU mode: what the canvas draws, views into main_x/main_y and ov_x/ov_y (None: nothing yet).
+    # pyqtgraph's curves hold the same arrays after setData.
+    gpu_x: Optional[np.ndarray] = None
+    gpu_y: Optional[np.ndarray] = None
+    gpu_ov_x: Optional[np.ndarray] = None
+    gpu_ov_y: Optional[np.ndarray] = None
 
     _last_t_min: float = 0.0
     _last_t_max: float = 0.0
@@ -667,7 +679,8 @@ class TelemetryPlotter(QWidget):
     def _sync_renderer(self, rebuild: bool = True):
         """Builds or drops the ImPlot canvas to match self.renderer, then (rebuild) lays the plots
         out again and draws. The first GPU switch in a process waits for prepare_gpu_mode(), with
-        pyqtgraph drawing meanwhile."""
+        pyqtgraph drawing meanwhile. A view not following anything keeps its range."""
+        carried = self._current_view_range_s()
         want_canvas = self.renderer == RENDERER_IMPLOT
         if not want_canvas:
             self._gpu_pending = False  # switched back before the GPU mode was ready
@@ -724,6 +737,11 @@ class TelemetryPlotter(QWidget):
         if rebuild:
             # Rebuilds pyqtgraph's plots, or resets the canvas' ranges, and draws.
             self.set_split_mode(self.is_split)
+            following = self.follow_playback if self._in_replay() else self.is_auto_scroll
+            if carried is not None and not following and carried != self._current_view_range_s():
+                self._apply_view_range(*carried, force=True)
+                self._update_plots()
+                self._apply_view_transforms()
 
     def _sync_gpu_action(self):
         from blinkview.ui.widgets.implot_canvas import implot_installed
@@ -807,6 +825,7 @@ class TelemetryPlotter(QWidget):
             half = self.view_duration / 2.0
             self._apply_view_range(center - half, center + half)
             self._update_plots()
+            self._present()
             return
 
         latest_now = self._get_latest_timestamp()
@@ -833,6 +852,7 @@ class TelemetryPlotter(QWidget):
 
             # Force redraw for the new duration
             self._update_plots()
+            self._present()
 
     def _init_module_channels(self, module: ModuleIdentity, num_channels: int):
         """Called once per module, when the store has found its channel count."""
@@ -1192,6 +1212,13 @@ class TelemetryPlotter(QWidget):
         (following=False) rather than only while this widget is actively follow-fetching."""
         clock = self._clock()
         in_replay = clock is not None and clock.mode is PlaybackMode.REPLAY
+
+        canvas = self._canvas
+        if canvas is not None:
+            # The canvas draws the playhead from the clock on each frame: one when it moved
+            if canvas.drawn_playhead_ns != (clock.current_ts_ns if in_replay else None):
+                canvas.mark_dirty()
+            return
 
         lines = self._playhead_lines
         if self._overview_playhead_line is not None:
@@ -1587,8 +1614,14 @@ class TelemetryPlotter(QWidget):
         self.is_split = split
         self._schedule_view_save()
         if self._canvas is not None:
-            # The canvas lays the plots out every frame from series_list / is_split / show_overview.
+            # The canvas lays its plots out on each frame from series_list / is_split /
+            # show_overview: their y ranges and shading start over, and every curve is drawn again.
             self._canvas.reset_layout()
+            self._overview_data_x = None
+            for s in self.series_list:
+                s._last_t_min = -1.0
+                s._last_t_max = -1.0
+                s._last_drawn_newest = float("-inf")
             self.apply_updates(force=True)
             return
         if not self.series_list:
@@ -1761,15 +1794,21 @@ class TelemetryPlotter(QWidget):
         """Runs the plots' deferred range work now. pyqtgraph's ViewBox leaves auto-ranging and
         applying a range to its transform to prepareForPaint(), and the changes made there
         scheduled a second paint: two repaints per tick (~30 % CPU at 60 Hz, ~17 % with one;
-        wiki:plans/implot-plotter.md)."""
-        if self._canvas is not None:
-            return
+        wiki:plans/implot-plotter.md). In GPU mode: presents what the tick changed."""
         self._fit_overview_x()
+        if self._canvas is not None:
+            self._canvas.flush()
+            return
         items = {s.plot_item for s in self.series_list if s.plot_item is not None}
         if self.overview_plot is not None:
             items.add(self.overview_plot)
         for item in items:
             item.getViewBox().prepareForPaint()
+
+    def _present(self):
+        """GPU mode: shows what changed outside a tick (pyqtgraph repaints by itself)."""
+        if self._canvas is not None:
+            self._canvas.flush()
 
     def _fit_overview_x(self):
         """Keeps the overview's x range until the data, the region or the playhead reaches its
@@ -1778,48 +1817,68 @@ class TelemetryPlotter(QWidget):
         1 Hz plot's cost (wiki:findings/blinkview/py-pyqtgraph-plot-paints-are-now-dominated-by-the-two-dateaxisi.md).
         It also refits once it is a third wider than a refit would make it, as after a session
         rotation."""
-        plot = self.overview_plot
-        if plot is None or self._overview_data_x is None:
+        if self._overview_data_x is None:
             return
+        canvas = self._canvas
+        if canvas is None:
+            plot = self.overview_plot
+            if plot is None:
+                return
+            region = self.region.getRegion() if self.region is not None else None
+            line = self._overview_playhead_line
+            playhead = line.value() if line is not None and line.isVisible() else None
+            vb = plot.getViewBox()
+            view = None if vb.state["autoRange"][0] else vb.viewRange()[0]
+        else:
+            if not self.show_overview:
+                return
+            region = canvas.view_range()
+            playhead = self._clock().current_ts_ns / 1e9 if self._in_replay() else None
+            view = canvas.overview.x_range
         lo, hi = self._overview_data_x
-        if self.region is not None:
-            region_lo, region_hi = self.region.getRegion()
-            lo, hi = min(lo, region_lo), max(hi, region_hi)
-        line = self._overview_playhead_line
-        if line is not None and line.isVisible():
-            x = line.value()
-            lo, hi = min(lo, x), max(hi, x)
+        if region is not None:
+            lo, hi = min(lo, region[0]), max(hi, region[1])
+        if playhead is not None:
+            lo, hi = min(lo, playhead), max(hi, playhead)
         if not (math.isfinite(lo) and math.isfinite(hi)):
             return
 
-        vb = plot.getViewBox()
-        (view_lo, view_hi), _ = vb.viewRange()
         span = hi - lo
         margin = span * OVERVIEW_X_MARGIN if span > 0 else 1.0
-        if (
-            not vb.state["autoRange"][0]
-            and view_lo <= lo
-            and hi <= view_hi
-            and 0.75 * (view_hi - view_lo) <= span + margin
-        ):
+        if view is not None and view[0] <= lo and hi <= view[1] and 0.75 * (view[1] - view[0]) <= span + margin:
             return
-        vb.setXRange(lo, hi + margin, padding=0)
+        if canvas is None:
+            vb.setXRange(lo, hi + margin, padding=0)
+        else:
+            canvas.set_overview_x(lo, hi + margin)
 
     def _update_plots(self):
-        if self._canvas is not None:
-            # The canvas downsamples what is in view on each frame it draws.
-            self._canvas.mark_dirty()
-            return
         series_list = self.series_list
         if not series_list:
             return
 
-        plot_item_primary = series_list[0].plot_item
-        if plot_item_primary is None:
-            return
-
-        view_range = plot_item_primary.viewRange()
-        t_min, t_max = view_range[0]
+        # Both renderers draw the same data: pyqtgraph's plot items or the canvas' plots get the
+        # curves, y ranges and shading worked out here
+        canvas = self._canvas
+        if canvas is None:
+            plot_item_primary = series_list[0].plot_item
+            if plot_item_primary is None:
+                return
+            t_min, t_max = plot_item_primary.viewRange()[0]
+            num_bins = self._get_target_resolution(plot_item_primary)
+            plot_of = _plot_item_of
+        else:
+            view = canvas.view_range()
+            if view is None:
+                # A new canvas with nothing following: the newest data, where a new pyqtgraph
+                # plot's overview region starts
+                latest = self._get_latest_timestamp() or self.gui_context.registry.now_ns() / 1e9
+                canvas.set_x_range(latest - self.view_duration, latest)
+                view = canvas.view_range()
+            t_min, t_max = view
+            # Before its first frame the canvas doesn't know its width: what pyqtgraph assumes
+            num_bins = canvas.main_width_px() or 1000
+            plot_of = canvas.plot_for
 
         # REPLAY looks at the past on purpose: a Clear (which hides the rows before it) is for
         # following the newest rows, and so is the room for rows arriving before the next redraw
@@ -1830,9 +1889,9 @@ class TelemetryPlotter(QWidget):
 
         # Only a still view whose newest rows arrive keeps its finished part: a scroll moves
         # (and repaints) every curve on every redraw, and REPLAY redraws a view the playhead moved
-        live_tail = self.is_auto_scroll and not in_replay and self.follow_mode == PLOT_FOLLOW_STEP
+        # (pyqtgraph's LiveCurveItem; the GPU redraws whole frames anyway)
+        live_tail = canvas is None and self.is_auto_scroll and not in_replay and self.follow_mode == PLOT_FOLLOW_STEP
 
-        num_bins = self._get_target_resolution(plot_item_primary)
         t_min_ns = int(round(t_min * 1e9))
         t_max_ns = int(round(t_max * 1e9))
 
@@ -1856,8 +1915,8 @@ class TelemetryPlotter(QWidget):
                 history = self._live_history(module)
                 if history is None or history.size == 0:
                     for s in series_list:
-                        if s.module == module and s.visible and s.plot_item is not None:
-                            has_rows.setdefault(s.plot_item, False)
+                        if s.module == module and s.visible and plot_of(s) is not None:
+                            has_rows.setdefault(plot_of(s), False)
                     continue
                 floor_ns = 0 if in_replay else self._clear_floor_ns.get(module, 0)
                 kind, window, loading_spans = self._pick_source(module, history, t_min_ns, t_max_ns, num_bins, floor_ns)
@@ -1869,6 +1928,7 @@ class TelemetryPlotter(QWidget):
                 for s in series_list:
                     if s.module != module or not s.visible:
                         continue
+                    p_item = plot_of(s)
 
                     view_moved = s._last_t_min != t_min or s._last_t_max != t_max or s._last_bins != num_bins
                     # Not following, new rows show only if the last drawn ones ended inside the
@@ -1957,10 +2017,10 @@ class TelemetryPlotter(QWidget):
                             s._last_y_min = None
                             s._last_y_max = None
 
-                    has_rows[s.plot_item] = True
-                    shading = no_data.get(s.plot_item)
+                    has_rows[p_item] = True
+                    shading = no_data.get(p_item)
                     if shading is None:
-                        shading = no_data[s.plot_item] = [0, (), False, (), 0]
+                        shading = no_data[p_item] = [0, (), False, (), 0]
                     if s._drawn_kind != SOURCE_WINDOW and s._covered_ns:
                         shading[0] = max(shading[0], s._covered_ns)
                         shading[1] += history.gaps
@@ -1971,10 +2031,10 @@ class TelemetryPlotter(QWidget):
 
                     # Cached bounds count for the frame even when the series wasn't redrawn now
                     if getattr(s, "_last_y_min", None) is not None:
-                        if s.plot_item not in frame_bounds:
-                            frame_bounds[s.plot_item] = [s._last_y_min, s._last_y_max, True]
+                        if p_item not in frame_bounds:
+                            frame_bounds[p_item] = [s._last_y_min, s._last_y_max, True]
                         else:
-                            b = frame_bounds[s.plot_item]
+                            b = frame_bounds[p_item]
                             if s._last_y_min < b[0]:
                                 b[0] = s._last_y_min
                             if s._last_y_max > b[1]:
@@ -1983,7 +2043,7 @@ class TelemetryPlotter(QWidget):
             for p_item, (y_min, y_max, _) in frame_bounds.items():
                 self._apply_hysteresis_to_plot(p_item, y_min, y_max)
 
-            for p_item in {s.plot_item for s in series_list if s.plot_item is not None}:
+            for p_item in {plot_of(s) for s in series_list} - {None}:
                 covered, gaps, loading, fetching, floor = no_data.get(p_item, (0, (), False, (), 0))
                 self._shade_no_data(
                     p_item, covered, gaps, loading, fetching, floor_ns=floor, empty=has_rows.get(p_item) is False
@@ -2004,7 +2064,12 @@ class TelemetryPlotter(QWidget):
         view does; only the open last bin, the right edge's neighbour and a discrete series' end
         cap move. What can still change an earlier point (rows arriving out of time order, the
         raw ring dropping rows under the left edge, a pyramid level's ring moving past it) shows
-        as a render that starts differently, which the curve compares (~20 us a series)."""
+        as a render that starts differently, which the curve compares (~20 us a series). In GPU
+        mode the canvas draws x, y on its next frame."""
+        if self._canvas is not None:
+            s.gpu_x, s.gpu_y = x, y
+            self._canvas.mark_dirty()
+            return
         n = len(x)
         if tail_key is not None and n >= 4:
             t_min, t_max, num_bins = tail_key[0], tail_key[1], tail_key[2]
@@ -2037,9 +2102,13 @@ class TelemetryPlotter(QWidget):
         session), so the whole view is shaded."""
         regions = []
         if empty or covered_ns > 0 or floor_ns > 0:
-            (view_lo, view_hi), _ = plot_item.getViewBox().viewRange()
-            # Not unbounded: the item paints its whole rect, however far off screen it reaches
-            pad = max(view_hi - view_lo, 1.0)
+            if self._canvas is not None:
+                # Unbounded: the canvas clips each span to its plot
+                view_lo, view_hi, pad = -math.inf, math.inf, math.inf
+            else:
+                (view_lo, view_hi), _ = plot_item.getViewBox().viewRange()
+                # Not unbounded: the item paints its whole rect, however far off screen it reaches
+                pad = max(view_hi - view_lo, 1.0)
             if empty:
                 # Never loading: a module that never sent keeps its history `loading` for good
                 regions.append((view_lo - pad, view_hi + pad, False))
@@ -2056,6 +2125,9 @@ class TelemetryPlotter(QWidget):
         for span_lo, span_hi in fetching:
             regions.append((span_lo / 1e9, span_hi / 1e9, True))
 
+        if self._canvas is not None:
+            self._canvas.set_shading(plot_item, tuple(regions))
+            return
         items = self._no_data_items.setdefault(plot_item, [])
         if not regions and not items:
             return
@@ -2084,19 +2156,23 @@ class TelemetryPlotter(QWidget):
                 item.hide()
 
     def _update_overview(self):
-        if self._canvas is not None:
-            self._canvas.mark_overview_dirty()
-            return
         # Fixed resolution for the small strip
         series_list = self.series_list
         if not series_list:
             return
 
         # Ensure we have a plot to scale
-        if not self.overview_plot:
-            return
-
-        ov_bins = self._get_target_resolution(self.overview_plot)
+        canvas = self._canvas
+        if canvas is None:
+            ov_plot = self.overview_plot
+            if not ov_plot:
+                return
+            ov_bins = self._get_target_resolution(ov_plot)
+        else:
+            if not self.show_overview:
+                return
+            ov_plot = canvas.overview
+            ov_bins = ov_plot.width_px or 1000
 
         # Aggregator for the overview's Y-axis
         ov_min = float("inf")
@@ -2119,12 +2195,14 @@ class TelemetryPlotter(QWidget):
         for module in self.modules:
             history = self._live_history(module)
             if history is None or history.size == 0:
-                shown = shown or any(s.module == module and s.overview_curve and s.visible for s in series_list)
+                shown = shown or any(
+                    s.module == module and (canvas is not None or s.overview_curve) and s.visible for s in series_list
+                )
                 continue
             floor_ns = 0 if in_replay else self._clear_floor_ns.get(module, 0)
 
             for s in series_list:
-                if s.module != module or not s.overview_curve or not s.visible:
+                if s.module != module or (canvas is None and not s.overview_curve) or not s.visible:
                     continue
                 shown = has_rows = True
                 floor_max = max(floor_max, floor_ns)
@@ -2163,7 +2241,11 @@ class TelemetryPlotter(QWidget):
                     loading = loading or history.loading
 
                 if n_ov > 0:
-                    s.overview_curve.setData(out_x[:n_ov], out_y[:n_ov])
+                    if canvas is None:
+                        s.overview_curve.setData(out_x[:n_ov], out_y[:n_ov])
+                    else:
+                        s.gpu_ov_x, s.gpu_ov_y = out_x[:n_ov], out_y[:n_ov]
+                        canvas.mark_dirty()
 
                     # Aggregate bounds
                     if y_min < ov_min:
@@ -2175,11 +2257,9 @@ class TelemetryPlotter(QWidget):
                     has_data = True
 
         if has_data:
-            self._apply_hysteresis_to_plot(self.overview_plot, ov_min, ov_max, track_view=True)
+            self._apply_hysteresis_to_plot(ov_plot, ov_min, ov_max, track_view=True)
             self._overview_data_x = (x_first, x_last)
-        self._shade_no_data(
-            self.overview_plot, covered_max, gaps, loading, floor_ns=floor_max, empty=shown and not has_rows
-        )
+        self._shade_no_data(ov_plot, covered_max, gaps, loading, floor_ns=floor_max, empty=shown and not has_rows)
 
         if self.region and self.series_list and self.series_list[0].plot_item:
             v_range = self.series_list[0].plot_item.viewRange()
@@ -2193,7 +2273,14 @@ class TelemetryPlotter(QWidget):
         """Fits the y range to [y_min, y_max] with 5 % padding: at once when the data leaves the
         range, lazily when it shrinks. With `track_view` the range the plot really shows is what
         the data is compared with, not the one last set here (the overview: anything else that
-        moved its range was never undone)."""
+        moved its range was never undone; a GPU overview takes no mouse input, so there the two
+        are the same)."""
+        canvas = self._canvas
+        if canvas is not None:
+            state = plot_item.y_state
+            if update_hysteresis_range(state, y_min, y_max):
+                canvas.set_y_view(plot_item, state["min"], state["max"])
+            return
         # A plot not laid out yet (height 0) makes pyqtgraph's tick maths divide by zero; the next
         # update catches it.
         vb = plot_item.getViewBox()
@@ -2274,12 +2361,16 @@ class TelemetryPlotter(QWidget):
                 series.curve.setData([], [])
             if series.overview_curve:
                 series.overview_curve.setData([], [])
+            series.gpu_x = series.gpu_y = series.gpu_ov_x = series.gpu_ov_y = None
         self._ov_drawn_versions.clear()
 
         self.plot_range_states.clear()
+        if self._canvas is not None:
+            self._canvas.reset_y_states()
 
         self._update_plots()
         self._update_overview()
+        self._present()
 
     def showEvent(self, event):
         super().showEvent(event)
@@ -2342,6 +2433,8 @@ class TelemetryPlotter(QWidget):
 
         if self.is_split and series.plot_item:
             series.plot_item.setVisible(visible)
+        if self._canvas is not None:
+            self._canvas.mark_dirty()  # shown or hidden on its next frame
 
         self._schedule_view_save()
         # Force a refresh of both to account for the new/hidden data
@@ -2631,7 +2724,30 @@ class TelemetryPlotter(QWidget):
         self._update_plots()  # Fills the new view range, asking for a window if it needs one
         self._apply_view_transforms()
 
+    def _on_canvas_range_changed(self):
+        """The user panned or zoomed a GPU plot, whose canvas holds the new range already: as
+        _on_main_plot_range_changed, it stops following and draws that range."""
+        if self._in_replay():
+            self.follow_playback = False
+            self._sync_autoscroll_button()
+        elif self.is_auto_scroll:
+            self.set_autoscroll(False)
+        self._update_plots()
+        self._apply_view_transforms()
+
+    def _on_canvas_region_changed(self, lo: float, hi: float):
+        """The GPU overview's region was dragged to [lo, hi]: as _on_region_changed."""
+        if self._in_replay():
+            self.follow_playback = False
+            self._sync_autoscroll_button()
+        else:
+            self.set_autoscroll(False)
+        self._canvas.set_x_range(lo, hi)
+        self._update_plots()
+        self._apply_view_transforms()
+
     def _on_main_plot_range_changed(self):
+
         import math
 
         if self._is_system_updating:
