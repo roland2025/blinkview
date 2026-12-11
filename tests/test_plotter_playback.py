@@ -403,7 +403,7 @@ def test_step_follow_in_replay_holds_the_view_until_the_playhead_reaches_its_edg
     plotter.series_list[0].plot_item.setXRange(playhead_s - duration - 5, playhead_s - 5, padding=0)
     plotter.apply_updates(force=True)
     low, high = plotter._current_view_range_s()
-    step = min(max(duration * plotter_module.FOLLOW_STEP_SHARE, plotter._update_interval_ns / 1e9), duration / 2)
+    step = plotter_module.follow_step_s(duration, plotter._update_interval_ns / 1e9)
     assert high == pytest.approx(playhead_s + step)
     assert high - low == pytest.approx(duration)
 

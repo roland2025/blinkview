@@ -7,6 +7,7 @@
 import pytest
 
 from blinkview.core.numpy_batch_manager import PooledLogBatch
+from blinkview.ui.widgets import plotter as plotter_module
 from blinkview.ui.widgets.plotter import SeriesContainer, TelemetryPlotter
 from tests.fakes.real_registry import make_real_gui_context, make_real_registry
 
@@ -313,17 +314,36 @@ class TestFollowStep:
         shown.apply_updates(force=True)
         assert shown._current_view_range_s() == first
 
-    def test_the_step_is_a_share_of_the_window_or_one_redraw(self, shown):
+    @pytest.mark.parametrize(
+        "duration_s, step_s",
+        [
+            (600.0, 30.0),  # past 2 min: 5 % of the window
+            (180.0, 9.0),
+            (120.0, 10.0),
+            (60.0, 10.0),
+            (45.0, 10.0),
+            (30.0, 5.0),
+            (20.0, 5.0),
+            (10.0, 2.0),
+            (5.0, 2.5),  # under 10 s: half the window
+            (2.0, 1.0),
+        ],
+    )
+    def test_the_step_per_window_length(self, duration_s, step_s):
+        assert plotter_module.follow_step_s(duration_s, 1 / 60) == pytest.approx(step_s)
+
+    def test_the_step_is_at_least_one_redraw_and_at_most_half_the_window(self):
+        assert plotter_module.follow_step_s(10.0, 3.0) == pytest.approx(3.0)
+        assert plotter_module.follow_step_s(1.0, 1.0) == pytest.approx(0.5)
+
+    def test_a_step_view_moves_a_step_past_the_anchor(self, shown):
         shown.set_follow_mode("step")
         shown.view_duration = 10.0
         shown.series_list[0].plot_item.setXRange(100.0, 110.0, padding=0)
+        shown._update_interval_ns = 1_000_000_000
 
-        shown._update_interval_ns = 1_000_000_000 // 60  # 5 % of 10 s: 0.5 s
         assert shown._follow_view_range(105.0, centered=False) is None
-        assert shown._follow_view_range(110.2, centered=False) == pytest.approx((100.7, 110.7))
-
-        shown._update_interval_ns = 1_000_000_000  # 1 Hz: a step of 0.5 s would move every redraw
-        assert shown._follow_view_range(110.2, centered=False) == pytest.approx((101.2, 111.2))
+        assert shown._follow_view_range(110.2, centered=False) == pytest.approx((102.2, 112.2))
 
     def _pan_left(self, plotter, by_s):
         """What a drag does: the view moves, then the manual-range handler stops following."""
@@ -340,7 +360,7 @@ class TestFollowStep:
         assert view[1] - view[0] == pytest.approx(plotter.view_duration)
         # the anchor (now less the data latency) sits one step from the right edge
         anchor_s = (plotter.gui_context.registry.now_ns() - plotter.data_update_interval_ns) / 1e9
-        step_s = plotter.view_duration * 0.05
+        step_s = plotter_module.follow_step_s(plotter.view_duration, plotter._update_interval_ns / 1e9)
         assert view[1] - anchor_s == pytest.approx(step_s, abs=0.2)
         assert plotter.region.getRegion() == pytest.approx(view, abs=1e-6)
 
@@ -382,7 +402,7 @@ class TestFollowStep:
         shown._update_interval_ns = 1_000_000_000 // 60
         shown.series_list[0].plot_item.setXRange(100.0, 110.0, padding=0)
 
-        assert shown._follow_view_range(99.0, centered=False) == pytest.approx((98.5, 108.5))
+        assert shown._follow_view_range(99.0, centered=False) == pytest.approx((97.0, 107.0))
 
     def test_a_new_window_length_refits(self, shown):
         shown.set_follow_mode("step")
@@ -390,7 +410,7 @@ class TestFollowStep:
         shown._update_interval_ns = 1_000_000_000 // 60
         shown.series_list[0].plot_item.setXRange(100.0, 110.0, padding=0)
 
-        assert shown._follow_view_range(105.0, centered=False) == pytest.approx((86.0, 106.0))
+        assert shown._follow_view_range(105.0, centered=False) == pytest.approx((90.0, 110.0))
 
     def test_scroll_ends_at_or_centres_on_the_anchor(self, shown):
         shown.set_follow_mode("scroll")

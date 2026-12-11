@@ -81,11 +81,31 @@ VIEW_SETUP_KEYS = ("modules", "is_split", "series", "view_duration", "show_overv
 # or a quick run through the duration combo is one write.
 VIEW_SAVE_DELAY_MS = 300
 
-# How far, as a share of the window, a "step" follow moves the view ahead of the data or the
-# playhead (at least one redraw interval): the view holds still in between, so most redraws keep
-# its time axis labels and transform: ~20-25 % less CPU per plot
+# How far a "step" follow moves the view ahead of the data or the playhead (follow_step_s): the
+# view holds still in between, so most redraws keep its time axis labels and transform: ~20-25 %
+# less CPU per plot
 # (wiki:findings/blinkview/py-stepping-the-main-plot-s-x-range-what-it-saves-at-1-hz-and-6.md).
+# A share of the window suits long windows only; up to 2 min a 5 % step jumps too often, so those
+# windows step by the round amounts below, chosen by eye per window length.
 FOLLOW_STEP_SHARE = 0.05
+# (longest window, step) in seconds; windows shorter than the first step by half their length
+FOLLOW_STEPS_S = ((10.0, 2.0), (30.0, 5.0), (120.0, 10.0))
+
+
+def follow_step_s(duration_s: float, interval_s: float) -> float:
+    """The step of a step follow for a window `duration_s` long redrawn every `interval_s`: at
+    least one redraw, or the view would move on every redraw, and at most half the window, or the
+    anchor would land near its left edge."""
+    if duration_s < FOLLOW_STEPS_S[0][0]:
+        step = duration_s / 2.0
+    else:
+        step = duration_s * FOLLOW_STEP_SHARE
+        for longest_s, step_s in FOLLOW_STEPS_S:
+            if duration_s <= longest_s:
+                step = step_s
+                break
+    return min(max(step, interval_s), duration_s / 2.0)
+
 
 FOLLOW_LABELS = {PLOT_FOLLOW_SCROLL: "Scroll", PLOT_FOLLOW_STEP: "Step"}
 
@@ -2139,9 +2159,7 @@ class TelemetryPlotter(QWidget):
             same_width = abs((view_hi - view_lo) - duration) <= duration * 1e-6
             if same_width and view_lo <= anchor_s <= view_hi:
                 return None
-        step = max(duration * FOLLOW_STEP_SHARE, self._update_interval_ns / 1_000_000_000.0)
-        # A step longer than half the window would leave the anchor near its left edge.
-        step = min(step, duration / 2.0)
+        step = follow_step_s(duration, self._update_interval_ns / 1_000_000_000.0)
         if view is not None and anchor_s < view[0]:
             return anchor_s - step, anchor_s - step + duration
         return anchor_s + step - duration, anchor_s + step
