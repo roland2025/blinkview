@@ -365,6 +365,8 @@ class TelemetryPlotter(QWidget):
         self._last_region_update_ns = 0
 
         self._last_data_update_ns = 0
+        # How far behind now a LIVE scroll's right edge trails, so rows still in the pipeline
+        # don't leave a gap there; also the redraw interval of a REPLAY view browsed by hand
         self.data_update_interval_ns = 250_000_000
 
         self._set_defaults()
@@ -1130,10 +1132,11 @@ class TelemetryPlotter(QWidget):
             # scrub has nothing new to show.
             if following:
                 should_redraw = force or playhead_active or arrived or self._history_grew()
-            elif not in_replay and (not self.is_auto_scroll or self.follow_mode == PLOT_FOLLOW_STEP):
-                # A still view (a step follow, or none) has no scroll to bring new rows in: draw
-                # them on the tick they arrive. _update_plots skips the series with nothing new in
-                # view.
+            elif not in_replay:
+                # LIVE draws the rows on the tick they arrive, at the plot's rate in every follow
+                # mode: the worker fetches them at that rate, and _update_plots skips the series
+                # with nothing new in view. A scroll used to draw rows at most every
+                # data_update_interval_ns, so a rate above 4 Hz only moved the axis.
                 should_redraw = True
             else:
                 should_redraw = force or arrived or time_since_data >= self.data_update_interval_ns

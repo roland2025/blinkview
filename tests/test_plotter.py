@@ -307,6 +307,20 @@ class TestFollowStep:
         shown.apply_updates(force=True)
         assert shown._current_view_range_s() != first
 
+    @pytest.mark.parametrize("mode", ["scroll", "step"])
+    def test_rows_are_drawn_on_every_tick_at_the_plot_rate(self, shown, mode):
+        # A scroll used to draw rows at most every 250 ms, whatever rate the plot was set to
+        shown.set_follow_mode(mode)
+        shown._on_freq_changed("30 Hz")
+        shown.apply_updates(force=True)
+        draws = []
+        original = shown._update_plots
+        shown._update_plots = lambda *a, **k: (draws.append(1), original(*a, **k))
+        for _ in range(3):
+            shown._last_update_ns = 0  # past the tick gate, well within 250 ms of the last draw
+            shown.apply_updates()
+        assert len(draws) == 3
+
     def test_a_step_view_holds_while_the_data_is_inside_it(self, qtbot, shown):
         shown.set_follow_mode("step")
         first = shown._current_view_range_s()
