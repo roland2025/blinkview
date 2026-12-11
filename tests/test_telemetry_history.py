@@ -22,11 +22,18 @@ from blinkview.core.dtypes import SEQ_NONE
 from blinkview.core.numpy_batch_manager import PooledLogBatch
 from blinkview.core.playback_clock import PlaybackMode
 from blinkview.core.task_manager import TaskManager
-from blinkview.core.telemetry_history import ModuleHistory, TelemetryHistoryStore
+from blinkview.core.telemetry_history import PYRAMID_MIN_NS_PER_PIXEL, ModuleHistory, TelemetryHistoryStore
 from blinkview.core.types.log_batch import TelemetryBatch
 from blinkview.core.types.telemetry import TelemetryBufferBundle
 from blinkview.ops.telemetry import PLOT_INTERPOLATION_MODE_LINEAR, nb_slice_and_downsample
-from blinkview.ops.telemetry_pyramid import PYRAMID_EMPTY_ID, PYRAMID_MAX_LEVELS, pyramid_view_level
+from blinkview.ops.telemetry_pyramid import (
+    PYRAMID_EMPTY_ID,
+    PYRAMID_MAX_LEVELS,
+    pyramid_exact_from_ns,
+    pyramid_level_width_ns,
+    pyramid_render_level,
+    pyramid_view_level,
+)
 from tests.fakes.real_registry import make_real_gui_context, make_real_registry
 
 BASE_NS = 1_700_000_000_000_000_000
@@ -337,6 +344,92 @@ class TestPyramid:
         # The first bucket shown starts at or after the floor: no row before it, maybe a few after
         assert y_min >= 201.0
         assert y_min <= 201.0 + 4 * 2
+
+
+class TestPyramidResolves:
+    """ModuleHistory.pyramid_resolves: the shared pyramid draws a view only from buckets of its
+    own render level; older views go to a window or a fold window (the plotter's _pick_source)."""
+
+    BUCKETS = 64
+
+    @pytest.fixture
+    def store(self, registry):
+        store = _store(registry, max_points=100, pyramid_buckets=self.BUCKETS)
+        store.backfill_budget_s = 60.0
+        return store
+
+    @pytest.fixture
+    def history(self, registry, module, store):
+        # 3 s of rows 1 ms apart: level k is exact for its newest 64 buckets of 4^k x 1.05 ms
+        history = store.acquire(module.id)
+        _push(registry, module, 0, 3000, channels=1, spacing_ns=MS)
+        store.poll()
+        _backfill_to_the_end(store, history)
+        return history
+
+    @staticmethod
+    def _resolves(history, t_min, t_max, num_px):
+        with history.lock:
+            return history.pyramid_resolves(t_min, t_max, num_px, history.covered_from_ns())
+
+    def test_a_view_one_ns_older_than_its_levels_reach_is_not_resolved_though_the_next_level_holds_it(self, history):
+        px = 16
+        span = px * pyramid_level_width_ns(1)  # a level-1 bucket per pixel
+        assert pyramid_render_level(span, px) == 1
+        with history.lock:
+            pyramid = history.pyramid
+            assert pyramid.n_levels >= 4
+            edge = pyramid_exact_from_ns(pyramid, 1)
+            assert history.own_level_from_ns(span, px) == edge
+            assert edge - 1 >= pyramid_exact_from_ns(pyramid, 2)  # the old rule took it
+        assert self._resolves(history, edge, edge + span, px)
+        assert not self._resolves(history, edge - 1, edge - 1 + span, px)
+
+    @pytest.mark.parametrize("bin_share", [0.6, 1.0, 1.5, 2.0])
+    @pytest.mark.parametrize("px", [4, 16, 30])
+    def test_a_view_at_the_live_end_is_resolved_at_its_own_level_as_rows_arrive(
+        self, registry, module, store, history, px, bin_share
+    ):
+        """Up to (C - 4) / 2 pixels, whatever the bin's rounding (a bin of 1 or 2 buckets of its
+        level) and wherever the level's ring edge has stepped to (it moves a coarser bucket at a
+        time)."""
+        for step in range(12):
+            with history.lock:
+                newest = history.newest_ns()
+                n_levels = history.pyramid.n_levels
+            for level in range(n_levels - 1):
+                span = int(px * pyramid_level_width_ns(level) * bin_share)
+                if span < PYRAMID_MIN_NS_PER_PIXEL * px:
+                    continue
+                for t_max in (newest, newest + 1, newest + span // 10):
+                    with history.lock:
+                        assert t_max - span >= history.own_level_from_ns(span, px)
+                    assert self._resolves(history, t_max - span, t_max, px)
+            _push(registry, module, 3000 + step * 37, 37, channels=1, spacing_ns=MS)
+            store.poll()
+
+    def test_a_plot_wider_than_half_a_level_takes_the_next_level_only_at_the_live_end(self, history):
+        px = self.BUCKETS  # 2 level-1 buckets per pixel: wider than level 1 holds
+        span = 2 * px * pyramid_level_width_ns(1)
+        assert pyramid_render_level(span, px) == 1
+        with history.lock:
+            newest = history.newest_ns()
+            assert newest - span < history.own_level_from_ns(span, px)
+        assert self._resolves(history, newest - span, newest, px)
+        assert not self._resolves(history, newest - 1 - span, newest - 1, px)
+
+    def test_a_still_view_flips_off_the_pyramid_once_as_its_level_moves_on(self, registry, module, store, history):
+        px = 16
+        span = px * pyramid_level_width_ns(1)
+        with history.lock:
+            t_min = history.own_level_from_ns(span, px) + 3 * MS
+        seen = []
+        for step in range(60):
+            seen.append(self._resolves(history, t_min, t_min + span, px))
+            _push(registry, module, 3000 + step * 5, 5, channels=1, spacing_ns=MS)
+            store.poll()
+        assert seen[0] and not seen[-1]
+        assert sum(a != b for a, b in zip(seen, seen[1:])) == 1
 
 
 _PYRAMID_ROWS = ("ids", "counts", "t_first", "t_last", "mn", "mx", "first", "last", "min_first")

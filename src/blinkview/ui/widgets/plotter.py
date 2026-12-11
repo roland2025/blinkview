@@ -32,7 +32,7 @@ from blinkview.ops.telemetry import (
     nb_downsample_inplace,
     nb_slice_and_downsample,
 )
-from blinkview.ops.telemetry_pyramid import pyramid_view_level
+from blinkview.ops.telemetry_pyramid import pyramid_level_width_ns, pyramid_view_level
 
 if TYPE_CHECKING:
     import pyqtgraph as pg
@@ -723,7 +723,7 @@ class TelemetryPlotter(QWidget):
         self, module: ModuleIdentity, history: ModuleHistory, t_min_ns: int, t_max_ns: int, num_px: int, floor_ns: int
     ) -> tuple:
         """Where `module`'s series are drawn from for the view [t_min_ns, t_max_ns] on num_px
-        pixels: the pyramid when it resolves the view at its pixels (at most one level coarser),
+        pixels: the pyramid when it draws the whole view from buckets of its own render level,
         the raw ring when the view lies within it, else a window of the view's raw rows, which
         the store's worker fetches when asked here. Until they arrive the pyramid stands in, and
         the time still to come is shaded as loading. A view with more rows than a window holds
@@ -737,11 +737,16 @@ class TelemetryPlotter(QWidget):
             if t_max_ns - t_min_ns >= PYRAMID_MIN_NS_PER_PIXEL * num_px:
                 if history.pyramid_resolves(t_min_ns, t_max_ns, num_px, max(lo_ns, history.covered_from_ns())):
                     return SOURCE_PYRAMID, None, ()
+                # From here on the pyramid draws the view at its own level, as a fold would: only
+                # the older part needs folding, or shading while it is
+                own_from_ns = history.own_level_from_ns(t_max_ns - t_min_ns, num_px)
             else:
                 ring_lo = history.ring_oldest_ns()
                 holds_all = not history.loading and not history.gaps and ring_lo <= history.covered_from_ns()
                 if lo_ns >= ring_lo or holds_all:
                     return SOURCE_RING, None, ()
+                # Every pyramid level is coarser than this view
+                own_from_ns = newest_ns + 1
             # Raw rows are worth it only if the view's fit a window
             too_many_rows = (t_max_ns - t_min_ns) * history.row_rate / 1e9 > 2 * WINDOW_ROWS_PER_SIDE
         hi_ns = min(t_max_ns, newest_ns)
@@ -773,40 +778,59 @@ class TelemetryPlotter(QWidget):
         if fold is None:
             return SOURCE_PYRAMID, None, ()
         level = max(pyramid_view_level(t_max_ns - t_min_ns, num_px), FOLD_MIN_LEVEL)
-        self._ask_fold(fold, lo_ns, hi_ns, level, generation)
+        need_hi_ns = self._ask_fold(fold, lo_ns, min(hi_ns, own_from_ns - 1), hi_ns, level, generation, newest_ns)
         with fold.lock:
-            if fold.generation != generation or fold.pyramid is None or fold.hi_ns < lo_ns or hi_ns < fold.lo_ns:
-                return SOURCE_PYRAMID, fold, ((lo_ns, hi_ns),)
+            if fold.generation != generation or fold.pyramid is None or fold.hi_ns < lo_ns or need_hi_ns < fold.lo_ns:
+                return SOURCE_PYRAMID, fold, ((lo_ns, need_hi_ns),)
             if fold.level > level:
                 # Folded for a wider view: still finer than the pyramid, until the finer fold
-                return SOURCE_FOLD, fold, ((lo_ns, hi_ns),)
-            return SOURCE_FOLD, fold, fold.loading_spans(lo_ns, hi_ns)
+                return SOURCE_FOLD, fold, ((lo_ns, need_hi_ns),)
+            return SOURCE_FOLD, fold, fold.loading_spans(lo_ns, need_hi_ns)
 
-    def _ask_fold(self, fold: TelemetryFoldWindow, lo_ns: int, hi_ns: int, level: int, generation: int):
-        """Asks the store to fold [lo_ns, hi_ns] with a view's width of margin each side at the
-        view's level, as _ask_window asks for rows: not while the newest request covers the view
-        with a quarter span to spare at this level or a finer one, so panning or zooming out
-        within it folds nothing again."""
+    def _ask_fold(
+        self,
+        fold: TelemetryFoldWindow,
+        lo_ns: int,
+        need_hi_ns: int,
+        hi_ns: int,
+        level: int,
+        generation: int,
+        newest_ns: int,
+    ) -> int:
+        """Asks the store to fold the view [lo_ns, hi_ns] with a view's width of margin each side
+        at the view's level, as _ask_window asks for rows: not while the newest request covers
+        [lo_ns, need_hi_ns] (the part the shared pyramid can't draw at this level) with a quarter
+        span to spare at this level or a finer one, so panning or zooming out within it, or the
+        live end moving on, folds nothing again.
+
+        Not past the bucket of the module's newest row: rows still to come there would be missing
+        from the fold, while the shared pyramid draws that recent time at the view's level (or,
+        for a view finer than the pyramid, coarser by at most that bucket). Returns the end of
+        what the fold is to draw, the part shaded as loading until it does."""
         span = max(hi_ns - lo_ns, 1)
         margin = span // 4
+        want_lo = lo_ns - span
+        want_hi = min(hi_ns + span, newest_ns - newest_ns % pyramid_level_width_ns(level) - 1)
+        fold_hi = max(lo_ns, min(need_hi_ns, want_hi))
         req_lo, req_hi, req_level, req_generation = fold.requested
         if (
             req_generation == generation
             and req_level <= level
             and req_lo <= lo_ns - margin
-            and hi_ns + margin <= req_hi
+            and min(need_hi_ns + margin, want_hi) <= req_hi
         ):
             with fold.lock:
                 if fold.pending or fold.generation != generation:
-                    return
+                    return fold_hi
                 # Cut down to the ring's size short of the view: a request centred on this view
                 # may hold it
-                capped_off = not fold.covers(lo_ns, hi_ns) and (lo_ns - span, hi_ns + span) != (req_lo, req_hi)
+                capped_off = not fold.covers(lo_ns, fold_hi) and (want_lo, want_hi) != (req_lo, req_hi)
             if not capped_off:
-                return
+                return fold_hi
         store = self._store()
         if store is not None:
-            store.request_fold_window(fold, lo_ns - span, hi_ns + span, level, generation, lo_ns, hi_ns)
+            store.request_fold_window(fold, want_lo, want_hi, level, generation, lo_ns, fold_hi)
+        return fold_hi
 
     def _fold_window_for(self, module: ModuleIdentity, history: ModuleHistory) -> Optional[TelemetryFoldWindow]:
         """The plot's fold window of `module`, opened on first use."""

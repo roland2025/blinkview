@@ -381,18 +381,40 @@ class ModuleHistory:
             return 0
         return pyramid_covered_from_ns(self.pyramid)
 
+    def own_level_from_ns(self, span_ns: int, num_px: int) -> int:
+        """The oldest time render() draws a view span_ns wide on num_px pixels from buckets of
+        its own render level; older parts of it come from coarser levels, 4x and more wider than
+        the view's bins. 0 when the view's level is the coarsest held, which holds everything.
+        Caller holds the lock."""
+        pyramid = self.pyramid
+        if pyramid is None:
+            return 0
+        level = pyramid_render_level(span_ns, num_px)
+        if level >= pyramid.n_levels - 1:
+            return 0
+        return pyramid_exact_from_ns(pyramid, level)
+
     def pyramid_resolves(self, t_min_ns: int, t_max_ns: int, num_px: int, from_ns: int) -> bool:
         """Whether render() draws the view [t_min_ns, t_max_ns] on num_px pixels, from from_ns
-        on (where its rows begin), from buckets at most one level coarser than its render bin.
-        Each level is exact only for its newest buckets, so a view far enough back would come from
-        a level 16x or more coarser than its pixels. Caller holds the lock."""
+        on (where its rows begin), from buckets of its own render level. Each level is exact only
+        for its newest buckets, so a view a few widths back would come from a coarser level at
+        up to 8 px a bucket, where a fold window draws it at 1-2.
+
+        A view at the live end always fits its level on plots up to (C - 4) / 2 px wide, 4094 at
+        C = 8192: it spans at most 2 of its level's buckets per pixel, and the level's exact part
+        starts up to 3 buckets late, on the next level's bucket edge. A wider one reaching the
+        newest row takes its oldest part from one level coarser instead: a fold window can't
+        follow the live end. Caller holds the lock."""
         pyramid = self.pyramid
         if pyramid is None:
             return True
         level = pyramid_render_level(t_max_ns - t_min_ns, num_px)
         if level >= pyramid.n_levels - 1:
             return True
-        return max(t_min_ns, from_ns) >= pyramid_exact_from_ns(pyramid, level + 1)
+        lo_ns = max(t_min_ns, from_ns)
+        if lo_ns >= pyramid_exact_from_ns(pyramid, level):
+            return True
+        return t_max_ns >= self.newest_ns() and lo_ns >= pyramid_exact_from_ns(pyramid, level + 1)
 
 
 class TelemetryWindow:

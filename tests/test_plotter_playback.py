@@ -23,6 +23,7 @@ import blinkview.core.telemetry_history as history_module
 import blinkview.ui.widgets.plotter as plotter_module
 from blinkview.core.numpy_batch_manager import PooledLogBatch
 from blinkview.core.playback_clock import PlaybackMode
+from blinkview.ops.telemetry_pyramid import pyramid_exact_from_ns, pyramid_render_level
 from blinkview.ui.widgets.plotter import SOURCE_FOLD, SOURCE_PYRAMID, SOURCE_RING, SOURCE_WINDOW, TelemetryPlotter
 from tests.fakes.real_registry import make_real_gui_context, make_real_registry
 
@@ -745,34 +746,39 @@ def _counting_fold_fetches(monkeypatch):
     return threads
 
 
-class TestFoldWindowsThroughTheWorker:
-    """Coarse views older than the shared pyramid resolves, with more rows than a window holds
-    (phase 5): the plot asks the store's worker to fold the view's range into buckets of its own
-    resolution and draws them as far as they are folded."""
+class _FoldRows:
+    """A module of rows 1 ms apart, row i valued (i * 7919) % 1000, the newest at about now, and
+    a window bound of 20 rows a side, so a coarse view the shared pyramid doesn't resolve folds."""
 
     SPACING_NS = 1_000_000
+    PYRAMID_BUCKETS = 64
+    ROWS = 3000
 
-    @pytest.fixture
-    def fold_plotter(self, qapp, qtbot, registry, monkeypatch):
-        """3000 rows 1 ms apart, a pyramid whose level 1 reaches back ~0.27 s, and a window
-        bound of 20 rows a side, so a view of 0.1 s or more a second back neither resolves nor
-        fits a window."""
-        monkeypatch.setattr(plotter_module, "WINDOW_ROWS_PER_SIDE", 20)
-        store = registry.telemetry_history
-        store.max_points = 100
-        store.pyramid_buckets = 64
-        store.backfill_budget_s = 60.0
-        module = registry.id_registry.get_device("plottertest").get_module("floats")
-        self.base_ns = registry.now_ns() - 3_000_000_000
+    def _push_rows(self, registry, module, first, count):
         device = registry.id_registry.get_device("plottertest")
         src = registry.system_ctx.array_pool.create(
-            PooledLogBatch, 3000, 3000 * 8, has_levels=True, has_modules=True, has_devices=True
+            PooledLogBatch, count, count * 8, has_levels=True, has_modules=True, has_devices=True
         )
         with src:
-            for i in range(3000):
+            for i in range(first, first + count):
                 ts = self.base_ns + i * self.SPACING_NS
                 src.insert_any(ts, ts, f"{(i * 7919) % 1000}".encode(), level=0, module=module.id, device=device.id)
             registry.central.log_pool.batch_append(src)
+        self.rows = max(self.rows, first + count)
+
+    @pytest.fixture
+    def fold_plotter(self, qapp, qtbot, registry, monkeypatch):
+        """ROWS rows; at 3000 and 64 buckets the pyramid's level 1 reaches back ~0.27 s, so a
+        view of 0.1 s or more a second back neither resolves nor fits a window."""
+        monkeypatch.setattr(plotter_module, "WINDOW_ROWS_PER_SIDE", 20)
+        store = registry.telemetry_history
+        store.max_points = 100
+        store.pyramid_buckets = self.PYRAMID_BUCKETS
+        store.backfill_budget_s = 60.0
+        module = registry.id_registry.get_device("plottertest").get_module("floats")
+        self.base_ns = registry.now_ns() - self.ROWS * self.SPACING_NS
+        self.rows = 0
+        self._push_rows(registry, module, 0, self.ROWS)
         registry.playback_clock.tick(registry.now_ns())
         plotter = TelemetryPlotter(make_real_gui_context(registry))
         qtbot.addWidget(plotter)
@@ -798,13 +804,19 @@ class TestFoldWindowsThroughTheWorker:
 
         from blinkview.ops.telemetry_pyramid import allocate_pyramid, nb_pyramid_fold, nb_pyramid_render
 
-        k = np.arange(3000, dtype=np.int64)
+        k = np.arange(self.rows, dtype=np.int64)
         pyramid = allocate_pyramid(1, 8, 8192)
         nb_pyramid_fold(pyramid, self.base_ns + k * self.SPACING_NS, ((k * 7919) % 1000).astype(float)[:, None])
         out_x, out_y = np.zeros(20_000), np.zeros(20_000)
         num_px = plotter._get_target_resolution(plotter.series_list[0].plot_item)
         n, _, _ = nb_pyramid_render(pyramid, 0, out_x, out_y, t_min_ns, t_max_ns, num_px, 0, False)
         return out_x[:n], out_y[:n]
+
+
+class TestFoldWindowsThroughTheWorker(_FoldRows):
+    """Coarse views older than the shared pyramid resolves, with more rows than a window holds
+    (phase 5): the plot asks the store's worker to fold the view's range into buckets of its own
+    resolution and draws them as far as they are folded."""
 
     def test_an_old_coarse_view_is_drawn_from_its_folded_range(self, fold_plotter, monkeypatch):
         import numpy as np
@@ -921,3 +933,179 @@ class TestFoldWindowsThroughTheWorker:
         plotter._update_plots()
         plotter.close()
         assert store._fold_windows_snapshot == ()
+
+
+class TestOwnLevelThroughTheWorker(_FoldRows):
+    """The shared pyramid draws a view only at its own render level: a coarse view older than
+    that level reaches is folded even where the next level used to draw it (at up to 8 px a
+    bucket), while views at the live end stay on the pyramid with no worker trip."""
+
+    # 6 s of rows: level 0 is exact for the newest ~2.1 s, level 1 (the coarsest) holds it all
+    PYRAMID_BUCKETS = 2048
+    ROWS = 6000
+
+    def _edge_ns(self, plotter, t_min_ns, t_max_ns):
+        """Where the view's own level starts in the plot's history, checking that the view is
+        coarse and that its level isn't the coarsest held (which holds everything)."""
+        history = plotter.histories[plotter.module]
+        num_px = plotter._get_target_resolution(plotter.series_list[0].plot_item)
+        assert t_max_ns - t_min_ns >= plotter_module.PYRAMID_MIN_NS_PER_PIXEL * num_px
+        with history.lock:
+            level = pyramid_render_level(t_max_ns - t_min_ns, num_px)
+            assert level < history.pyramid.n_levels - 1
+            return pyramid_exact_from_ns(history.pyramid, level)
+
+    def _redraw_served(self, plotter):
+        _serve(plotter)
+        plotter._last_update_ns = 0
+        plotter.apply_updates()
+
+    def _push_until_now(self, plotter):
+        registry = plotter.gui_context.registry
+        due = (registry.now_ns() - self.base_ns) // self.SPACING_NS
+        if due > self.rows:
+            self._push_rows(registry, plotter.module, self.rows, due - self.rows)
+        _fill(plotter)
+
+    def test_a_view_older_than_its_levels_reach_is_folded_where_the_next_level_held_it(self, fold_plotter):
+        import numpy as np
+
+        plotter = fold_plotter
+        series = plotter.series_list[0]
+        t_min_ns, t_max_ns = self._view(plotter, 1.0, 1.0)
+        assert t_max_ns < self._edge_ns(plotter, t_min_ns, t_max_ns)
+        # The overview spans the whole history, which the pyramid always draws: never a fold
+        plotter._update_overview()
+        assert plotter.fold_windows == {}
+        plotter._update_plots()
+        assert series._drawn_kind == SOURCE_PYRAMID
+        assert plotter.windows == {}
+        assert plotter.fold_windows[plotter.module].pending
+        loading = _visible_shading(plotter, series.plot_item, loading=True)
+        assert any(lo <= t_min_ns / 1e9 + 1e-6 and hi >= t_max_ns / 1e9 - 1e-6 for lo, hi in loading)
+
+        self._redraw_served(plotter)
+        assert series._drawn_kind == SOURCE_FOLD
+        x, y = series.curve.getData()
+        ref_x, ref_y = self._reference(plotter, t_min_ns, t_max_ns)
+        assert np.array_equal(y, ref_y) and np.abs(x - ref_x).max() < 1e-6
+        assert _visible_shading(plotter, series.plot_item, loading=True) == []
+
+    def test_a_view_across_the_levels_edge_waits_only_for_its_older_part_and_keeps_its_fold_as_rows_arrive(
+        self, fold_plotter
+    ):
+        import numpy as np
+
+        plotter = fold_plotter
+        series = plotter.series_list[0]
+        t_min_ns, t_max_ns = self._view(plotter, 3.3, 1.0)
+        edge = self._edge_ns(plotter, t_min_ns, t_max_ns)
+        assert t_min_ns < edge < t_max_ns
+        plotter._update_plots()
+        fold = plotter.fold_windows[plotter.module]
+        # The newer part is drawn at its own level already: not shaded as loading
+        loading = _visible_shading(plotter, series.plot_item, loading=True)
+        assert loading and max(hi for _, hi in loading) * 1e9 <= edge + 1_000
+        # Never past the bucket of the newest row, whose rows are still arriving
+        assert fold.requested[1] < self.base_ns + self.rows * self.SPACING_NS
+
+        self._redraw_served(plotter)
+        assert series._drawn_kind == SOURCE_FOLD
+        requests = fold.request_id
+        # The level's edge moves past the whole view: the fold still covers it, nothing refolds
+        for _ in range(10):
+            self._push_rows(plotter.gui_context.registry, plotter.module, self.rows, 150)
+            self._redraw_served(plotter)
+            assert series._drawn_kind == SOURCE_FOLD
+            assert fold.request_id == requests
+            _, y = series.curve.getData()
+            assert np.array_equal(y, self._reference(plotter, t_min_ns, t_max_ns)[1])
+        assert self._edge_ns(plotter, t_min_ns, t_max_ns) > t_max_ns
+        assert _visible_shading(plotter, series.plot_item, loading=True) == []
+
+    def test_a_still_view_at_the_edge_flips_to_a_fold_once_as_rows_arrive(self, fold_plotter):
+        import numpy as np
+
+        plotter = fold_plotter
+        series = plotter.series_list[0]
+        t_min_ns, t_max_ns = self._view(plotter, 3.9, 1.0)
+        edge = self._edge_ns(plotter, t_min_ns, t_max_ns)
+        t_min_ns, t_max_ns = self._view(plotter, (edge - self.base_ns) / 1e9 + 0.005, 1.0)
+        assert t_min_ns >= self._edge_ns(plotter, t_min_ns, t_max_ns)
+        kinds = []
+        for _ in range(20):
+            self._redraw_served(plotter)
+            kinds.append(series._drawn_kind)
+            self._push_rows(plotter.gui_context.registry, plotter.module, self.rows, 2)
+        assert kinds[0] == SOURCE_PYRAMID and kinds[-1] == SOURCE_FOLD
+        assert sum(a != b for a, b in zip(kinds, kinds[1:])) == 1
+        assert plotter.fold_windows[plotter.module].request_id == 1
+        self._redraw_served(plotter)
+        _, y = series.curve.getData()
+        assert np.array_equal(y, self._reference(plotter, t_min_ns, t_max_ns)[1])
+
+    def test_a_fine_view_at_the_live_end_draws_the_rows_that_arrive_after_its_fold(self, fold_plotter):
+        """Too old for the ring (100 rows) and too many rows for a window: folded. The fold stops
+        at the newest row's bucket, so the rows that arrive later are folded at the next redraw
+        instead of being missing from it."""
+        plotter = fold_plotter
+        series = plotter.series_list[0]
+        newest_s = (self.base_ns + (self.rows - 1) * self.SPACING_NS) / 1e9
+        series.plot_item.setXRange(newest_s - 0.4, newest_s + 0.1, padding=0)
+        plotter._update_plots()
+        self._redraw_served(plotter)
+        assert series._drawn_kind == SOURCE_FOLD
+        fold = plotter.fold_windows[plotter.module]
+        assert fold.requested[1] < newest_s * 1e9
+
+        self._push_rows(plotter.gui_context.registry, plotter.module, self.rows, 50)
+        _fill(plotter)
+        plotter._update_plots()
+        self._redraw_served(plotter)
+        x, y = series.curve.getData()
+        newest_ns = self.base_ns + (self.rows - 1) * self.SPACING_NS
+        assert x[-1] * 1e9 >= newest_ns - 2 * self.SPACING_NS
+        assert {float((i * 7919) % 1000) for i in range(self.rows - 50, self.rows - 2)} <= set(y.tolist())
+
+    def test_live_and_recent_views_stay_on_the_pyramid_with_no_worker_trip(self, fold_plotter):
+        plotter = fold_plotter
+        series = plotter.series_list[0]
+        plotter.view_duration = 0.8
+        plotter.set_follow_mode("scroll")
+        plotter.set_autoscroll(True)
+        for _ in range(10):
+            self._push_until_now(plotter)
+            plotter.apply_updates(force=True)
+            (t_min, t_max), _ = series.plot_item.viewRange()
+            self._edge_ns(plotter, int(t_min * 1e9), int(t_max * 1e9))
+            assert series._drawn_kind == SOURCE_PYRAMID
+
+        # Paused a little back, within the level's reach
+        plotter.set_autoscroll(False)
+        newest_s = (self.base_ns + self.rows * self.SPACING_NS) / 1e9
+        series.plot_item.setXRange(newest_s - 2.0, newest_s - 1.0, padding=0)
+        plotter._update_plots()
+        assert series._drawn_kind == SOURCE_PYRAMID
+        assert plotter.fold_windows == {} and plotter.windows == {}
+        assert plotter.gui_context.registry.telemetry_history._fold_windows_snapshot == ()
+
+    def test_replay_folds_an_old_paused_view_once_and_none_near_the_live_end(self, fold_plotter):
+        plotter = fold_plotter
+        series = plotter.series_list[0]
+        registry = plotter.gui_context.registry
+        clock = registry.playback_clock
+        registry.playback_clock.tick(registry.now_ns())
+        plotter.view_duration = 1.0
+        newest_ns = self.base_ns + (self.rows - 1) * self.SPACING_NS
+        clock.enter_replay(newest_ns - 600_000_000)
+        plotter.apply_updates(force=True)
+        assert series._drawn_kind == SOURCE_PYRAMID
+        assert plotter.fold_windows == {}
+
+        clock.seek(self.base_ns + 1_500_000_000)
+        plotter.apply_updates(force=True)
+        fold = plotter.fold_windows[plotter.module]
+        for _ in range(5):
+            self._redraw_served(plotter)
+            assert series._drawn_kind == SOURCE_FOLD
+        assert fold.request_id == 1

@@ -329,7 +329,7 @@ class TestRenderEdges:
 
 
 class TestRenderLevelHelpers:
-    """The Python twins a plot uses to tell whether the pyramid resolves a view (phase 4)."""
+    """The Python twins a plot uses to tell whether the pyramid draws a view at its own level."""
 
     def test_exact_from_matches_the_kernels_segment_start_at_every_level(self):
         times, values = _samples(20_000, seed=3, mean_gap_ns=400_000)
@@ -337,6 +337,29 @@ class TestRenderLevelHelpers:
         assert pyr.n_levels >= 4
         for level in range(pyr.n_levels):
             assert pyramid_exact_from_ns(pyr, level) == nb_pyramid_segment_start(pyr, level)
+
+    def test_each_levels_exact_part_reaches_at_least_c_minus_4_buckets_back_from_the_newest_row(self):
+        """What keeps a view at the live end on its own level (ModuleHistory.pyramid_resolves):
+        the exact part starts on the next level's bucket edge, at most 3 of its own buckets late,
+        wherever the newest row falls."""
+        buckets = 64
+        times = BASE_NS + np.cumsum(np.random.default_rng(5).integers(100_000, 3_000_000, 40_000))
+        values = np.zeros((times.size, 1))
+        pyr = allocate_pyramid(1, 1, buckets)
+        seen = set()
+        for s in range(0, times.size, 97):
+            t = times[s : s + 97]
+            levels = pyramid_levels_for_span(int(t[-1]) - int(times[0]), buckets)
+            if levels > pyr.n_levels:
+                pyr = grow_pyramid(pyr, levels)
+            nb_pyramid_fold(pyr, t, values[s : s + 97])
+            for level in range(pyr.n_levels - 1):
+                width = 1 << (PYRAMID_LEVEL0_SHIFT + PYRAMID_LEVEL_SHIFT * level)
+                reach = int(t[-1]) - pyramid_exact_from_ns(pyr, level)
+                assert reach >= (buckets - 4) * width
+                seen.add(reach // width)
+        assert pyr.n_levels >= 4
+        assert min(seen) == buckets - 4  # the bound is reached, not loose
 
     @pytest.mark.parametrize(
         ("span_ns", "num_px", "level"),
