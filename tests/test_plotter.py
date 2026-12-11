@@ -317,20 +317,25 @@ class TestFollowStep:
     @pytest.mark.parametrize(
         "duration_s, step_s",
         [
-            (600.0, 30.0),  # past 2 min: 5 % of the window
-            (180.0, 9.0),
+            (600.0, 30.0),  # past 2 min: 5 % of the window, from 10 s up
+            (180.0, 10.0),
             (120.0, 10.0),
             (60.0, 10.0),
             (45.0, 10.0),
             (30.0, 5.0),
             (20.0, 5.0),
             (10.0, 2.0),
-            (5.0, 2.5),  # under 10 s: half the window
+            (5.0, 2.0),  # under 10 s: half the window, up to 2 s
             (2.0, 1.0),
         ],
     )
     def test_the_step_per_window_length(self, duration_s, step_s):
         assert plotter_module.follow_step_s(duration_s, 1 / 60) == pytest.approx(step_s)
+
+    def test_the_step_never_shrinks_as_the_window_grows(self):
+        durations = [d / 10 for d in range(5, 6000)]
+        steps = [plotter_module.follow_step_s(d, 1 / 60) for d in durations]
+        assert all(a <= b for a, b in zip(steps, steps[1:]))
 
     def test_the_step_is_at_least_one_redraw_and_at_most_half_the_window(self):
         assert plotter_module.follow_step_s(10.0, 3.0) == pytest.approx(3.0)

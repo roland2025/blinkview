@@ -86,9 +86,11 @@ VIEW_SAVE_DELAY_MS = 300
 # less CPU per plot
 # (wiki:findings/blinkview/py-stepping-the-main-plot-s-x-range-what-it-saves-at-1-hz-and-6.md).
 # A share of the window suits long windows only; up to 2 min a 5 % step jumps too often, so those
-# windows step by the round amounts below, chosen by eye per window length.
+# windows step by the round amounts below, chosen by eye per window length. The step never
+# shrinks as the window grows: shorter windows than the first take half their length up to its
+# step, longer ones than the last a share of the window from its step up.
 FOLLOW_STEP_SHARE = 0.05
-# (longest window, step) in seconds; windows shorter than the first step by half their length
+# (longest window, step) in seconds
 FOLLOW_STEPS_S = ((10.0, 2.0), (30.0, 5.0), (120.0, 10.0))
 
 
@@ -97,9 +99,9 @@ def follow_step_s(duration_s: float, interval_s: float) -> float:
     least one redraw, or the view would move on every redraw, and at most half the window, or the
     anchor would land near its left edge."""
     if duration_s < FOLLOW_STEPS_S[0][0]:
-        step = duration_s / 2.0
+        step = min(duration_s / 2.0, FOLLOW_STEPS_S[0][1])
     else:
-        step = duration_s * FOLLOW_STEP_SHARE
+        step = max(duration_s * FOLLOW_STEP_SHARE, FOLLOW_STEPS_S[-1][1])
         for longest_s, step_s in FOLLOW_STEPS_S:
             if duration_s <= longest_s:
                 step = step_s
