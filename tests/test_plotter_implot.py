@@ -10,8 +10,10 @@ setup, switching in place, saved views, falling back to pyqtgraph, and real ImPl
 conftest runs Qt on its offscreen platform, which has no OpenGL, so TestFrames skips there. Run it
 on a real display with: QT_QPA_PLATFORM=windows pytest tests/test_plotter_implot.py"""
 
+import gc
 import json
 import time
+import weakref
 
 import numpy as np
 import pytest
@@ -76,6 +78,10 @@ def fresh_preparation(monkeypatch):
     monkeypatch.setattr(implot_canvas, "_unavailable_reason", None)
     monkeypatch.setattr(implot_canvas, "_preparing", False)
     monkeypatch.setattr(implot_canvas, "_notifier", None)
+    # Earlier tests leave Qt objects in reference cycles (pyqtgraph's own menus among them). A
+    # GC run that starts on the preparation thread deletes them there and deadlocks with the GUI
+    # thread, so they go here, on the GUI thread, first.
+    gc.collect()
 
 
 @pytest.fixture
@@ -506,6 +512,50 @@ class TestSavedView:
         assert plotter.gpu_action.isChecked()
         qtbot.wait(VIEW_SAVE_DELAY_MS + 100)
         assert sent == []
+
+
+class TestFreedOnClose:
+    """A closed plot is freed by reference counting alone. Left in a reference cycle, its Qt
+    objects wait for a cyclic GC run, which can come on any thread: one on the GPU mode's
+    preparation thread deleted a plot's QMenu there and deadlocked with the GUI thread."""
+
+    @staticmethod
+    def _freed_without_gc(qtbot, gui_context, registry, renderer, show):
+        device = registry.id_registry.get_device("board")
+        _push_samples(registry, device.get_module("battery"), device)
+        gc.collect()
+        gc.disable()
+        try:
+            plotter = TelemetryPlotter(gui_context, state=_state(registry, show_overview=True))
+            plotter.resize(900, 600)
+            if show:
+                plotter.show()
+                qtbot.waitExposed(plotter)
+            plotter.set_renderer(renderer)
+            _fill(plotter)
+            plotter.apply_updates(force=True)
+            plotter.set_split_mode(True)
+            qtbot.wait(50)
+            ref = weakref.ref(plotter)
+            plotter.close()
+            shiboken6.delete(plotter)
+            del plotter
+            return ref() is None
+        finally:
+            gc.enable()
+
+    def test_a_pyqtgraph_plot(self, qtbot, gui_context, registry):
+        assert self._freed_without_gc(qtbot, gui_context, registry, RENDERER_PYQTGRAPH, show=True)
+
+    @needs_implot
+    @pytest.mark.usefixtures("gpu_available")
+    def test_a_gpu_plot(self, qtbot, gui_context, registry):
+        assert self._freed_without_gc(qtbot, gui_context, registry, RENDERER_IMPLOT, show=False)
+
+    @needs_implot
+    @pytest.mark.usefixtures("real_gl", "gpu_available")
+    def test_a_shown_gpu_plot(self, qtbot, gui_context, registry):
+        assert self._freed_without_gc(qtbot, gui_context, registry, RENDERER_IMPLOT, show=True)
 
 
 def _shown_canvas(qtbot, plotter):

@@ -25,6 +25,7 @@ import os
 import sys
 import threading
 import time
+import weakref
 from typing import TYPE_CHECKING, Callable, Optional, Sequence
 
 import numpy as np
@@ -302,7 +303,8 @@ class _PlotWindow(QOpenGLWindow):
 
     def __init__(self, canvas: "ImPlotCanvas"):
         super().__init__()
-        self._canvas = canvas
+        # Weak: the canvas holds this window, and a cycle would leave both to a cyclic GC run
+        self._canvas = weakref.proxy(canvas)
         fmt = _surface_format()
         # Frames are paced by the plotter's ticks. A vsync'd swap would block the UI thread for up
         # to a refresh period on every frame.
@@ -360,7 +362,8 @@ class ImPlotCanvas(QWidget):
 
     def __init__(self, host: "PlotHost"):
         super().__init__(host)
-        self._host = host
+        # Weak, as in PyqtgraphRenderer: no cycle with the plotter
+        self._host = weakref.proxy(host)
         self.error: Optional[str] = None
 
         self._ctx = None
@@ -406,10 +409,11 @@ class ImPlotCanvas(QWidget):
         self.last_region_px: Optional[tuple[float, float, float, float]] = None
 
         self._window = _PlotWindow(self)
+        # Names, not the host's bound methods, which would hold it strongly
         self._drag_handlers = {
-            QEvent.Type.DragEnter: host.dragEnterEvent,
-            QEvent.Type.DragMove: host.dragMoveEvent,
-            QEvent.Type.Drop: host.dropEvent,
+            QEvent.Type.DragEnter: "dragEnterEvent",
+            QEvent.Type.DragMove: "dragMoveEvent",
+            QEvent.Type.Drop: "dropEvent",
         }
         self._window.installEventFilter(self)
         self._container = QWidget.createWindowContainer(self._window, self)
@@ -666,7 +670,7 @@ class ImPlotCanvas(QWidget):
     def _fail(self, reason: str):
         self.error = reason
         self._renderer = None
-        QTimer.singleShot(0, lambda: self._host.on_renderer_failed(self, reason))
+        QTimer.singleShot(0, self, lambda: self._host.on_renderer_failed(self, reason))
 
     def _init_gl(self):
         try:
@@ -1192,6 +1196,6 @@ class ImPlotCanvas(QWidget):
         if watched is self._window:
             handler = self._drag_handlers.get(event.type())
             if handler is not None:
-                handler(event)
+                getattr(self._host, handler)(event)
                 return True
         return False

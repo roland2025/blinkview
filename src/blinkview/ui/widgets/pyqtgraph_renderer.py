@@ -16,6 +16,7 @@ moved only on steps and overview redraws."""
 from __future__ import annotations
 
 import math
+import weakref
 from typing import TYPE_CHECKING, Callable, Optional, Sequence
 
 import numpy as np
@@ -102,7 +103,9 @@ class PyqtgraphRenderer:
         pg.setConfigOptions(antialias=False)
         pg.setConfigOptions(enableExperimental=True)
 
-        self._host = host
+        # Weak, so a closed plotter is freed at once, not by a cyclic GC run: that may come on a
+        # worker thread and delete the plotter's Qt objects there, which can deadlock or crash
+        self._host = weakref.proxy(host)
         self.graph_view = pg.GraphicsLayoutWidget()
         # QGraphicsView accepts dragEnter via its scene but then ignores every dragMove (no scene
         # item takes drops), so drags over the plot area show "forbidden" and never reach the
