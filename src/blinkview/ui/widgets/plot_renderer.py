@@ -227,8 +227,8 @@ class PlotRenderer(Protocol):
         """The plot's redraw rate (its update_freq)."""
 
     def rate_cap_hz(self) -> Optional[int]:
-        """A lower rate than set_rate_hz's that it can present at right now (the GPU canvas while
-        the app is in the background), else None."""
+        """The highest rate it presents at right now, which the plot's ticks keep to (the GPU
+        canvas: lower while the app is in the background); None for no cap."""
 
     def present(self) -> None:
         """The end of a change (a tick, a navigation): what it changed is shown, with one paint."""
