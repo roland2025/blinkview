@@ -134,7 +134,12 @@ def _push_samples(registry, module, device, count=200, spacing_ns=20_000_000):
         for i in range(count):
             ts = base + i * spacing_ns
             src.insert_any(
-                ts, ts, f"{float(i % 50)} {float(2 * (i % 50))}".encode("ascii"), level=0, module=module.id, device=device.id
+                ts,
+                ts,
+                f"{float(i % 50)} {float(2 * (i % 50))}".encode("ascii"),
+                level=0,
+                module=module.id,
+                device=device.id,
             )
         registry.central.log_pool.batch_append(src)
 
@@ -249,7 +254,9 @@ class TestPreparation:
         assert called_on == [threading.main_thread()]
         assert implot_canvas.prepare_gpu_mode(lambda: None) is True  # known from now on
 
-    def test_the_plotter_draws_with_pyqtgraph_until_it_is_known(self, qtbot, make_plotter, registry, fresh_preparation, no_dialogs):
+    def test_the_plotter_draws_with_pyqtgraph_until_it_is_known(
+        self, qtbot, make_plotter, registry, fresh_preparation, no_dialogs
+    ):
         plotter = make_plotter()
         plotter.set_renderer(RENDERER_IMPLOT)
 
@@ -449,7 +456,9 @@ def _bound(qtbot, plotter):
 @needs_implot
 @pytest.mark.usefixtures("gpu_available")
 class TestSavedView:
-    def test_switching_a_bound_plot_saves_the_renderer_and_back_removes_it(self, qtbot, make_plotter, registry, gui_context):
+    def test_switching_a_bound_plot_saves_the_renderer_and_back_removes_it(
+        self, qtbot, make_plotter, registry, gui_context
+    ):
         plotter = make_plotter(_state(registry))
         plotter.save_as_view("Battery").result(timeout=5)
         _bound(qtbot, plotter)
@@ -576,6 +585,42 @@ class TestFrames:
 
         qtbot.waitUntil(lambda: not live_plotter.is_auto_scroll, timeout=TIMEOUT_MS)
         assert not live_plotter.autoscroll_action.isChecked()
+
+    def test_right_dragging_zooms_around_the_pressed_point(self, qtbot, live_plotter):
+        # As pyqtgraph: 2 % per pixel, right zooms x in and up zooms y in
+        from imgui_bundle import imgui
+
+        live_plotter.set_overview_visible(False)
+        canvas = _shown_canvas(qtbot, live_plotter)
+        window = canvas._window
+        press = QPoint(window.width() // 3, window.height() // 2)
+        QTest.mouseMove(window, press)
+        _frame(qtbot, canvas)
+        plot = canvas.plot_for(live_plotter.series_list[0])
+        x0, y0 = canvas._x_range, plot.y_view
+
+        QTest.mousePress(window, Qt.MouseButton.RightButton, Qt.KeyboardModifier.NoModifier, press)
+        qtbot.wait(50)
+        for step in range(1, 6):
+            QTest.mouseMove(window, press + QPoint(10 * step, -6 * step))
+            qtbot.wait(30)
+        _, center_x, center_y = canvas._zoom_drag
+        QTest.mouseRelease(window, Qt.MouseButton.RightButton, Qt.KeyboardModifier.NoModifier, press + QPoint(50, -30))
+        _frame(qtbot, canvas)
+        _frame(qtbot, canvas)
+
+        assert not live_plotter.is_auto_scroll
+        x1, y1 = canvas._x_range, plot.y_view
+        assert (x1[1] - x1[0]) / (x0[1] - x0[0]) == pytest.approx(1.02**-50, rel=0.02)
+        assert (y1[1] - y1[0]) / (y0[1] - y0[0]) == pytest.approx(1.02**-30, rel=0.02)
+        # The pressed point, a third into the window, stays where it was
+        share_x = (center_x - x0[0]) / (x0[1] - x0[0])
+        assert 0.2 < share_x < 0.45, share_x
+        assert (center_x - x1[0]) / (x1[1] - x1[0]) == pytest.approx(share_x, abs=1e-6)
+        share_y = (center_y - y0[0]) / (y0[1] - y0[0])
+        assert (center_y - y1[0]) / (y1[1] - y1[0]) == pytest.approx(share_y, abs=1e-6)
+        imgui.set_current_context(canvas._ctx)
+        assert not imgui.is_popup_open("", imgui.PopupFlags_.any_popup_id)  # no box select, no menu
 
     def test_shading_is_drawn_behind_the_curves(self, qtbot, live_plotter):
         canvas = _shown_canvas(qtbot, live_plotter)

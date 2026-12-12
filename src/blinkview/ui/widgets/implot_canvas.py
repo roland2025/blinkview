@@ -54,6 +54,8 @@ _HEARTBEAT_HZ = 60
 _TOOLTIP_DELAY_S = 0.6
 _OVERVIEW_MAX_HEIGHT = 150
 _OVERVIEW_MIN_HEIGHT = 60
+# A right-drag scales a plot by this per pixel, as pyqtgraph's ViewBox does
+_DRAG_ZOOM_BASE = 1.02
 _PLAYHEAD_RGBA = (0.0, 220 / 255, 220 / 255, 1.0)  # pyqtgraph playhead's (0, 220, 220)
 _REGION_RGBA = (0.35, 0.55, 0.95, 1.0)
 _FONT_FILE = os.path.join("assets", "fonts", "DroidSans.ttf")
@@ -326,6 +328,10 @@ class ImPlotCanvas(QWidget):
         self._last_move_s = 0.0
         # The mouse moved over a shaded span: one frame once it rests, for the span's tooltip
         self._tooltip_pending = False
+        # A right-drag's zoom: the plot pressed on and the (x, y) it scales around
+        self._zoom_drag: Optional[tuple] = None
+        # That drag has zoomed: its release doesn't open ImPlot's menu, as on pyqtgraph
+        self._drag_zoomed = False
         self._last_paint_s = 0.0
         self._specs: dict = {}
         self._shade_colors: dict = {}
@@ -468,6 +474,9 @@ class ImPlotCanvas(QWidget):
         self._width_hint = self.main_width_px()
         self._plots.clear()
         self.overview = CanvasPlot()
+        # A zoom drag's plot is gone
+        self._zoom_drag = None
+        self._drag_zoomed = False
         self._dirty = True
 
     def reset_y_states(self):
@@ -782,6 +791,8 @@ class ImPlotCanvas(QWidget):
         plot.width_px, plot.height_px = int(size.x), int(size.y)
         x_now = (limits.x.min, limits.x.max)
         y_now = (limits.y.min, limits.y.max)
+        if self._drag_zoom(plot, x_now, y_now):
+            return
         moved_x = self._x_range is not None and _differs(x_now, self._x_range)
         moved_y = plot.y_view is not None and _differs(y_now, plot.y_view)
         if not (moved_x or moved_y):
@@ -793,6 +804,45 @@ class ImPlotCanvas(QWidget):
         if moved_x:
             self._x_range = plot.x_applied = x_now
         self.plotter._on_canvas_range_changed()
+
+    def _drag_zoom(self, plot: CanvasPlot, x_now: tuple, y_now: tuple) -> bool:
+        """pyqtgraph's right-drag: scales the plot around the point pressed on, right and up
+        zooming in. ImPlot's own right-drag (a box select) is off on the main plots. The new
+        ranges are applied on the next frame, as only setup can set them."""
+        from imgui_bundle import imgui, implot
+
+        if imgui.is_mouse_clicked(1) and implot.is_plot_hovered():
+            mouse = implot.get_plot_mouse_pos()
+            self._zoom_drag = (plot, mouse.x, mouse.y)
+        drag = self._zoom_drag
+        if drag is None or drag[0] is not plot:
+            return False
+        if not imgui.is_mouse_down(1):
+            self._zoom_drag = None
+            self._drag_zoomed = False
+            return False
+        delta = imgui.get_io().mouse_delta
+        if not (delta.x or delta.y) or not (math.isfinite(delta.x) and math.isfinite(delta.y)):
+            return False
+        _, center_x, center_y = drag
+        scale_x = _DRAG_ZOOM_BASE**-delta.x
+        scale_y = _DRAG_ZOOM_BASE**delta.y
+        self._x_range = (center_x + (x_now[0] - center_x) * scale_x, center_x + (x_now[1] - center_x) * scale_x)
+        plot.y_view = (center_y + (y_now[0] - center_y) * scale_y, center_y + (y_now[1] - center_y) * scale_y)
+        self._dirty = True
+        self._drag_zoomed = True
+        self.plotter._on_canvas_range_changed()
+        return True
+
+    def _main_flags(self, flags: int) -> int:
+        """A main plot's flags: no box select, as a right-drag zooms instead, and no menu on
+        the release that ends a zoom."""
+        from imgui_bundle import implot
+
+        flags |= implot.Flags_.no_box_select
+        if self._drag_zoomed:
+            flags |= implot.Flags_.no_menus
+        return flags
 
     def _plot_series(self, series: "SeriesContainer", label: str, toggles: list, legend: bool):
         from imgui_bundle import imgui, implot
@@ -820,7 +870,7 @@ class ImPlotCanvas(QWidget):
         collisions = plotter.has_name_collisions()
         # pyqtgraph adds a legend only for more than one series
         legend = len(series_list) > 1
-        flags = 0 if legend else implot.Flags_.no_legend
+        flags = self._main_flags(0 if legend else implot.Flags_.no_legend)
         plot = self.plot_for(series_list[0])
         if not implot.begin_plot("##main", imgui.ImVec2(-1, -1), flags):
             return
@@ -861,7 +911,7 @@ class ImPlotCanvas(QWidget):
             for row, (index, series) in enumerate(visible):
                 plot = self.plot_for(series)
                 title = self._title(series, collisions)
-                if not implot.begin_plot(f"{title}##{index}", flags=implot.Flags_.no_legend):
+                if not implot.begin_plot(f"{title}##{index}", flags=self._main_flags(implot.Flags_.no_legend)):
                     continue
                 try:
                     self._setup_main(plot, bottom=row == last, legend=False)
