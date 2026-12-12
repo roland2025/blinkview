@@ -30,7 +30,7 @@ from typing import TYPE_CHECKING, Callable, Optional
 
 import numpy as np
 from qtpy.QtCore import QEvent, QObject, Qt, QTimer, Signal
-from qtpy.QtGui import QColor, QFontInfo, QGuiApplication, QPalette, QSurfaceFormat
+from qtpy.QtGui import QColor, QFontInfo, QGuiApplication, QSurfaceFormat
 from qtpy.QtOpenGL import QOpenGLWindow
 from qtpy.QtWidgets import QVBoxLayout, QWidget
 
@@ -56,8 +56,16 @@ _OVERVIEW_MAX_HEIGHT = 150
 _OVERVIEW_MIN_HEIGHT = 60
 # A right-drag scales a plot by this per pixel, as pyqtgraph's ViewBox does
 _DRAG_ZOOM_BASE = 1.02
+# pyqtgraph's colors (its 'k' background and 'd' foreground), so both renderers look the same
+_PG_BACKGROUND = (0.0, 0.0, 0.0, 1.0)
+_PG_FOREGROUND = (150 / 255, 150 / 255, 150 / 255, 1.0)
+# showGrid's default alpha, 128 of 255
+_PG_GRID = (150 / 255, 150 / 255, 150 / 255, 128 / 255)
+_CLEAR = (0.0, 0.0, 0.0, 0.0)
 _PLAYHEAD_RGBA = (0.0, 220 / 255, 220 / 255, 1.0)  # pyqtgraph playhead's (0, 220, 220)
-_REGION_RGBA = (0.35, 0.55, 0.95, 1.0)
+# pyqtgraph's LinearRegionItem brush, blue at 50/255: ImPlot fills a drag rect at a quarter
+# of its color's alpha
+_REGION_RGBA = (0.0, 0.0, 1.0, 4 * 50 / 255)
 _FONT_FILE = os.path.join("assets", "fonts", "DroidSans.ttf")
 
 _EMPTY = np.empty(0, dtype=np.float64)
@@ -211,6 +219,19 @@ def implot_unavailable_reason() -> Optional[str]:
         _unavailable_reason = _compute_unavailable_reason()
         _availability_checked = True
     return _unavailable_reason
+
+
+def _draw_axis_lines():
+    """The current plot's left and bottom axis lines, pyqtgraph's only frame, just outside the
+    plot area. Call after setup_finish."""
+    from imgui_bundle import imgui, implot
+
+    pos, size = implot.get_plot_pos(), implot.get_plot_size()
+    left, bottom = pos.x - 0.5, pos.y + size.y + 0.5
+    color = imgui.get_color_u32(imgui.ImVec4(*_PG_FOREGROUND))
+    draw_list = imgui.get_window_draw_list()
+    draw_list.add_line(imgui.ImVec2(left, pos.y), imgui.ImVec2(left, bottom), color)
+    draw_list.add_line(imgui.ImVec2(left, bottom), imgui.ImVec2(pos.x + size.x, bottom), color)
 
 
 def _differs(a: tuple, b: tuple) -> bool:
@@ -580,11 +601,25 @@ class ImPlotCanvas(QWidget):
         style = imgui.get_style()
         style.window_rounding = 0.0
         style.window_border_size = 0.0
-        window_color = self.plotter.palette().color(QPalette.ColorRole.Window)
-        self._background = window_color.getRgbF()
+        self._background = _PG_BACKGROUND
         style.set_color_(imgui.Col_.window_bg, imgui.ImVec4(*self._background))
+        style.set_color_(imgui.Col_.border, imgui.ImVec4(*_CLEAR))
 
         plot_style = implot.get_style()
+        for slot, color in (
+            (implot.Col_.frame_bg, _PG_BACKGROUND),
+            (implot.Col_.plot_bg, _PG_BACKGROUND),
+            # pyqtgraph has axis lines on the left and bottom only: _draw_axis_lines draws them
+            (implot.Col_.plot_border, _CLEAR),
+            (implot.Col_.legend_bg, _CLEAR),
+            (implot.Col_.legend_border, _CLEAR),
+            (implot.Col_.legend_text, _PG_FOREGROUND),
+            (implot.Col_.title_text, _PG_FOREGROUND),
+            (implot.Col_.axis_text, _PG_FOREGROUND),
+            (implot.Col_.axis_tick, _PG_FOREGROUND),
+            (implot.Col_.axis_grid, _PG_GRID),
+        ):
+            plot_style.set_color_(slot, imgui.ImVec4(*color))
         plot_style.use_local_time = True
         plot_style.use24_hour_clock = True
 
@@ -789,6 +824,7 @@ class ImPlotCanvas(QWidget):
         limits = implot.get_plot_limits()
         size = implot.get_plot_size()
         plot.width_px, plot.height_px = int(size.x), int(size.y)
+        _draw_axis_lines()
         x_now = (limits.x.min, limits.x.max)
         y_now = (limits.y.min, limits.y.max)
         if self._drag_zoom(plot, x_now, y_now):
@@ -879,8 +915,15 @@ class ImPlotCanvas(QWidget):
             implot.setup_finish()
             self._after_setup(plot)
             self._draw_shading(plot, tooltip_ok)
-            for index, series in enumerate(series_list):
-                self._plot_series(series, f"{self._title(series, collisions)}##{index}", toggles, legend)
+            labels = [f"{self._title(series, collisions)}##{index}" for index, series in enumerate(series_list)]
+            if legend:
+                # The legend lists items in the order they're first given: channel 0 first
+                for series, label in zip(series_list, labels):
+                    implot.hide_next_item(not series.visible, imgui.Cond_.always)
+                    implot.plot_line(label, _EMPTY, _EMPTY, self._spec(series.color))
+            # Drawn last to first: channel 0 on top, where pyqtgraph's z values put it
+            for series, label in reversed(list(zip(series_list, labels))):
+                self._plot_series(series, label, toggles, legend)
             if playhead is not None:
                 implot.plot_inf_lines("##playhead", playhead, self._spec("__playhead__", playhead=True))
         finally:
@@ -962,9 +1005,11 @@ class ImPlotCanvas(QWidget):
                 implot.setup_axis_limits(implot.ImAxis_.y1, ov.y_view[0], ov.y_view[1], imgui.Cond_.always)
             implot.setup_finish()
             ov.width_px = int(implot.get_plot_size().x)
+            _draw_axis_lines()
 
             self._draw_shading(ov, tooltip_ok)
-            for index, series in enumerate(self.plotter.series_list):
+            # Channel 0 on top, as on the main plot
+            for index, series in reversed(list(enumerate(self.plotter.series_list))):
                 if series.visible and series.gpu_ov_x is not None:
                     implot.plot_line(f"##ov{index}", series.gpu_ov_x, series.gpu_ov_y, self._spec(series.color))
             if playhead is not None:

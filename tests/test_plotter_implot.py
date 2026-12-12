@@ -586,6 +586,28 @@ class TestFrames:
         qtbot.waitUntil(lambda: not live_plotter.is_auto_scroll, timeout=TIMEOUT_MS)
         assert not live_plotter.autoscroll_action.isChecked()
 
+    def test_channel_0_is_drawn_on_top_and_listed_first(self, qtbot, live_plotter, monkeypatch):
+        # As pyqtgraph's z values: the first channel's curve over the others
+        from imgui_bundle import implot
+
+        canvas = _shown_canvas(qtbot, live_plotter)
+        calls = []
+        plot_line = implot.plot_line
+
+        def recorded(label, x, y, *args):
+            calls.append((label, len(x)))
+            return plot_line(label, x, y, *args)
+
+        monkeypatch.setattr(implot, "plot_line", recorded)
+        _frame(qtbot, canvas)
+
+        main = [label for label, n in calls if n and not label.startswith("##ov")]
+        listed = [label for label, n in calls if not n]
+        overview = [label for label, n in calls if n and label.startswith("##ov")]
+        assert [label.split("##")[1] for label in main] == ["1", "0"]
+        assert [label.split("##")[1] for label in listed] == ["0", "1"]
+        assert overview == ["##ov1", "##ov0"]
+
     def test_right_dragging_zooms_around_the_pressed_point(self, qtbot, live_plotter):
         # As pyqtgraph: 2 % per pixel, right zooms x in and up zooms y in
         from imgui_bundle import imgui
