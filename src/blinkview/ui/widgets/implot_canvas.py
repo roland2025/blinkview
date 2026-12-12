@@ -601,6 +601,9 @@ class ImPlotCanvas(QWidget):
         style = imgui.get_style()
         style.window_rounding = 0.0
         style.window_border_size = 0.0
+        # As pyqtgraph (antialias=False): hard-edged curves, and fewer vertices for each line
+        style.anti_aliased_lines = False
+        style.anti_aliased_fill = False
         self._background = _PG_BACKGROUND
         style.set_color_(imgui.Col_.window_bg, imgui.ImVec4(*self._background))
         style.set_color_(imgui.Col_.border, imgui.ImVec4(*_CLEAR))
