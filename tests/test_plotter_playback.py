@@ -140,7 +140,7 @@ def _counting_window_fetches(monkeypatch):
 def _visible_shading(plotter, plot_item, loading=None):
     return [
         item.getRegion()
-        for item in plotter._no_data_items.get(plot_item, [])
+        for item in plotter.backend._no_data_items.get(plot_item, [])
         if item.isVisible() and (loading is None or item._loading == loading)
     ]
 
@@ -177,7 +177,7 @@ def test_background_tab_skips_the_regular_tick_and_catches_up_when_shown(plotter
 
     tabs.setCurrentWidget(plotter)
     assert any(s.module == plotter.module for s in plotter.series_list)
-    _, y = plotter.series_list[0].curve.getData()
+    _, y = plotter.series_list[0].drawn.curve.getData()
     assert y is not None and len(y) > 0
 
     # The fixture's qtbot teardown owns the plotter; the tab widget would delete it first
@@ -210,7 +210,7 @@ def test_replay_draws_from_the_shared_history_without_changing_it(plotter):
     series = plotter.series_list[0]
     # A 60 s view of 2 s of rows: the pyramid resolves it, no window needed
     assert series._drawn_kind == SOURCE_PYRAMID
-    _, y = series.curve.getData()
+    _, y = series.drawn.curve.getData()
     assert sorted(set(y.tolist())) == [float(i) for i in range(20)]
     assert plotter.windows == {}
     assert live_buf.size == live_size_before
@@ -225,7 +225,7 @@ def test_manual_pan_during_replay_detaches_follow(plotter):
     plotter.apply_updates(force=True)
 
     assert plotter.follow_playback is True
-    plotter._on_main_plot_range_changed()
+    plotter.backend._on_main_plot_range_changed()
     assert plotter.follow_playback is False
 
 
@@ -319,9 +319,9 @@ def test_paused_stationary_replay_falls_back_to_the_configured_live_cadence(plot
 def test_playhead_line_appears_only_in_replay_and_tracks_current_ts(plotter):
     plotter.apply_updates(force=True)  # discovers the module, builds plots/curves/playhead lines
 
-    assert plotter._playhead_lines
-    assert plotter._overview_playhead_line is not None
-    for line in plotter._playhead_lines:
+    assert plotter.backend._playhead_lines
+    assert plotter.backend._overview_playhead_line is not None
+    for line in plotter.backend._playhead_lines:
         assert line.isVisible() is False  # LIVE mode - no playhead to show
 
     clock = plotter.gui_context.registry.playback_clock
@@ -329,17 +329,17 @@ def test_playhead_line_appears_only_in_replay_and_tracks_current_ts(plotter):
     clock.enter_replay(target_ts)
     plotter.apply_updates(force=True)
 
-    for line in plotter._playhead_lines:
+    for line in plotter.backend._playhead_lines:
         assert line.isVisible() is True
         assert line.value() == pytest.approx(target_ts / 1_000_000_000.0)
-    assert plotter._overview_playhead_line.isVisible() is True
+    assert plotter.backend._overview_playhead_line.isVisible() is True
 
     clock.go_live()
     plotter.apply_updates(force=True)
 
-    for line in plotter._playhead_lines:
+    for line in plotter.backend._playhead_lines:
         assert line.isVisible() is False
-    assert plotter._overview_playhead_line.isVisible() is False
+    assert plotter.backend._overview_playhead_line.isVisible() is False
 
 
 def test_autoscroll_button_tracks_follow_playback_during_replay_and_lets_you_resume(plotter):
@@ -361,7 +361,7 @@ def test_autoscroll_button_tracks_follow_playback_during_replay_and_lets_you_res
 
     # Manual pan detaches follow_playback - the button must update right away, not on the next
     # apply_updates tick.
-    plotter._on_main_plot_range_changed()
+    plotter.backend._on_main_plot_range_changed()
     assert plotter.follow_playback is False
     assert plotter.autoscroll_action.text() == "Follow: OFF"
     assert plotter.autoscroll_action.isChecked() is False
@@ -394,13 +394,13 @@ def test_step_follow_in_replay_holds_the_view_until_the_playhead_reaches_its_edg
     clock.seek(start_ns + 500_000_000)
     plotter.apply_updates(force=True)
     assert plotter._current_view_range_s() == view
-    _, y = plotter.series_list[0].curve.getData()
+    _, y = plotter.series_list[0].drawn.curve.getData()
     assert y is not None and len(y) > 0
 
     # Put the view behind the playhead: the next tick steps it ahead
     playhead_s = clock.current_ts_ns / 1e9
     duration = plotter.view_duration
-    plotter.series_list[0].plot_item.setXRange(playhead_s - duration - 5, playhead_s - 5, padding=0)
+    plotter.series_list[0].drawn.plot_item.setXRange(playhead_s - duration - 5, playhead_s - 5, padding=0)
     plotter.apply_updates(force=True)
     low, high = plotter._current_view_range_s()
     step = plotter_module.follow_step_s(duration, plotter._update_interval_ns / 1e9)
@@ -419,7 +419,7 @@ def test_step_follow_in_replay_draws_each_curve_whole(plotter):
     for _ in range(3):
         clock.tick(plotter.gui_context.registry.now_ns())
         plotter.apply_updates(force=True)
-        curve = plotter.series_list[0].curve
+        curve = plotter.series_list[0].drawn.curve
         assert curve.live_points() == 0
         x, _ = curve.getData()
         assert x is not None and len(x) > 0
@@ -435,7 +435,7 @@ def test_scroll_in_replay_keeps_the_time_axis_range_while_its_labels_are_hidden(
     clock = plotter.gui_context.registry.playback_clock
     clock.enter_replay(clock.bounds_min_ns + 500_000_000)
     clock.play(speed=1.0)
-    axis = plotter.series_list[0].plot_item.getAxis("bottom")
+    axis = plotter.series_list[0].drawn.plot_item.getAxis("bottom")
     for _ in range(3):
         clock.seek(clock.current_ts_ns + 200_000_000)
         plotter.apply_updates(force=True)
@@ -475,7 +475,7 @@ def test_replay_follow_window_reaches_one_sample_past_each_displayed_edge(small_
     x_ns = window.x_data_int64[: window.size]
     assert x_ns.min() < lo_s * 1e9
     assert x_ns.max() > hi_s * 1e9
-    x, _ = series.curve.getData()
+    x, _ = series.drawn.curve.getData()
     assert x[0] <= lo_s + 1e-6 and x[-1] >= hi_s - 1e-6  # the line fills the view
 
 
@@ -488,8 +488,8 @@ def test_a_browsed_replay_window_also_reaches_past_each_edge(small_ring_plotter)
 
     base_s = clock.bounds_min_ns / 1_000_000_000.0
     t_min_s, t_max_s = base_s + 0.75, base_s + 1.25  # boundaries between samples
-    plotter.series_list[0].plot_item.setXRange(t_min_s, t_max_s, padding=0)
-    plotter._on_main_plot_range_changed()
+    plotter.series_list[0].drawn.plot_item.setXRange(t_min_s, t_max_s, padding=0)
+    plotter.backend._on_main_plot_range_changed()
     assert plotter.follow_playback is False
     _serve(plotter)
     plotter.apply_updates()
@@ -506,7 +506,7 @@ def test_returning_to_live_resets_follow_playback_for_the_next_replay_session(pl
     clock = plotter.gui_context.registry.playback_clock
     clock.enter_replay(clock.bounds_min_ns + 1_000_000_000)
     plotter.apply_updates(force=True)
-    plotter._on_main_plot_range_changed()  # detach
+    plotter.backend._on_main_plot_range_changed()  # detach
     assert plotter.follow_playback is False
 
     clock.go_live()
@@ -559,7 +559,7 @@ def test_module_dropped_during_stationary_replay_gets_replay_data(plotter, brows
     clock.enter_replay(clock.bounds_min_ns + 1_000_000_000)
     plotter.apply_updates(force=True)
     if browsing:
-        plotter._on_main_plot_range_changed()
+        plotter.backend._on_main_plot_range_changed()
         assert plotter.follow_playback is False
     assert clock.is_playing is False
 
@@ -574,7 +574,7 @@ def test_module_dropped_during_stationary_replay_gets_replay_data(plotter, brows
 
     series = [s for s in plotter.series_list if s.module == module]
     assert series
-    _, y = series[0].curve.getData()
+    _, y = series[0].drawn.curve.getData()
     assert y is not None and len(y) > 0
 
 
@@ -585,7 +585,7 @@ class TestWindowsThroughTheWorker:
     def _old_view(self, plotter, first_s, span_s):
         clock = plotter.gui_context.registry.playback_clock
         base_s = clock.bounds_min_ns / 1e9
-        plotter.series_list[0].plot_item.setXRange(base_s + first_s, base_s + first_s + span_s, padding=0)
+        plotter.series_list[0].drawn.plot_item.setXRange(base_s + first_s, base_s + first_s + span_s, padding=0)
         return base_s + first_s, base_s + first_s + span_s
 
     def test_live_zoom_into_time_older_than_the_ring_draws_its_raw_rows(self, small_ring_plotter, monkeypatch):
@@ -601,7 +601,7 @@ class TestWindowsThroughTheWorker:
         assert fetches == []  # the UI thread only asks
         # Meanwhile the pyramid stands in, and the view is shaded as loading
         assert series._drawn_kind == SOURCE_PYRAMID
-        loading = _visible_shading(plotter, series.plot_item, loading=True)
+        loading = _visible_shading(plotter, series.drawn.plot_item, loading=True)
         assert any(lo <= lo_s + 1e-6 and hi >= hi_s - 1e-6 for lo, hi in loading)
 
         _serve(plotter)
@@ -609,9 +609,9 @@ class TestWindowsThroughTheWorker:
         plotter._last_update_ns = plotter.gui_context.registry.now_ns()  # the redraw gate is shut
         plotter.apply_updates()
         assert series._drawn_kind == SOURCE_WINDOW
-        _, y = series.curve.getData()
+        _, y = series.drawn.curve.getData()
         assert {4.0, 5.0, 6.0, 7.0, 8.0} <= set(y.tolist())
-        assert _visible_shading(plotter, series.plot_item, loading=True) == []
+        assert _visible_shading(plotter, series.drawn.plot_item, loading=True) == []
 
         # Panning within the fetched rows asks for nothing more
         requests = window.request_id
@@ -629,7 +629,7 @@ class TestWindowsThroughTheWorker:
         _serve(plotter)
         assert len(fetches) == 2
         plotter.apply_updates()
-        _, y = series.curve.getData()
+        _, y = series.drawn.curve.getData()
         assert {0.0, 1.0, 2.0} <= set(y.tolist())
 
     def test_a_view_within_the_ring_draws_from_it_without_a_window(self, small_ring_plotter):
@@ -669,7 +669,7 @@ class TestWindowsThroughTheWorker:
             lo_s, hi_s = plotter._current_view_range_s()
             assert lo_s <= clock.current_ts_ns / 1e9 <= hi_s
             assert series._drawn_kind == SOURCE_WINDOW
-            x, _ = series.curve.getData()
+            x, _ = series.drawn.curve.getData()
             assert x[0] <= lo_s + 1e-6 and x[-1] >= hi_s - 1e-6
         # 0.8 s of scrubbing with a 0.5 s view and 0.5 s margins: a couple of requests, not one
         # per step
@@ -685,13 +685,13 @@ class TestWindowsThroughTheWorker:
         _serve(plotter)
 
         view = self._old_view(plotter, 0.2, 0.4)
-        plotter._on_main_plot_range_changed()
+        plotter.backend._on_main_plot_range_changed()
         assert plotter.follow_playback is False
         _serve(plotter)
         plotter.apply_updates()
         series = plotter.series_list[0]
         assert series._drawn_kind == SOURCE_WINDOW
-        _, y = series.curve.getData()
+        _, y = series.drawn.curve.getData()
         assert {3.0, 4.0, 5.0} <= set(y.tolist())
 
         clock.seek(clock.bounds_min_ns + 1_500_000_000)
@@ -712,7 +712,7 @@ class TestWindowsThroughTheWorker:
         clock.enter_replay(clock.bounds_min_ns + 500_000_000)
         plotter.apply_updates(force=True)
 
-        x, y = plotter.series_list[0].overview_curve.getData()
+        x, y = plotter.series_list[0].drawn.overview_curve.getData()
         assert x[0] * 1e9 == pytest.approx(clock.bounds_min_ns, abs=2_000)
         assert sorted(set(y.tolist())) == [float(i) for i in range(20)]
 
@@ -758,8 +758,8 @@ class TestWindowsThroughTheWorker:
 
         series = plotter.series_list[0]
         lo_s, hi_s = (base_ns + 500_000_000) / 1e9, (base_ns + 1_500_000_000) / 1e9
-        series.plot_item.setXRange(lo_s, hi_s, padding=0)
-        num_px = plotter._get_target_resolution(series.plot_item)
+        series.drawn.plot_item.setXRange(lo_s, hi_s, padding=0)
+        num_px = plotter._get_target_resolution(series.drawn.plot_item)
         assert 1e9 / num_px >= plotter_module.PYRAMID_MIN_NS_PER_PIXEL  # zoomed out past raw
         plotter._update_plots()
         assert series._drawn_kind == SOURCE_PYRAMID
@@ -767,7 +767,7 @@ class TestWindowsThroughTheWorker:
         _serve(plotter)
         plotter.apply_updates()
         assert series._drawn_kind == SOURCE_WINDOW
-        _, y = series.curve.getData()
+        _, y = series.drawn.curve.getData()
         assert min(y) <= 500.0 and max(y) >= 1500.0
 
 
@@ -835,8 +835,8 @@ class _FoldRows:
 
     def _view(self, plotter, first_s, span_s):
         series = plotter.series_list[0]
-        series.plot_item.setXRange(self.base_ns / 1e9 + first_s, self.base_ns / 1e9 + first_s + span_s, padding=0)
-        (t_min, t_max), _ = series.plot_item.viewRange()
+        series.drawn.plot_item.setXRange(self.base_ns / 1e9 + first_s, self.base_ns / 1e9 + first_s + span_s, padding=0)
+        (t_min, t_max), _ = series.drawn.plot_item.viewRange()
         return int(round(t_min * 1e9)), int(round(t_max * 1e9))
 
     def _reference(self, plotter, t_min_ns, t_max_ns):
@@ -849,7 +849,7 @@ class _FoldRows:
         pyramid = allocate_pyramid(1, 8, 8192)
         nb_pyramid_fold(pyramid, self.base_ns + k * self.SPACING_NS, ((k * 7919) % 1000).astype(float)[:, None])
         out_x, out_y = np.zeros(20_000), np.zeros(20_000)
-        num_px = plotter._get_target_resolution(plotter.series_list[0].plot_item)
+        num_px = plotter._get_target_resolution(plotter.series_list[0].drawn.plot_item)
         n, _, _ = nb_pyramid_render(pyramid, 0, out_x, out_y, t_min_ns, t_max_ns, num_px, 0, False)
         return out_x[:n], out_y[:n]
 
@@ -866,7 +866,7 @@ class TestFoldWindowsThroughTheWorker(_FoldRows):
         threads = _counting_fold_fetches(monkeypatch)
         series = plotter.series_list[0]
         t_min_ns, t_max_ns = self._view(plotter, 0.5, 1.0)
-        num_px = plotter._get_target_resolution(series.plot_item)
+        num_px = plotter._get_target_resolution(series.drawn.plot_item)
         assert 1e9 / num_px >= plotter_module.PYRAMID_MIN_NS_PER_PIXEL  # coarse
         plotter._update_plots()
 
@@ -874,19 +874,19 @@ class TestFoldWindowsThroughTheWorker(_FoldRows):
         assert plotter.windows == {}  # too many rows for one: no raw request at all
         assert fold.pending and threads == []  # the UI thread only asks
         assert series._drawn_kind == SOURCE_PYRAMID
-        blocky_points = series.curve.getData()[0].size
-        assert _visible_shading(plotter, series.plot_item, loading=True)
+        blocky_points = series.drawn.curve.getData()[0].size
+        assert _visible_shading(plotter, series.drawn.plot_item, loading=True)
 
         _serve(plotter)
         assert threads and not fold.folding
         plotter._last_update_ns = plotter.gui_context.registry.now_ns()  # the redraw gate is shut
         plotter.apply_updates()
         assert series._drawn_kind == SOURCE_FOLD
-        x, y = series.curve.getData()
+        x, y = series.drawn.curve.getData()
         ref_x, ref_y = self._reference(plotter, t_min_ns, t_max_ns)
         assert np.array_equal(y, ref_y) and np.abs(x - ref_x).max() < 1e-6
         assert x.size > 2 * blocky_points
-        assert _visible_shading(plotter, series.plot_item, loading=True) == []
+        assert _visible_shading(plotter, series.drawn.plot_item, loading=True) == []
 
     def test_a_fold_is_drawn_as_it_goes_with_the_pyramid_standing_in_for_the_rest(self, fold_plotter, monkeypatch):
         import numpy as np
@@ -904,21 +904,21 @@ class TestFoldWindowsThroughTheWorker(_FoldRows):
         fold = plotter.fold_windows[plotter.module]
         assert fold.folding
         assert series._drawn_kind == SOURCE_FOLD
-        x, _ = series.curve.getData()
+        x, _ = series.drawn.curve.getData()
         # The newest 0.2 s of the view folded; the rest drawn from the pyramid, shaded as loading
         assert x[0] * 1e9 <= t_min_ns + 50_000_000 and x[-1] * 1e9 >= t_max_ns - 50_000_000
         assert np.all(np.diff(x) >= 0)
-        loading = _visible_shading(plotter, series.plot_item, loading=True)
+        loading = _visible_shading(plotter, series.drawn.plot_item, loading=True)
         assert len(loading) == 1
         assert loading[0][0] == pytest.approx(t_min_ns / 1e9) and loading[0][1] * 1e9 < t_max_ns - 150_000_000
 
         store.fold_max_fetches = None
         _serve(plotter)
         plotter.apply_updates()
-        x, y = series.curve.getData()
+        x, y = series.drawn.curve.getData()
         ref_x, ref_y = self._reference(plotter, t_min_ns, t_max_ns)
         assert np.array_equal(y, ref_y)
-        assert _visible_shading(plotter, series.plot_item, loading=True) == []
+        assert _visible_shading(plotter, series.drawn.plot_item, loading=True) == []
 
     def test_panning_or_zooming_out_inside_the_fold_asks_for_nothing_and_zooming_in_asks_again(self, fold_plotter):
         plotter = fold_plotter
@@ -947,7 +947,7 @@ class TestFoldWindowsThroughTheWorker(_FoldRows):
         plotter = fold_plotter
         series = plotter.series_list[0]
         t_min_ns, t_max_ns = self._view(plotter, 1.0, 0.1)
-        num_px = plotter._get_target_resolution(series.plot_item)
+        num_px = plotter._get_target_resolution(series.drawn.plot_item)
         assert 0.1e9 / num_px < plotter_module.PYRAMID_MIN_NS_PER_PIXEL / 2  # finer than level 0
         plotter._update_plots()
         _serve(plotter)
@@ -955,7 +955,7 @@ class TestFoldWindowsThroughTheWorker(_FoldRows):
         fold = plotter.fold_windows[plotter.module]
         assert fold.level < 0
         assert series._drawn_kind == SOURCE_FOLD
-        _, y = series.curve.getData()
+        _, y = series.drawn.curve.getData()
         values = {float((i * 7919) % 1000) for i in range(1000, 1101)}
         assert set(y.tolist()) <= values | {float((i * 7919) % 1000) for i in (999, 1101)}
         assert min(y) == min(values) and max(y) == max(values)
@@ -989,7 +989,7 @@ class TestOwnLevelThroughTheWorker(_FoldRows):
         """Where the view's own level starts in the plot's history, checking that the view is
         coarse and that its level isn't the coarsest held (which holds everything)."""
         history = plotter.histories[plotter.module]
-        num_px = plotter._get_target_resolution(plotter.series_list[0].plot_item)
+        num_px = plotter._get_target_resolution(plotter.series_list[0].drawn.plot_item)
         assert t_max_ns - t_min_ns >= plotter_module.PYRAMID_MIN_NS_PER_PIXEL * num_px
         with history.lock:
             level = pyramid_render_level(t_max_ns - t_min_ns, num_px)
@@ -1022,15 +1022,15 @@ class TestOwnLevelThroughTheWorker(_FoldRows):
         assert series._drawn_kind == SOURCE_PYRAMID
         assert plotter.windows == {}
         assert plotter.fold_windows[plotter.module].pending
-        loading = _visible_shading(plotter, series.plot_item, loading=True)
+        loading = _visible_shading(plotter, series.drawn.plot_item, loading=True)
         assert any(lo <= t_min_ns / 1e9 + 1e-6 and hi >= t_max_ns / 1e9 - 1e-6 for lo, hi in loading)
 
         self._redraw_served(plotter)
         assert series._drawn_kind == SOURCE_FOLD
-        x, y = series.curve.getData()
+        x, y = series.drawn.curve.getData()
         ref_x, ref_y = self._reference(plotter, t_min_ns, t_max_ns)
         assert np.array_equal(y, ref_y) and np.abs(x - ref_x).max() < 1e-6
-        assert _visible_shading(plotter, series.plot_item, loading=True) == []
+        assert _visible_shading(plotter, series.drawn.plot_item, loading=True) == []
 
     def test_a_view_across_the_levels_edge_waits_only_for_its_older_part_and_keeps_its_fold_as_rows_arrive(
         self, fold_plotter
@@ -1045,7 +1045,7 @@ class TestOwnLevelThroughTheWorker(_FoldRows):
         plotter._update_plots()
         fold = plotter.fold_windows[plotter.module]
         # The newer part is drawn at its own level already: not shaded as loading
-        loading = _visible_shading(plotter, series.plot_item, loading=True)
+        loading = _visible_shading(plotter, series.drawn.plot_item, loading=True)
         assert loading and max(hi for _, hi in loading) * 1e9 <= edge + 1_000
         # Never past the bucket of the newest row, whose rows are still arriving
         assert fold.requested[1] < self.base_ns + self.rows * self.SPACING_NS
@@ -1059,10 +1059,10 @@ class TestOwnLevelThroughTheWorker(_FoldRows):
             self._redraw_served(plotter)
             assert series._drawn_kind == SOURCE_FOLD
             assert fold.request_id == requests
-            _, y = series.curve.getData()
+            _, y = series.drawn.curve.getData()
             assert np.array_equal(y, self._reference(plotter, t_min_ns, t_max_ns)[1])
         assert self._edge_ns(plotter, t_min_ns, t_max_ns) > t_max_ns
-        assert _visible_shading(plotter, series.plot_item, loading=True) == []
+        assert _visible_shading(plotter, series.drawn.plot_item, loading=True) == []
 
     def test_a_still_view_at_the_edge_flips_to_a_fold_once_as_rows_arrive(self, fold_plotter):
         import numpy as np
@@ -1082,7 +1082,7 @@ class TestOwnLevelThroughTheWorker(_FoldRows):
         assert sum(a != b for a, b in zip(kinds, kinds[1:])) == 1
         assert plotter.fold_windows[plotter.module].request_id == 1
         self._redraw_served(plotter)
-        _, y = series.curve.getData()
+        _, y = series.drawn.curve.getData()
         assert np.array_equal(y, self._reference(plotter, t_min_ns, t_max_ns)[1])
 
     def test_a_fine_view_at_the_live_end_draws_the_rows_that_arrive_after_its_fold(self, fold_plotter):
@@ -1092,7 +1092,7 @@ class TestOwnLevelThroughTheWorker(_FoldRows):
         plotter = fold_plotter
         series = plotter.series_list[0]
         newest_s = (self.base_ns + (self.rows - 1) * self.SPACING_NS) / 1e9
-        series.plot_item.setXRange(newest_s - 0.4, newest_s + 0.1, padding=0)
+        series.drawn.plot_item.setXRange(newest_s - 0.4, newest_s + 0.1, padding=0)
         plotter._update_plots()
         self._redraw_served(plotter)
         assert series._drawn_kind == SOURCE_FOLD
@@ -1103,7 +1103,7 @@ class TestOwnLevelThroughTheWorker(_FoldRows):
         _fill(plotter)
         plotter._update_plots()
         self._redraw_served(plotter)
-        x, y = series.curve.getData()
+        x, y = series.drawn.curve.getData()
         newest_ns = self.base_ns + (self.rows - 1) * self.SPACING_NS
         assert x[-1] * 1e9 >= newest_ns - 2 * self.SPACING_NS
         assert {float((i * 7919) % 1000) for i in range(self.rows - 50, self.rows - 2)} <= set(y.tolist())
@@ -1117,14 +1117,14 @@ class TestOwnLevelThroughTheWorker(_FoldRows):
         for _ in range(10):
             self._push_until_now(plotter)
             plotter.apply_updates(force=True)
-            (t_min, t_max), _ = series.plot_item.viewRange()
+            (t_min, t_max), _ = series.drawn.plot_item.viewRange()
             self._edge_ns(plotter, int(t_min * 1e9), int(t_max * 1e9))
             assert series._drawn_kind == SOURCE_PYRAMID
 
         # Paused a little back, within the level's reach
         plotter.set_autoscroll(False)
         newest_s = (self.base_ns + self.rows * self.SPACING_NS) / 1e9
-        series.plot_item.setXRange(newest_s - 2.0, newest_s - 1.0, padding=0)
+        series.drawn.plot_item.setXRange(newest_s - 2.0, newest_s - 1.0, padding=0)
         plotter._update_plots()
         assert series._drawn_kind == SOURCE_PYRAMID
         assert plotter.fold_windows == {} and plotter.windows == {}
@@ -1172,12 +1172,12 @@ class TestNoDataShadingInReplay:
         clock.enter_replay(clock.bounds_min_ns + 1_000_000_000)
         w.apply_updates(force=True)
 
-        sensor_plot, idle_plot = (s.plot_item for s in w.series_list)
+        sensor_plot, idle_plot = (s.drawn.plot_item for s in w.series_list)
         (view_lo, view_hi), _ = idle_plot.viewRange()
         assert _visible_shading(w, idle_plot, loading=True) == []
         [(lo, hi)] = _visible_shading(w, idle_plot)
         assert lo <= view_lo and hi >= view_hi
-        x, _ = w.series_list[0].curve.getData()
+        x, _ = w.series_list[0].drawn.curve.getData()
         assert x is not None and len(x) > 0
         assert all(hi <= x[0] + 1e-6 for _, hi in _visible_shading(w, sensor_plot))
 
@@ -1192,6 +1192,6 @@ class TestNoDataShadingInReplay:
         clock.enter_replay(clock.bounds_min_ns + 1_000_000_000)
         plotter.apply_updates(force=True)
 
-        plot_item = plotter.series_list[0].plot_item
+        plot_item = plotter.series_list[0].drawn.plot_item
         [(_, hi)] = _visible_shading(plotter, plot_item)
         assert hi == pytest.approx(covered_s, abs=1e-6)

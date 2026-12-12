@@ -37,11 +37,18 @@ from blinkview.ui.widgets.plotter import (
     VIEW_SAVE_DELAY_MS,
     TelemetryPlotter,
 )
+from blinkview.ui.widgets.pyqtgraph_renderer import PyqtgraphRenderer, PyqtgraphSeries
 from tests.fakes.real_registry import make_real_gui_context, make_real_registry
 
 TIMEOUT_MS = 5_000
 
 needs_implot = pytest.mark.skipif(not implot_canvas.implot_installed(), reason="the 'implot' extra is not installed")
+
+
+def _canvas(plotter):
+    """The GPU canvas drawing `plotter`, None while pyqtgraph does."""
+    backend = plotter.backend
+    return backend if isinstance(backend, implot_canvas.ImPlotCanvas) else None
 
 
 @pytest.fixture
@@ -202,20 +209,20 @@ class TestDefaultRenderer:
     def test_a_new_plot_is_pyqtgraph_and_saves_no_renderer(self, make_plotter):
         plotter = make_plotter()
         assert plotter.renderer == RENDERER_PYQTGRAPH
-        assert plotter._canvas is None
+        assert _canvas(plotter) is None
         assert "renderer" not in plotter.get_state()
 
     def test_an_unknown_renderer_in_state_is_pyqtgraph(self, make_plotter, registry):
         plotter = make_plotter(_state(registry, renderer="opengl"))
         assert plotter.renderer == RENDERER_PYQTGRAPH
-        assert plotter._canvas is None
+        assert _canvas(plotter) is None
 
     def test_gpu_view_opened_without_the_extra_falls_back(self, make_plotter, registry, prepared, no_dialogs):
         prepared("not installed")
         plotter = make_plotter(_state(registry, renderer=RENDERER_IMPLOT))
 
         assert plotter.renderer == RENDERER_PYQTGRAPH
-        assert plotter._canvas is None
+        assert _canvas(plotter) is None
         assert not plotter.gpu_action.isChecked()
         assert no_dialogs == []  # nobody asked for it here
 
@@ -225,9 +232,9 @@ class TestDefaultRenderer:
             pytest.skip("needs a Qt platform without OpenGL")
 
         plotter = make_plotter(_state(registry, renderer=RENDERER_IMPLOT))
-        qtbot.waitUntil(lambda: not plotter._gpu_pending, timeout=TIMEOUT_MS)
+        qtbot.waitUntil(lambda: not plotter._renderer_pending, timeout=TIMEOUT_MS)
 
-        assert plotter._canvas is None
+        assert _canvas(plotter) is None
         assert plotter.renderer == RENDERER_PYQTGRAPH
 
     def test_switching_without_the_extra_says_why_and_stays(self, make_plotter, prepared, no_dialogs):
@@ -236,7 +243,7 @@ class TestDefaultRenderer:
 
         plotter.set_renderer(RENDERER_IMPLOT)
 
-        assert plotter._canvas is None
+        assert _canvas(plotter) is None
         assert plotter.renderer == RENDERER_PYQTGRAPH
         assert not plotter.gpu_action.isChecked()
         assert len(no_dialogs) == 1
@@ -262,21 +269,21 @@ class TestPreparation:
         plotter = make_plotter()
         plotter.set_renderer(RENDERER_IMPLOT)
 
-        assert plotter._gpu_pending
-        assert plotter._canvas is None
+        assert plotter._renderer_pending
+        assert _canvas(plotter) is None
         assert plotter.gpu_action.isChecked()  # the click shows at once
-        qtbot.waitUntil(lambda: not plotter._gpu_pending, timeout=TIMEOUT_MS)
+        qtbot.waitUntil(lambda: not plotter._renderer_pending, timeout=TIMEOUT_MS)
 
     def test_switching_back_while_preparing_cancels(self, qtbot, make_plotter, fresh_preparation):
         plotter = make_plotter()
         plotter.set_renderer(RENDERER_IMPLOT)
         plotter.set_renderer(RENDERER_PYQTGRAPH)
 
-        assert not plotter._gpu_pending
+        assert not plotter._renderer_pending
         assert not plotter.gpu_action.isChecked()
         qtbot.waitUntil(lambda: implot_canvas._availability_checked, timeout=TIMEOUT_MS)
         qtbot.wait(50)  # the queued answer
-        assert plotter._canvas is None
+        assert _canvas(plotter) is None
         assert plotter.renderer == RENDERER_PYQTGRAPH
 
     def test_the_qt_create_symbol_resolves(self, qapp):
@@ -298,8 +305,8 @@ class TestSwitching:
     def test_state_with_implot_opens_the_canvas(self, make_plotter, registry):
         plotter = make_plotter(_state(registry, renderer=RENDERER_IMPLOT))
 
-        assert plotter._canvas is not None
-        assert plotter.graph_view.isHidden()
+        assert _canvas(plotter) is not None
+        assert plotter._renderers[RENDERER_PYQTGRAPH].graph_view.isHidden()
         assert plotter.gpu_action.isChecked()
         assert plotter.get_state()["renderer"] == RENDERER_IMPLOT
 
@@ -312,7 +319,7 @@ class TestSwitching:
         monkeypatch.setattr(TelemetryPlotter, "dragEnterEvent", lambda self, e: seen.append(("enter", self)))
         monkeypatch.setattr(TelemetryPlotter, "dropEvent", lambda self, e: seen.append(("drop", self)))
         plotter = make_plotter(_state(registry, renderer=RENDERER_IMPLOT))
-        window = plotter._canvas._window
+        window = _canvas(plotter)._window
         mime = QMimeData()
         buttons, mods = Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier
 
@@ -327,7 +334,7 @@ class TestSwitching:
         import time
 
         plotter = make_plotter(_state(registry, renderer=RENDERER_IMPLOT, update_freq="120 Hz"))
-        canvas = plotter._canvas
+        canvas = _canvas(plotter)
         canvas._on_app_state(Qt.ApplicationState.ApplicationActive)  # no window is active under pytest
         canvas._last_paint_s = time.perf_counter()
         assert canvas.effective_rate_hz() == 120
@@ -347,7 +354,7 @@ class TestSwitching:
         """The plot's own tick drives the canvas at any rate: behind another app, at the 25 Hz
         cap's interval, not the plot's."""
         plotter = make_plotter(_state(registry, renderer=RENDERER_IMPLOT, update_freq="120 Hz"))
-        canvas = plotter._canvas
+        canvas = _canvas(plotter)
         monkeypatch.setattr(plotter, "isVisible", lambda: True)
         monkeypatch.setattr(plotter, "_is_shown", lambda: True)
         monkeypatch.setattr(registry, "now_ns", lambda: 0)
@@ -367,26 +374,26 @@ class TestSwitching:
     def test_switching_back_and_forth_reuses_the_canvas(self, make_plotter, registry):
         """A new GL window's first present froze the UI for 0.1-0.3 s on every switch to GPU."""
         plotter = make_plotter(_state(registry, renderer=RENDERER_IMPLOT))
-        canvas = plotter._canvas
+        canvas = _canvas(plotter)
         canvas.set_x_range(10.0, 20.0)
 
         plotter.set_renderer(RENDERER_PYQTGRAPH)
-        assert plotter._canvas is None
+        assert _canvas(plotter) is None
         assert canvas.isHidden()
 
         plotter.set_renderer(RENDERER_IMPLOT)
-        assert plotter._canvas is canvas
+        assert _canvas(plotter) is canvas
         assert not canvas.isHidden()
         assert canvas.view_range() != (10.0, 20.0)  # starts over: the plotter's range, not the old one
 
     def test_a_failed_canvas_is_not_reused(self, make_plotter, registry, no_dialogs):
         plotter = make_plotter(_state(registry, renderer=RENDERER_IMPLOT))
-        failed = plotter._canvas
+        failed = _canvas(plotter)
         failed.error = "boom"
-        plotter._on_canvas_failed("boom")
+        plotter.on_renderer_failed(failed, "boom")
 
         plotter.set_renderer(RENDERER_IMPLOT)
-        assert plotter._canvas is not None and plotter._canvas is not failed
+        assert _canvas(plotter) is not None and _canvas(plotter) is not failed
 
     def test_the_gl_window_has_no_python_event_override(self):
         """Qt makes the GL context inside the window's event(); a Python override would run that
@@ -402,21 +409,22 @@ class TestSwitching:
         plotter.apply_updates(force=True)
         series_before = list(plotter.series_list)
         history_before = plotter.histories[module]
-        assert series_before and series_before[0].curve is not None
+        assert series_before and isinstance(series_before[0].drawn, PyqtgraphSeries)
 
         plotter.set_renderer(RENDERER_IMPLOT)
 
         assert plotter.series_list == series_before
         assert plotter.histories[module] is history_before
         # No pyqtgraph plot is left behind to be drawn or updated.
-        assert all(s.curve is None and s.plot_item is None for s in plotter.series_list)
-        assert plotter.region is None and plotter.overview_plot is None
+        assert not any(isinstance(s.drawn, PyqtgraphSeries) for s in plotter.series_list)
+        pyqtgraph = plotter._renderers[RENDERER_PYQTGRAPH]
+        assert pyqtgraph.region is None and pyqtgraph.overview_plot() is None
 
         plotter.set_renderer(RENDERER_PYQTGRAPH)
 
-        assert plotter._canvas is None
-        assert not plotter.graph_view.isHidden()
-        assert all(s.curve is not None for s in plotter.series_list)
+        assert _canvas(plotter) is None
+        assert not plotter._renderers[RENDERER_PYQTGRAPH].graph_view.isHidden()
+        assert all(isinstance(s.drawn, PyqtgraphSeries) for s in plotter.series_list)
 
     def test_gpu_mode_offers_high_rates_and_pyqtgraph_caps_them(self, make_plotter, registry):
         plotter = make_plotter(_state(registry, renderer=RENDERER_IMPLOT))
@@ -441,14 +449,14 @@ class TestSwitching:
         plotter.set_split_mode(True)
 
         assert plotter.is_split is True
-        assert all(s.plot_item is None for s in plotter.series_list)
+        assert not any(isinstance(s.drawn, PyqtgraphSeries) for s in plotter.series_list)
 
     def test_a_canvas_failure_goes_back_to_pyqtgraph(self, make_plotter, registry, no_dialogs):
         plotter = make_plotter(_state(registry, renderer=RENDERER_IMPLOT))
 
-        plotter._on_canvas_failed("no GL")
+        plotter.on_renderer_failed(plotter.backend, "no GL")
 
-        assert plotter._canvas is None
+        assert _canvas(plotter) is None
         assert plotter.renderer == RENDERER_PYQTGRAPH
         assert len(no_dialogs) == 1
 
@@ -494,7 +502,7 @@ class TestSavedView:
             f"/plots/{plotter.plot_id}", [{"op": "add", "path": "/renderer", "value": RENDERER_IMPLOT}]
         )
 
-        qtbot.waitUntil(lambda: plotter._canvas is not None, timeout=TIMEOUT_MS)
+        qtbot.waitUntil(lambda: _canvas(plotter) is not None, timeout=TIMEOUT_MS)
         assert plotter.gpu_action.isChecked()
         qtbot.wait(VIEW_SAVE_DELAY_MS + 100)
         assert sent == []
@@ -505,7 +513,7 @@ def _shown_canvas(qtbot, plotter):
     qtbot.addWidget(plotter)
     plotter.show()
     qtbot.waitExposed(plotter)
-    canvas = plotter._canvas
+    canvas = _canvas(plotter)
     qtbot.waitUntil(lambda: canvas._renderer is not None or canvas.error is not None, timeout=TIMEOUT_MS)
     assert canvas.error is None
     return canvas
@@ -562,7 +570,7 @@ class TestFrames:
         _frame(qtbot, canvas)
 
         assert canvas.error is None
-        assert live_plotter._canvas is canvas
+        assert _canvas(live_plotter) is canvas
         assert all(canvas.last_frame_points.get(id(s), 0) > 0 for s in live_plotter.series_list)
 
     @pytest.mark.parametrize("overview", [True, False])
@@ -723,7 +731,7 @@ def _push_rows(registry, module, base_ns, count, spacing_ns, value=lambda i: (fl
 
 
 def _pq_shading(plotter, plot_item):
-    items = plotter._no_data_items.get(plot_item, [])
+    items = plotter.backend._no_data_items.get(plot_item, [])
     return [(*item.getRegion(), item._loading) for item in items if item.isVisible()]
 
 
@@ -747,7 +755,7 @@ def _points(x, y):
 def _assert_same_main(pq, gpu):
     """Each shown series drawn from the same source into the same points, each plot with the
     same shading and y range."""
-    canvas = gpu._canvas
+    canvas = _canvas(gpu)
     view = pq._current_view_range_s()
     assert gpu._current_view_range_s() == pytest.approx(view, abs=1e-9)
     assert len(pq.series_list) == len(gpu.series_list)
@@ -756,31 +764,31 @@ def _assert_same_main(pq, gpu):
         if not a.visible:
             continue
         assert a._drawn_kind == b._drawn_kind
-        x, y = _points(*a.curve.getData())
-        gx, gy = _points(b.gpu_x, b.gpu_y)
+        x, y = _points(*a.drawn.curve.getData())
+        gx, gy = _points(b.drawn.x, b.drawn.y)
         assert np.array_equal(x, gx) and np.array_equal(y, gy)
         plot = canvas.plot_for(b)
-        assert _clip(plot.shading, view) == _clip(_pq_shading(pq, a.plot_item), view)
-        y_state = pq.plot_range_states.get(a.plot_item)
+        assert _clip(plot.shading, view) == _clip(_pq_shading(pq, a.drawn.plot_item), view)
+        y_state = pq.plot_range_states.get(a.drawn.plot_item)
         if y_state is not None and y_state.get("init"):
             assert plot.y_view == pytest.approx((y_state["min"], y_state["max"]))
 
 
 def _assert_same_overview(pq, gpu):
     """The overview's curves, y range, x range and shading."""
-    canvas = gpu._canvas
+    canvas = _canvas(gpu)
     for a, b in zip(pq.series_list, gpu.series_list):
         if not a.visible:
             continue
-        x, y = _points(*a.overview_curve.getData())
-        gx, gy = _points(b.gpu_ov_x, b.gpu_ov_y)
+        x, y = _points(*a.drawn.overview_curve.getData())
+        gx, gy = _points(b.drawn.ov_x, b.drawn.ov_y)
         assert np.array_equal(x, gx) and np.array_equal(y, gy)
-    ov_view = tuple(pq.overview_plot.getViewBox().viewRange()[0])
+    ov_view = tuple(pq.backend.overview_plot().getViewBox().viewRange()[0])
     assert canvas.overview.x_range == pytest.approx(ov_view)
-    y_state = pq.plot_range_states.get(pq.overview_plot)
+    y_state = pq.plot_range_states.get(pq.backend.overview_plot())
     if y_state is not None and y_state.get("init"):
         assert canvas.overview.y_view == pytest.approx((y_state["min"], y_state["max"]))
-    assert _clip(canvas.overview.shading, ov_view) == _clip(_pq_shading(pq, pq.overview_plot), ov_view)
+    assert _clip(canvas.overview.shading, ov_view) == _clip(_pq_shading(pq, pq.backend.overview_plot()), ov_view)
 
 
 def _serve(pair):
@@ -817,7 +825,7 @@ class TestSameDrawingAsPyqtgraph:
         # moment apart: one instant for both (a test moving the clock patches over this)
         frozen_ns = registry.now_ns()
         monkeypatch.setattr(registry, "now_ns", lambda: frozen_ns)
-        monkeypatch.setattr(TelemetryPlotter, "_get_target_resolution", lambda self, plot_item: PAIR_PX)
+        monkeypatch.setattr(PyqtgraphRenderer, "plot_width_px", lambda self, plot: PAIR_PX)
         init = implot_canvas.CanvasPlot.__init__
 
         def sized(plot):
@@ -829,7 +837,7 @@ class TestSameDrawingAsPyqtgraph:
         def make(**state):
             pq = make_plotter(_state(registry, **state))
             gpu = make_plotter(_state(registry, renderer=RENDERER_IMPLOT, **state))
-            assert gpu._canvas is not None
+            assert _canvas(gpu) is not None
             pq.show()
             qtbot.waitExposed(pq)
             monkeypatch.setattr(gpu, "_is_shown", lambda: True)
@@ -872,7 +880,7 @@ class TestSameDrawingAsPyqtgraph:
         _tick(pair)
 
         assert pair[0].series_list[0]._drawn_kind == SOURCE_PYRAMID
-        assert _pq_shading(pair[0], pair[0].series_list[0].plot_item)  # before the first row
+        assert _pq_shading(pair[0], pair[0].series_list[0].drawn.plot_item)  # before the first row
         _assert_same_main(*pair)
         _assert_same_overview(*pair)
 
@@ -884,7 +892,7 @@ class TestSameDrawingAsPyqtgraph:
 
         pq_series = pair[0].series_list[0]
         assert pq_series._drawn_kind == SOURCE_PYRAMID  # standing in
-        assert any(loading for _, _, loading in _pq_shading(pair[0], pq_series.plot_item))
+        assert any(loading for _, _, loading in _pq_shading(pair[0], pq_series.drawn.plot_item))
         _assert_same_main(*pair)
 
         _serve(pair)
@@ -921,7 +929,7 @@ class TestSameDrawingAsPyqtgraph:
         folds = [p.fold_windows[module] for p in pair]
         assert folds[0].folding and folds[0].version == folds[1].version
         assert pair[0].series_list[0]._drawn_kind == SOURCE_FOLD
-        assert any(loading for _, _, loading in _pq_shading(pair[0], pair[0].series_list[0].plot_item))
+        assert any(loading for _, _, loading in _pq_shading(pair[0], pair[0].series_list[0].drawn.plot_item))
         _assert_same_main(*pair)
 
         store.fold_max_fetches = None
@@ -941,10 +949,10 @@ class TestSameDrawingAsPyqtgraph:
 
         pq, gpu = pair
         view = pq._current_view_range_s()
-        [(lo, hi, loading)] = _clip(gpu._canvas.plot_for(gpu.series_list[0]).shading, view)
+        [(lo, hi, loading)] = _clip(_canvas(gpu).plot_for(gpu.series_list[0]).shading, view)
         assert (lo, hi, loading) == (view[0], view[1], False)
         _assert_same_main(*pair)
-        assert gpu._canvas.overview.shading == ((-np.inf, np.inf, False),)
+        assert _canvas(gpu).overview.shading == ((-np.inf, np.inf, False),)
 
     def test_a_clear_shades_the_rows_it_hides(self, make_pair, registry):
         module = registry.id_registry.get_device("board").get_module("battery")
@@ -957,7 +965,7 @@ class TestSameDrawingAsPyqtgraph:
         pq, gpu = pair
         floor_s = gpu._clear_floor_ns[module] / 1e9
         assert pq._clear_floor_ns[module] == gpu._clear_floor_ns[module]
-        [(_, hi, loading)] = gpu._canvas.plot_for(gpu.series_list[0]).shading
+        [(_, hi, loading)] = _canvas(gpu).plot_for(gpu.series_list[0]).shading
         assert (hi, loading) == (pytest.approx(floor_s), False)
         _assert_same_main(*pair)
         _assert_same_overview(*pair)
@@ -971,7 +979,7 @@ class TestSameDrawingAsPyqtgraph:
             p.set_split_mode(True)
             p.toggle_discrete(p.series_list[1], True)
         pq, gpu = pair
-        assert len({id(gpu._canvas.plot_for(s)) for s in gpu.series_list}) == 2
+        assert len({id(_canvas(gpu).plot_for(s)) for s in gpu.series_list}) == 2
         _assert_same_main(*pair)
         _assert_same_overview(*pair)
 
@@ -1006,7 +1014,7 @@ class TestSameDrawingAsPyqtgraph:
         _assert_same_main(*pair)
         lo, hi = pair[1]._current_view_range_s()
         assert lo < clock.current_ts_ns / 1e9 < hi
-        assert pair[1]._canvas.is_idle() is False  # the playhead is drawn on the next frame
+        assert _canvas(pair[1]).is_idle() is False  # the playhead is drawn on the next frame
 
         clock.seek(clock.bounds_min_ns + 2_000_000_000)
         _tick(pair)
@@ -1030,16 +1038,16 @@ class TestCanvasNavigation:
         return plotter
 
     def test_a_pan_stops_following_and_draws_the_new_range(self, gpu):
-        canvas = gpu._canvas
+        canvas = _canvas(gpu)
         lo, hi = gpu._current_view_range_s()
-        drawn = gpu.series_list[0].gpu_x
+        drawn = gpu.series_list[0].drawn.x
         canvas._x_range = (lo - 2.0, hi - 2.0)  # what ImPlot's input made of it this frame
 
-        gpu._on_canvas_range_changed()
+        gpu.on_user_range_changed()
 
         assert not gpu.is_auto_scroll and not gpu.autoscroll_action.isChecked()
         assert gpu.series_list[0]._last_t_min == pytest.approx(lo - 2.0)
-        assert gpu.series_list[0].gpu_x is not drawn
+        assert gpu.series_list[0].drawn.x is not drawn
 
     def test_a_pan_in_replay_stops_following_the_playhead(self, gpu, registry):
         registry.playback_clock.tick(registry.now_ns())
@@ -1047,9 +1055,9 @@ class TestCanvasNavigation:
         clock.enter_replay(clock.bounds_min_ns + 1_000_000_000)
         gpu.apply_updates(force=True)
         lo, hi = gpu._current_view_range_s()
-        gpu._canvas._x_range = (lo - 1.0, hi - 1.0)
+        _canvas(gpu)._x_range = (lo - 1.0, hi - 1.0)
 
-        gpu._on_canvas_range_changed()
+        gpu.on_user_range_changed()
 
         assert gpu.follow_playback is False
         gpu._last_update_ns = 0
@@ -1059,14 +1067,14 @@ class TestCanvasNavigation:
     def test_dragging_the_region_browses_there(self, gpu):
         lo, hi = gpu._current_view_range_s()
 
-        gpu._on_canvas_region_changed(lo - 3.0, hi - 3.0)
+        gpu.on_user_region_changed(lo - 3.0, hi - 3.0)
 
         assert not gpu.is_auto_scroll
         assert gpu._current_view_range_s() == pytest.approx((lo - 3.0, hi - 3.0))
         assert gpu.series_list[0]._last_t_min == pytest.approx(lo - 3.0)
 
     def test_a_still_view_asks_for_no_frames(self, gpu):
-        canvas = gpu._canvas
+        canvas = _canvas(gpu)
         gpu.set_autoscroll(False)
         gpu._last_update_ns = 0
         gpu.apply_updates()  # a following view reaches past now; detached, it doesn't
@@ -1078,7 +1086,7 @@ class TestCanvasNavigation:
     def test_switching_keeps_a_browsed_range(self, gpu):
         gpu.set_autoscroll(False)
         lo, hi = gpu._current_view_range_s()
-        gpu._on_canvas_region_changed(lo - 3.0, hi - 3.0)
+        gpu.on_user_region_changed(lo - 3.0, hi - 3.0)
 
         gpu.set_renderer(RENDERER_PYQTGRAPH)
         assert gpu._current_view_range_s() == pytest.approx((lo - 3.0, hi - 3.0))

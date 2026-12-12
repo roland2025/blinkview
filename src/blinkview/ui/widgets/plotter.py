@@ -8,7 +8,7 @@ import contextlib
 import math
 import time
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, List, Optional
+from typing import TYPE_CHECKING, Any, List, Optional
 
 import numpy as np
 
@@ -36,16 +36,13 @@ from blinkview.ops.telemetry import (
 from blinkview.ops.telemetry_pyramid import pyramid_level_width_ns, pyramid_view_level
 
 if TYPE_CHECKING:
-    import pyqtgraph as pg
-
     from blinkview.core.warmup import NumbaWarmupHelper
-    from blinkview.ui.widgets.plot_items import LiveCurveItem
+    from blinkview.ui.widgets.plot_renderer import PlotRenderer
 
 from qtpy.QtCore import QObject, Qt, QTimer, Signal
 from qtpy.QtGui import QAction, QActionGroup, QColor
 from qtpy.QtWidgets import (
     QComboBox,
-    QGraphicsItem,
     QInputDialog,
     QLabel,
     QMenu,
@@ -74,6 +71,13 @@ from blinkview.ui.utils.plot_y_range import update_hysteresis_range
 from blinkview.ui.utils.window_title import titled
 from blinkview.ui.widget_registry import register_widget_factory
 from blinkview.ui.widgets.message_box import MessageBox
+from blinkview.ui.widgets.plot_renderer import (
+    RENDERER_IMPLOT,
+    RENDERER_PYQTGRAPH,
+    RENDERERS,
+    PlotLayout,
+    renderer_class,
+)
 from blinkview.utils.dev_mode import dev_print
 from blinkview.utils.generate_id import generate_id
 
@@ -90,16 +94,8 @@ VIEW_SETUP_KEYS = (
     "renderer",
 )
 
-# What draws the plot (wiki:plans/implot-plotter.md). pyqtgraph is the default and is left out of
-# the saved setup, so views saved before the GPU mode existed compare equal.
-RENDERER_PYQTGRAPH = "pyqtgraph"
-RENDERER_IMPLOT = "implot"
-RENDERERS = (RENDERER_PYQTGRAPH, RENDERER_IMPLOT)
-
-# pyqtgraph is redrawn by the ~60 Hz GUI heartbeat; the GPU mode has its own timer and can go faster.
-_FREQ_ITEMS = ["1 Hz", "2 Hz", "5 Hz", "10 Hz", "15 Hz", "20 Hz", "30 Hz", "60 Hz"]
-_FREQ_ITEMS_GPU = [*_FREQ_ITEMS, "120 Hz", "144 Hz", "240 Hz"]
-_PYQTGRAPH_MAX_HZ = 60
+# The redraw rates a plot offers, up to its renderer's MAX_RATE_HZ
+_FREQ_ITEMS = ["1 Hz", "2 Hz", "5 Hz", "10 Hz", "15 Hz", "20 Hz", "30 Hz", "60 Hz", "120 Hz", "144 Hz", "240 Hz"]
 
 # A bound plot writes its setup this long after the last change, so a drop of several modules
 # or a quick run through the duration combo is one write.
@@ -219,17 +215,6 @@ def follow_step_s(duration_s: float, interval_s: float) -> float:
 
 FOLLOW_LABELS = {PLOT_FOLLOW_SCROLL: "Scroll", PLOT_FOLLOW_STEP: "Step"}
 
-# Between a step follow's steps the view holds still and only the newest rows change: each curve
-# keeps its finished part, set again only when it has to change, and repaints only the rect of
-# its tail, the newest points (plot_items.LiveCurveItem). A whole-curve repaint was most of a
-# Step 15 Hz tick on a 4K plot (wiki:reports/plot-scroll-profile). The cut moves on a grid of
-# this share of the view, 1-2 grid steps behind the newest point: the tail holds 1-2 % of the
-# curve, and the finished part is set again about every 9 redraws of a 60 s view at 15 Hz.
-LIVE_TAIL_SHARE = 0.01
-# At least this many render bins per grid step on a narrow plot: the bins behind the cut are then
-# closed (newer rows exist), so their points no longer change
-LIVE_TAIL_MIN_BINS = 8
-
 # Room, as a share of its span, the overview's x range leaves right of the newest data when it
 # refits: with a 10 min buffer it refits every ~6 s instead of every redraw (_fit_overview_x).
 OVERVIEW_X_MARGIN = 0.01
@@ -240,23 +225,10 @@ SOURCE_PYRAMID = 1
 SOURCE_WINDOW = 2
 SOURCE_FOLD = 3
 
-# Time a plot holds no LIVE data for (never loaded, or older than the raw ring when zoomed in):
-# shaded, so it doesn't read as a stretch where the device sent nothing.
-NO_DATA_BRUSH = (128, 128, 128, 48)
-NO_DATA_Z = -100
-# The same while the store is still loading that time (its backfill): it fills in from the right.
-LOADING_BRUSH = (70, 130, 200, 48)
-NO_DATA_TOOLTIP = "No data loaded for this time"
-LOADING_TOOLTIP = "Loading older data for this time"
-
 
 def _freq_items(renderer: str) -> list:
-    return _FREQ_ITEMS_GPU if renderer == RENDERER_IMPLOT else _FREQ_ITEMS
-
-
-def _plot_item_of(series: "SeriesContainer"):
-    """The pyqtgraph plot item a series is drawn on (the GPU mode's is ImPlotCanvas.plot_for)."""
-    return series.plot_item
+    max_hz = renderer_class(renderer).MAX_RATE_HZ
+    return [item for item in _FREQ_ITEMS if parse_plot_rate_hz(item) <= max_hz]
 
 
 def _release_histories(gui_context, histories: dict, hold_interval: list, windows: dict, fold_windows: dict):
@@ -272,15 +244,6 @@ def _release_histories(gui_context, histories: dict, hold_interval: list, window
     histories.clear()
     windows.clear()
     fold_windows.clear()
-
-
-def _show_y_grid(plot_item: "pg.PlotItem") -> None:
-    """Horizontal grid lines across the plot area, from the left axis (a GridAxisItem). Without
-    a cache every curve redraw replays the axis' labels' QPicture: ~3 ms per plot row, most of a
-    split plot's repaint. Cached, they re-render only when the y range or size changes; the
-    lines themselves are filled on each repaint, which costs less than blitting them."""
-    plot_item.showGrid(x=False, y=True)
-    plot_item.getAxis("left").setCacheMode(QGraphicsItem.CacheMode.DeviceCoordinateCache)
 
 
 def plot_view_title(name: str) -> str:
@@ -320,22 +283,16 @@ class SeriesContainer:
     color: str
     visible: bool = True
     is_discrete: bool = False
-    curve: Optional["LiveCurveItem"] = None
-    overview_curve: Optional["pg.PlotDataItem"] = None
-    plot_item: Optional["pg.PlotItem"] = None
     last_seq: dtypes.SEQ_TYPE = SEQ_NONE
+    # What the renderer drawing the plot keeps for this series (its curves, the plot it is on),
+    # None until laid out; the plotter never looks inside (plot_renderer.PlotRenderer)
+    drawn: Any = field(default=None, compare=False, repr=False)
 
     main_x: List[np.ndarray] = field(default_factory=list)
     main_y: List[np.ndarray] = field(default_factory=list)
     ov_x: List[np.ndarray] = field(default_factory=list)
     ov_y: List[np.ndarray] = field(default_factory=list)
     buf_idx: int = 0  # Toggle between 0 and 1
-    # GPU mode: what the canvas draws, views into main_x/main_y and ov_x/ov_y (None: nothing yet).
-    # pyqtgraph's curves hold the same arrays after setData.
-    gpu_x: Optional[np.ndarray] = None
-    gpu_y: Optional[np.ndarray] = None
-    gpu_ov_x: Optional[np.ndarray] = None
-    gpu_ov_y: Optional[np.ndarray] = None
 
     _last_t_min: float = 0.0
     _last_t_max: float = 0.0
@@ -397,15 +354,6 @@ class TelemetryPlotter(QWidget):
         self._view_save_timer.setInterval(VIEW_SAVE_DELAY_MS)
         self._view_save_timer.timeout.connect(self._flush_view_save)
 
-        import pyqtgraph as pg
-
-        # Store references so other methods can use them easily
-        self._pg = pg
-
-        # pg.setConfigOptions(useOpenGL=True)
-        pg.setConfigOptions(antialias=False)
-        pg.setConfigOptions(enableExperimental=True)
-
         self.gui_context: GUIContext = gui_context
         # Last seen Registry.session_generation - see _sync_session_generation().
         self._session_generation = session_generation_of(self.gui_context.registry)
@@ -458,33 +406,23 @@ class TelemetryPlotter(QWidget):
         # views finer than it), placed around the clock's time instead of the newest rows.
         # follow_playback controls whether apply_updates() keeps re-centering the view on the
         # clock every tick; a manual pan away from the followed window clears it (see
-        # _on_region_changed/_on_main_plot_range_changed).
+        # on_user_range_changed/on_user_region_changed).
         self.follow_playback = True
         self._last_followed_ts_ns = None
-
-        # Vertical line(s) marking registry.playback_clock's current_ts_ns while in REPLAY -
-        # one per main plot (split mode has one per channel; shared mode has exactly one) plus
-        # the overview strip. Rebuilt in set_split_mode alongside everything else graph_view.
-        # clear()s; repositioned every apply_updates tick regardless of the playhead_active
-        # stationary-skip gate below, since moving a single pg.InfiniteLine is cheap enough not
-        # to need that optimization.
-        self._playhead_lines: List["pg.InfiniteLine"] = []
-        self._overview_playhead_line: Optional["pg.InfiniteLine"] = None
+        # The playhead last handed to the renderer (ns), None outside REPLAY: set on every tick
+        # that redraws, regardless of the playhead_active stationary-skip gate below
+        self._playhead_ns: Optional[int] = None
 
         # New Single Source of Truth for Series
         self.series_list: List[SeriesContainer] = []
 
-        # Maps PlotItem instance -> dictionary of range state
+        # The y hysteresis' state of each plot the renderer hands out (a plot handle -> "init",
+        # "min", "max"): cleared when the plots are laid out again
         self.plot_range_states = {}
 
-        self.overview_plot: Optional["pg.PlotItem"] = None
-        # plot item -> its no-data shading items (_shade_no_data); rebuilt with the plots
-        self._no_data_items: dict = {}
         # (first, last) x of what the overview curves drew, for _fit_overview_x
         self._overview_data_x: Optional[tuple] = None
-        self.region: Optional["pg.LinearRegionItem"] = None
         self.is_auto_scroll = True  # Keep window on the "last 10 mins"
-        self._is_system_updating = False
         # Set when following starts or changes mode: the next step view is placed afresh, not kept
         # because it still holds the anchor (a view panned a little left still does).
         self._follow_resnap = False
@@ -493,22 +431,23 @@ class TelemetryPlotter(QWidget):
         self.view_duration = 0
         self.show_overview = True
 
-        # GPU mode (wiki:plans/implot-plotter.md): `renderer` is the setup's choice, `_canvas` the
-        # ImPlot surface while that choice is in effect. With a canvas no pyqtgraph plot exists.
+        # What draws the plot (wiki:plans/plot-renderer-interface.md): `renderer` is the setup's
+        # choice, `backend` the PlotRenderer drawing now, which is that one once it is available.
+        # Every renderer used so far is kept in `_renderers`: switching back to one shows it again
+        # (for the GPU canvas that avoids a new GL window's first present, which froze the UI for
+        # 0.1-0.3 s). The default renderer comes first: always available, and what draws while
+        # another is being prepared.
         self.renderer = RENDERER_PYQTGRAPH
-        self._canvas = None
-        # The canvas kept hidden after switching back to pyqtgraph: a new GL window's first
-        # present froze the UI for 0.1-0.3 s; showing a hidden one again costs nothing.
-        self._spare_canvas = None
-        # GPU mode wanted, waiting for prepare_gpu_mode(); _gpu_requested: by a click.
-        self._gpu_pending = False
-        self._gpu_requested = False
+        self.backend: "PlotRenderer" = renderer_class(RENDERER_PYQTGRAPH)(self)
+        self._renderers: dict[str, "PlotRenderer"] = {RENDERER_PYQTGRAPH: self.backend}
+        # The wanted renderer is being prepared (renderer_class(...).prepare); _renderer_requested:
+        # it was asked for by a click, so a failure is explained.
+        self._renderer_pending = False
+        self._renderer_requested = False
 
         self.update_freq_text = "1 Hz"
         self._update_interval_ns = self.gui_context.theme.ui_update_rate_ms * 1_000_000
         self._last_update_ns = 0
-
-        self._last_region_update_ns = 0
 
         self._last_data_update_ns = 0
         # How far behind now a LIVE scroll's right edge trails, so rows still in the pipeline
@@ -630,14 +569,7 @@ class TelemetryPlotter(QWidget):
 
         self.toolbar.addAction("Clear", self.clear)
 
-        self.graph_view = pg.GraphicsLayoutWidget()
-        # QGraphicsView accepts dragEnter via its scene but then ignores every dragMove (no scene
-        # item takes drops), so drags over the plot area show "forbidden" and never reach our
-        # dropEvent. Opt it out so drag events propagate up to this widget.
-        self.graph_view.setAcceptDrops(False)
-        self.graph_view.viewport().setAcceptDrops(False)
-
-        self.layout.addWidget(self.graph_view)
+        self.layout.addWidget(self.backend.widget())
 
         self.setAcceptDrops(True)
 
@@ -729,8 +661,7 @@ class TelemetryPlotter(QWidget):
         if hz:
             self.update_freq_text = text
             self._update_interval_ns = 1_000_000_000 // hz
-            if self._canvas is not None:
-                self._canvas.set_rate_hz(hz)
+            self.backend.set_rate_hz(hz)
             if plot_ticker().due_ns(self) is not None:
                 self._schedule_tick()
             self._schedule_view_save()
@@ -749,7 +680,7 @@ class TelemetryPlotter(QWidget):
         finally:
             combo.blockSignals(False)
 
-    # --- Renderer (wiki:plans/implot-plotter.md) ---
+    # --- Renderer (wiki:plans/implot-plotter.md, wiki:plans/plot-renderer-interface.md) ---
 
     def set_renderer(self, renderer: str):
         """Draws this plot with pyqtgraph or ImPlot from now on, keeping its series and the data
@@ -758,71 +689,47 @@ class TelemetryPlotter(QWidget):
             return
         # Asked for here, so a GPU mode that turns out unavailable is explained; a view opened
         # with it just falls back.
-        self._gpu_requested = renderer == RENDERER_IMPLOT
+        self._renderer_requested = renderer != RENDERER_PYQTGRAPH
         self.renderer = renderer
         self._sync_renderer()
         self._schedule_view_save()
 
     def _sync_renderer(self, rebuild: bool = True):
-        """Builds or drops the ImPlot canvas to match self.renderer, then (rebuild) lays the plots
-        out again and draws. The first GPU switch in a process waits for prepare_gpu_mode(), with
-        pyqtgraph drawing meanwhile. A view not following anything keeps its range."""
+        """Switches to the renderer self.renderer names, then (rebuild) lays the plots out again
+        and draws. A renderer that needs preparing (the GPU mode's first switch in a process)
+        is switched to once that is done, with the current one drawing meanwhile; one that turns
+        out unavailable leaves the current one drawing. A view not following anything keeps its
+        range."""
         carried = self._current_view_range_s()
-        want_canvas = self.renderer == RENDERER_IMPLOT
-        if not want_canvas:
-            self._gpu_pending = False  # switched back before the GPU mode was ready
-        if want_canvas and self._canvas is None:
-            from blinkview.ui.widgets.implot_canvas import (
-                ImPlotCanvas,
-                implot_unavailable_reason,
-                prepare_gpu_mode,
-            )
-
-            if self._gpu_pending:
+        if self.renderer == self.backend.name:
+            self._renderer_pending = False  # switched back before the other one was ready
+        else:
+            cls = renderer_class(self.renderer)
+            if self._renderer_pending:
                 self._sync_gpu_action()
                 return
-            if not prepare_gpu_mode(self._on_gpu_mode_prepared):
-                self._gpu_pending = True
+            if not cls.prepare(self._on_renderer_prepared):
+                self._renderer_pending = True
                 self._sync_gpu_action()
                 return
-            reason = implot_unavailable_reason()
+            reason = cls.unavailable_reason()
             if reason:
-                self.renderer = RENDERER_PYQTGRAPH
-                if self._gpu_requested:
-                    self._gpu_requested = False
-                    self._schedule_view_save()  # the click saved the GPU mode already
+                self.renderer = self.backend.name
+                if self._renderer_requested:
+                    self._renderer_requested = False
+                    self._schedule_view_save()  # the click saved the other renderer already
                     MessageBox.warning(self, "GPU Plotting Unavailable", reason)
-                # Otherwise a view or layout saved with the GPU mode, opened where it can't run.
+                # Otherwise a view or layout saved with it, opened where it can't run.
             else:
-                self._drop_pyqtgraph_plots()
-                if self._spare_canvas is not None:
-                    self._canvas, self._spare_canvas = self._spare_canvas, None
-                    self._canvas.restart()
-                else:
-                    self._canvas = ImPlotCanvas(self, on_failed=self._on_canvas_failed)
-                self._canvas.set_rate_hz(parse_plot_rate_hz(self.update_freq_text) or 1)
-                self.graph_view.hide()
-                self.layout.addWidget(self._canvas)
-                self._canvas.show()
-        elif not want_canvas and self._canvas is not None:
-            canvas, self._canvas = self._canvas, None
-            self.layout.removeWidget(canvas)
-            canvas.hide()
-            if canvas.error is None:
-                self._spare_canvas = canvas
-            else:
-                canvas.shutdown()
-                canvas.deleteLater()
-            self.graph_view.show()
-            hz = parse_plot_rate_hz(self.update_freq_text) or 1
-            if hz > _PYQTGRAPH_MAX_HZ:
-                self.update_freq_text = f"{_PYQTGRAPH_MAX_HZ} Hz"
-                self._on_freq_changed(self.update_freq_text)
+                self._switch_backend(cls)
+                if not rebuild:
+                    # Laid out now all the same, so restored series show before their first data
+                    self.backend.set_layout(self._plot_layout())
 
         self._sync_gpu_action()
         self._fill_freq_combo()
         if rebuild:
-            # Rebuilds pyqtgraph's plots, or resets the canvas' ranges, and draws.
+            # Lays the new renderer's plots out and draws.
             self.set_split_mode(self.is_split)
             following = self.follow_playback if self._in_replay() else self.is_auto_scroll
             if carried is not None and not following and carried != self._current_view_range_s():
@@ -830,47 +737,92 @@ class TelemetryPlotter(QWidget):
                 self._update_plots()
                 self._apply_view_transforms()
 
-    def _sync_gpu_action(self):
-        from blinkview.ui.widgets.implot_canvas import implot_installed
+    def _switch_backend(self, cls: type["PlotRenderer"]):
+        """Hides the current renderer, kept for a switch back unless it failed, and shows one of
+        `cls`: the one kept from before, started over, or a new one."""
+        old = self.backend
+        old.deactivate()
+        widget = old.widget()
+        self.layout.removeWidget(widget)
+        widget.hide()
+        if old.error is not None:
+            del self._renderers[old.name]
+            old.shutdown()
+            widget.deleteLater()
+        # Their handles were the old renderer's plots
+        self.plot_range_states.clear()
+        self._overview_data_x = None
 
-        self.gpu_action.setChecked(self._canvas is not None or self._gpu_pending)
-        if self._gpu_pending:
+        new = self._renderers.get(cls.name)
+        if new is None:
+            new = self._renderers[cls.name] = cls(self)
+        else:
+            new.activate()
+        self.backend = new
+        new.set_rate_hz(parse_plot_rate_hz(self.update_freq_text) or 1)
+        self.layout.addWidget(new.widget())
+        new.widget().show()
+        hz = parse_plot_rate_hz(self.update_freq_text) or 1
+        if hz > cls.MAX_RATE_HZ:
+            self.update_freq_text = f"{cls.MAX_RATE_HZ} Hz"
+            self._on_freq_changed(self.update_freq_text)
+
+    def _sync_gpu_action(self):
+        gpu = renderer_class(RENDERER_IMPLOT)
+        pending = self._renderer_pending and self.renderer == RENDERER_IMPLOT
+        self.gpu_action.setChecked(self.backend.name == RENDERER_IMPLOT or pending)
+        if pending:
             tooltip = "Starting the GPU mode..."
-        elif implot_installed():
+        elif gpu.installed():
             tooltip = "Draw with ImPlot on the GPU: smooth scrolling up to the display's refresh rate, for less CPU"
         else:
             tooltip = "GPU plotting needs the 'implot' extra: pip install blinkview[implot]"
         self.gpu_action.setToolTip(tooltip)
 
-    def _on_gpu_mode_prepared(self):
-        """prepare_gpu_mode() knows now whether the GPU mode runs: switch if still wanted."""
-        if not isValid(self) or not self._gpu_pending:
+    def _on_renderer_prepared(self):
+        """The wanted renderer's preparation knows now whether it runs: switch if still wanted."""
+        if not isValid(self) or not self._renderer_pending:
             return
-        self._gpu_pending = False
+        self._renderer_pending = False
         self._sync_renderer()
 
-    def _on_canvas_failed(self, reason: str):
-        """The GPU canvas could not start or draw: back to pyqtgraph for this run."""
-        if self._canvas is None:
+    # --- What a renderer calls back (plot_renderer.PlotHost) ---
+
+    def on_renderer_failed(self, renderer: "PlotRenderer", reason: str):
+        """The renderer could not start or draw: back to the default one for this run."""
+        if renderer is not self.backend or renderer.name == RENDERER_PYQTGRAPH:
             return
         self.renderer = RENDERER_PYQTGRAPH
         self._sync_renderer()
         MessageBox.warning(self, "GPU Plotting Failed", f"Back to the standard plot.\n\n{reason}")
 
-    def _drop_pyqtgraph_plots(self):
-        """Empties the pyqtgraph scene and forgets its items: the canvas draws instead."""
-        self.graph_view.clear()
-        self._playhead_lines = []
-        self._overview_playhead_line = None
-        self._no_data_items = {}
-        self._overview_data_x = None
-        self.overview_plot = None
-        self.region = None
-        self.plot_range_states.clear()
-        for s in self.series_list:
-            s.curve = None
-            s.overview_curve = None
-            s.plot_item = None
+    def on_user_range_changed(self):
+        """The user panned or zoomed a main plot, whose renderer holds the new range already: stop
+        following and draw that range."""
+        if self._in_replay():
+            self.follow_playback = False
+            self._sync_autoscroll_button()
+        elif self.is_auto_scroll:
+            self.set_autoscroll(False)
+        # Fills the new range; a view finer than the store's history asks for a window
+        self._update_plots()
+        self._apply_view_transforms()
+
+    def on_user_region_changed(self, lo: float, hi: float):
+        """The overview's region was dragged to [lo, hi]: browse there."""
+        if self._in_replay():
+            self.follow_playback = False
+            self._sync_autoscroll_button()
+        else:
+            self.set_autoscroll(False)
+        self.backend.set_x_range(lo, hi)
+        self._update_plots()
+        self._apply_view_transforms()
+
+    def log_exception(self, message: str, exc: BaseException):
+        logger = getattr(self.gui_context, "logger", None)
+        if logger is not None:
+            logger.exception(message, exc=exc)
 
     def reset_view(self):
         self.set_autoscroll(True)
@@ -894,20 +846,14 @@ class TelemetryPlotter(QWidget):
         # comment) - anchor on the playhead while following, or the current browsed center
         # otherwise. _update_plots asks for a window if the new span needs one.
         clock = self._clock()
+        # The overview's region where there is one (pyqtgraph's may lag a scroll by up to a
+        # second), else the main plots' range
+        shown_range = self.backend.overview_region() or self.backend.view_range()
         if clock is not None and clock.mode is PlaybackMode.REPLAY:
-            canvas_range = self._canvas.view_range() if self._canvas is not None else None
-            if self.follow_playback:
+            if self.follow_playback or shown_range is None:
                 center = clock.current_ts_ns / 1_000_000_000.0
-            elif canvas_range is not None:
-                center = (canvas_range[0] + canvas_range[1]) / 2.0
-            elif self.region:
-                cur_min, cur_max = self.region.getRegion()
-                center = (cur_min + cur_max) / 2.0
-            elif self.series_list and self.series_list[0].plot_item:
-                cur_min, cur_max = self.series_list[0].plot_item.viewRange()[0]
-                center = (cur_min + cur_max) / 2.0
             else:
-                center = clock.current_ts_ns / 1_000_000_000.0
+                center = (shown_range[0] + shown_range[1]) / 2.0
 
             half = self.view_duration / 2.0
             self._apply_view_range(center - half, center + half)
@@ -921,20 +867,7 @@ class TelemetryPlotter(QWidget):
             if self.is_auto_scroll:
                 self._apply_view_range(latest_now - self.view_duration, latest_now)
             else:
-                # --- FIX START ---
-                # Safely get the current 'right edge' of the view
-                canvas_range = self._canvas.view_range() if self._canvas is not None else None
-                if canvas_range is not None:
-                    current_max_x = canvas_range[1]
-                elif self.region:
-                    _, current_max_x = self.region.getRegion()
-                elif self.series_list and self.series_list[0].plot_item:
-                    # Fallback: Get it directly from the plot's view range
-                    _, current_max_x = self.series_list[0].plot_item.viewRange()[0]
-                else:
-                    current_max_x = latest_now
-                # --- FIX END ---
-
+                current_max_x = shown_range[1] if shown_range is not None else latest_now
                 self._apply_view_range(current_max_x - self.view_duration, current_max_x)
 
             # Force redraw for the new duration
@@ -1282,45 +1215,16 @@ class TelemetryPlotter(QWidget):
         clock = self._clock()
         return clock is not None and clock.mode is PlaybackMode.REPLAY
 
-    def _make_playhead_line(self) -> "pg.InfiniteLine":
-        """A vertical marker for registry.playback_clock.current_ts_ns, added to a plot at
-        construction time (set_split_mode) and repositioned every tick (_update_playhead_lines).
-        Starts hidden - shown only while the clock is actually in REPLAY."""
-        line = self._pg.InfiniteLine(angle=90, movable=False, pen=self._pg.mkPen((0, 220, 220), width=1))
-        line.setZValue(50)
-        line.hide()
-        return line
-
     def _update_playhead_lines(self):
-        """Repositions (and shows/hides) every playhead line to match the clock's current
-        virtual time. Deliberately unconditional on playhead_active/force in apply_updates - a
-        single InfiniteLine.setPos() per plot is cheap enough not to need that stationary-skip
-        optimization, and the line must still track a paused, manually-panned REPLAY session
-        (following=False) rather than only while this widget is actively follow-fetching."""
+        """Hands the renderer the playback clock's current time while in REPLAY (None outside).
+        Deliberately unconditional on playhead_active/force in apply_updates - moving the
+        playhead is cheap enough not to need that stationary-skip optimization, and it must still
+        track a paused, manually-panned REPLAY session (following=False) rather than only while
+        this widget is actively follow-fetching."""
         clock = self._clock()
         in_replay = clock is not None and clock.mode is PlaybackMode.REPLAY
-
-        canvas = self._canvas
-        if canvas is not None:
-            # The canvas draws the playhead from the clock on each frame: one when it moved
-            if canvas.drawn_playhead_ns != (clock.current_ts_ns if in_replay else None):
-                canvas.mark_dirty()
-            return
-
-        lines = self._playhead_lines
-        if self._overview_playhead_line is not None:
-            lines = (*lines, self._overview_playhead_line)
-
-        if in_replay:
-            playhead_x = clock.current_ts_ns / 1_000_000_000.0
-            for line in lines:
-                line.setPos(playhead_x)
-                if not line.isVisible():
-                    line.show()
-        else:
-            for line in lines:
-                if line.isVisible():
-                    line.hide()
+        self._playhead_ns = clock.current_ts_ns if in_replay else None
+        self.backend.set_playhead(self._playhead_ns)
 
     def apply_updates(self, force: bool = False):
         visible = self._is_shown()
@@ -1579,21 +1483,13 @@ class TelemetryPlotter(QWidget):
             self.overview_action.setChecked(self.show_overview)
             self.split_action.setChecked(self.is_split)
 
-            if (self.renderer == RENDERER_IMPLOT) != (self._canvas is not None):
+            if self.renderer != self.backend.name:
                 self._sync_renderer()  # also rebuilds the plots
                 return
             self._fill_freq_combo()
-            if self.series_list or self._canvas is not None:
-                self.set_split_mode(self.is_split)
-            else:
-                # set_split_mode does nothing without series: drop the old plots here. Series
-                # are made once a module's data arrives.
-                self.graph_view.clear()
-                self._playhead_lines = []
-                self._overview_playhead_line = None
-                self.overview_plot = None
-                self.region = None
-                self.apply_updates(force=True)
+            # Without series this drops the old plots; series are made once a module's data
+            # arrives.
+            self.set_split_mode(self.is_split)
         finally:
             self._applying_view = False
 
@@ -1694,208 +1590,56 @@ class TelemetryPlotter(QWidget):
             self.node.delete()
 
     def set_split_mode(self, split: bool):
-        # Imports pyqtgraph, as the plot's construction does
-        from blinkview.ui.widgets.plot_items import GridAxisItem, LiveCurveItem, TimeAxisItem
-
-        pg = self._pg
+        """Lays the plots out again: one shared plot or one per series (split), under the
+        overview when it is shown. Every curve is drawn again, and the y ranges and shading start
+        over."""
         self.is_split = split
         self._schedule_view_save()
-        if self._canvas is not None:
-            # The canvas lays its plots out on each frame from series_list / is_split /
-            # show_overview: their y ranges and shading start over, and every curve is drawn again.
-            self._canvas.reset_layout()
-            self._overview_data_x = None
-            for s in self.series_list:
-                s._last_t_min = -1.0
-                s._last_t_max = -1.0
-                s._last_drawn_newest = float("-inf")
-            self.apply_updates(force=True)
-            return
-        if not self.series_list:
-            return
-
-        saved_range = None
-        if self.series_list and self.series_list[0].plot_item:
-            saved_range = self.series_list[0].plot_item.viewRange()[0]
 
         self.plot_range_states.clear()
-
-        # Clear the layout to start fresh
-        self.graph_view.clear()
-
-        # graph_view.clear() destroyed the previous lines along with everything else - drop our
-        # Python-side references too, rebuilt below alongside the plots/curves.
-        self._playhead_lines = []
-        self._overview_playhead_line = None
-        self._no_data_items = {}
-
-        # Track the vertical row index in the GraphicsLayout
-        current_row = 0
-        LEFT_AXIS_WIDTH = 65
-
-        has_name_collisions = self.has_name_collisions()
-
-        # The overview, when shown
-        if self.show_overview:
-            self.overview_plot = self.graph_view.addPlot(
-                row=current_row,
-                col=0,
-                axisItems={"bottom": pg.DateAxisItem(orientation="bottom")},
-            )
-            self.overview_plot.setMaximumHeight(200)
-            self.overview_plot.enableAutoRange(axis="y", enable=False)
-            # Its ranges follow the data and the view (the region still drags): a mouse zoom or
-            # pan left a range the next redraw never restored.
-            self.overview_plot.setMouseEnabled(x=False, y=False)
-            self.overview_plot.setMenuEnabled(False)
-            self.overview_plot.hideButtons()
-            self._overview_data_x = None
-            self.overview_plot.getAxis("left").setWidth(LEFT_AXIS_WIDTH)
-
-            # Setup Region/Slider
-            latest_now = self._get_latest_timestamp()
-            current_now = latest_now if latest_now > 0 else 60
-            start_region = current_now - self.view_duration
-            self.region = pg.LinearRegionItem([start_region, current_now])
-            self.region.setZValue(10)
-            self.overview_plot.addItem(self.region)
-
-            # Connect signals for two-way syncing
-            self.region.sigRegionChanged.connect(self._on_region_changed)
-
-            self._overview_playhead_line = self._make_playhead_line()
-            self.overview_plot.addItem(self._overview_playhead_line)
-
-            current_row += 1
-        else:
-            # CRITICAL: Nullify references so other methods know to skip overview logic
-            self.overview_plot = None
-            self.region = None
-
-        # The main plots
-        shared_plot = None
-        legend = None
-
-        if not self.is_split:
-            # SINGLE PLOT MODE
-            shared_plot = self.graph_view.addPlot(
-                row=current_row,
-                col=0,
-                axisItems={"left": GridAxisItem(orientation="left"), "bottom": TimeAxisItem(orientation="bottom")},
-            )
-
-            _show_y_grid(shared_plot)
-            shared_plot.enableAutoRange(axis="y", enable=False)
-            shared_plot.getAxis("left").setWidth(LEFT_AXIS_WIDTH)
-
-            # shared_plot.getAxis("bottom").setStyle(showValues=False)
-            # shared_plot.setAutoVisible(y=True)
-
-            if self.total_series_count > 1:
-                legend = shared_plot.addLegend()
-
-            # Connect range changes to the overview slider if it exists
-            shared_plot.sigRangeChangedManually.connect(self._on_main_plot_range_changed)
-
-            line = self._make_playhead_line()
-            shared_plot.addItem(line)
-            self._playhead_lines.append(line)
-
-        # Curves, and in split mode a plot per series
-        for i, s in enumerate(self.series_list):
-            title_text = s.module.name_with_device() if has_name_collisions else s.name
-            if self.is_split:
-                # MULTI-PLOT MODE (One per channel)
-                p = self.graph_view.addPlot(
-                    row=current_row + i,
-                    col=0,
-                    axisItems={
-                        "left": GridAxisItem(orientation="left"),
-                        "bottom": TimeAxisItem(orientation="bottom"),
-                    },
-                )
-                p.setTitle(title_text)
-                p.enableAutoRange(axis="y", enable=False)
-                _show_y_grid(p)
-                p.getAxis("left").setWidth(LEFT_AXIS_WIDTH)
-                # p.getAxis("bottom").setStyle(showValues=False)
-                # p.setAutoVisible(y=True)
-
-                # Link all split plots to the same X-axis
-                if i > 0:
-                    p.setXLink(self.series_list[0].plot_item)
-
-                # Only need to connect the first plot to the overview (since they are linked)
-                if i == 0 or True:
-                    p.sigRangeChangedManually.connect(self._on_main_plot_range_changed)
-
-                s.plot_item = p
-
-                p.setVisible(s.visible)
-
-                line = self._make_playhead_line()
-                p.addItem(line)
-                self._playhead_lines.append(line)
-            else:
-                s.plot_item = shared_plot
-
-            # Create/Update Main Curves
-            # s.curve = s.plot_item.plot(pen=s.color, name=s.name, clipToView=True, skipFiniteCheck=True, antialias=False)
-            s.curve = LiveCurveItem(pen=s.color, name=title_text, clipToView=True, skipFiniteCheck=True)
-            s.curve.setZValue(len(self.series_list) - i)
-            s.plot_item.addItem(s.curve)
-            s.curve.setVisible(s.visible)
-
-            # Create/Update Overview Curves
-            if self.show_overview:
-                # s.overview_curve = self.overview_plot.plot(pen=s.color)
-                s.overview_curve = pg.PlotCurveItem(pen=s.color)
-                s.overview_curve.setZValue(len(self.series_list) - i)
-                self.overview_plot.addItem(s.overview_curve)
-                s.overview_curve.setVisible(s.visible)
-            else:
-                # CRITICAL: Ensure the update loop doesn't try to draw a non-existent curve
-                s.overview_curve = None
-
-        if saved_range and self.series_list and self.series_list[0].plot_item:
-            self.series_list[0].plot_item.setXRange(saved_range[0], saved_range[1], padding=0)
-
-            # Reset internal series trackers so they don't think they've
-            # already drawn this range on the NEW curve objects
+        self._overview_data_x = None
+        # Reset internal series trackers so they don't think they've already drawn this range
+        # on the new plots
         for s in self.series_list:
             s._last_t_min = -1.0
             s._last_t_max = -1.0
             s._last_drawn_newest = float("-inf")
 
+        self.backend.set_layout(self._plot_layout())
         self._update_playhead_lines()
         self._update_axis_visibility()
-
-        # Finalize UI
-        if legend:
-            self._setup_legend_callbacks(legend)
 
         # Initial data push
         self.apply_updates(force=True)
 
+    def _plot_layout(self) -> PlotLayout:
+        # The overview's region starts on the newest data, before anything sets the view's range
+        latest_now = self._get_latest_timestamp()
+        current_now = latest_now if latest_now > 0 else 60
+        return PlotLayout(
+            series=tuple(self.series_list),
+            titles=self._series_titles(),
+            split=self.is_split,
+            overview=self.show_overview,
+            region=(current_now - self.view_duration, current_now),
+        )
+
+    def _series_titles(self) -> tuple:
+        """Each series' legend title: its module's device too when two series share a name."""
+        collisions = self.has_name_collisions()
+        return tuple(s.module.name_with_device() if collisions else s.name for s in self.series_list)
+
     def _apply_view_transforms(self):
-        """Runs the plots' deferred range work now. pyqtgraph's ViewBox leaves auto-ranging and
-        applying a range to its transform to prepareForPaint(), and the changes made there
-        scheduled a second paint: two repaints per tick (~30 % CPU at 60 Hz, ~17 % with one;
-        wiki:plans/implot-plotter.md). In GPU mode: presents what the tick changed."""
+        """The end of a tick or a navigation: the overview's x range catches up, and the renderer
+        shows what changed with one paint (pyqtgraph applies its pending range changes to its
+        transforms first, which a paint would otherwise do and follow with a second paint;
+        wiki:plans/implot-plotter.md)."""
         self._fit_overview_x()
-        if self._canvas is not None:
-            self._canvas.flush()
-            return
-        items = {s.plot_item for s in self.series_list if s.plot_item is not None}
-        if self.overview_plot is not None:
-            items.add(self.overview_plot)
-        for item in items:
-            item.getViewBox().prepareForPaint()
+        self.backend.present()
 
     def _present(self):
-        """GPU mode: shows what changed outside a tick (pyqtgraph repaints by itself)."""
-        if self._canvas is not None:
-            self._canvas.flush()
+        """Shows what changed outside a tick."""
+        self.backend.present()
 
     def _fit_overview_x(self):
         """Keeps the overview's x range until the data, the region or the playhead reaches its
@@ -1906,22 +1650,12 @@ class TelemetryPlotter(QWidget):
         rotation."""
         if self._overview_data_x is None:
             return
-        canvas = self._canvas
-        if canvas is None:
-            plot = self.overview_plot
-            if plot is None:
-                return
-            region = self.region.getRegion() if self.region is not None else None
-            line = self._overview_playhead_line
-            playhead = line.value() if line is not None and line.isVisible() else None
-            vb = plot.getViewBox()
-            view = None if vb.state["autoRange"][0] else vb.viewRange()[0]
-        else:
-            if not self.show_overview:
-                return
-            region = canvas.view_range()
-            playhead = self._clock().current_ts_ns / 1e9 if self._in_replay() else None
-            view = canvas.overview.x_range
+        backend = self.backend
+        if backend.overview_plot() is None:
+            return
+        region = backend.overview_region()
+        playhead = self._playhead_ns / 1e9 if self._playhead_ns is not None else None
+        view = backend.overview_x_range()
         lo, hi = self._overview_data_x
         if region is not None:
             lo, hi = min(lo, region[0]), max(hi, region[1])
@@ -1934,38 +1668,28 @@ class TelemetryPlotter(QWidget):
         margin = span * OVERVIEW_X_MARGIN if span > 0 else 1.0
         if view is not None and view[0] <= lo and hi <= view[1] and 0.75 * (view[1] - view[0]) <= span + margin:
             return
-        if canvas is None:
-            vb.setXRange(lo, hi + margin, padding=0)
-        else:
-            canvas.set_overview_x(lo, hi + margin)
+        backend.set_overview_x(lo, hi + margin)
 
     def _update_plots(self):
         series_list = self.series_list
         if not series_list:
             return
 
-        # Both renderers draw the same data: pyqtgraph's plot items or the canvas' plots get the
-        # curves, y ranges and shading worked out here
-        canvas = self._canvas
-        if canvas is None:
-            plot_item_primary = series_list[0].plot_item
-            if plot_item_primary is None:
-                return
-            t_min, t_max = plot_item_primary.viewRange()[0]
-            num_bins = self._get_target_resolution(plot_item_primary)
-            plot_of = _plot_item_of
-        else:
-            view = canvas.view_range()
-            if view is None:
-                # A new canvas with nothing following: the newest data, where a new pyqtgraph
-                # plot's overview region starts
-                latest = self._get_latest_timestamp() or self.gui_context.registry.now_ns() / 1e9
-                canvas.set_x_range(latest - self.view_duration, latest)
-                view = canvas.view_range()
-            t_min, t_max = view
-            # Before its first frame the canvas doesn't know its width: what pyqtgraph assumes
-            num_bins = canvas.main_width_px() or 1000
-            plot_of = canvas.plot_for
+        # The renderer's plots get the curves, y ranges and shading worked out here
+        backend = self.backend
+        plot_of = backend.plot_for
+        if plot_of(series_list[0]) is None:
+            return  # not laid out yet
+        view = backend.view_range()
+        if view is None:
+            # A new renderer with nothing following: the newest data, where an overview region
+            # starts
+            latest = self._get_latest_timestamp() or self.gui_context.registry.now_ns() / 1e9
+            backend.set_x_range(latest - self.view_duration, latest)
+            view = backend.view_range()
+        t_min, t_max = view
+        # Before it is laid out on screen a plot doesn't know its width: assume 1000 px
+        num_bins = backend.main_width_px() or 1000
 
         # REPLAY looks at the past on purpose: a Clear (which hides the rows before it) is for
         # following the newest rows, and so is the room for rows arriving before the next redraw
@@ -1974,10 +1698,10 @@ class TelemetryPlotter(QWidget):
         if self.is_auto_scroll and not in_replay:
             t_max += (self.data_update_interval_ns / 1_000_000_000.0) * 1.2
 
-        # Only a still view whose newest rows arrive keeps its finished part: a scroll moves
-        # (and repaints) every curve on every redraw, and REPLAY redraws a view the playhead moved
-        # (pyqtgraph's LiveCurveItem; the GPU redraws whole frames anyway)
-        live_tail = canvas is None and self.is_auto_scroll and not in_replay and self.follow_mode == PLOT_FOLLOW_STEP
+        # Only a still view whose newest rows arrive keeps its older points (PlotRenderer.set_curve's
+        # `still`): a scroll moves every curve on every redraw, and REPLAY redraws a view the
+        # playhead moved
+        still_view = self.is_auto_scroll and not in_replay and self.follow_mode == PLOT_FOLLOW_STEP
 
         t_min_ns = int(round(t_min * 1e9))
         t_max_ns = int(round(t_max * 1e9))
@@ -1996,178 +1720,139 @@ class TelemetryPlotter(QWidget):
         for module, fold in self.fold_windows.items():
             self._fold_seen[module] = fold.version
 
-        self.graph_view.blockSignals(True)
-        try:
-            for module in self.modules:
-                history = self._live_history(module)
-                if history is None or history.size == 0:
-                    for s in series_list:
-                        if s.module == module and s.visible and plot_of(s) is not None:
-                            has_rows.setdefault(plot_of(s), False)
-                    continue
-                floor_ns = 0 if in_replay else self._clear_floor_ns.get(module, 0)
-                kind, window, loading_spans = self._pick_source(module, history, t_min_ns, t_max_ns, num_bins, floor_ns)
-                if kind == SOURCE_WINDOW or kind == SOURCE_FOLD:
-                    lock, version = window.lock, window.version
-                else:
-                    lock, version = history.lock, history.version
-
+        set_curve = backend.set_curve
+        for module in self.modules:
+            history = self._live_history(module)
+            if history is None or history.size == 0:
                 for s in series_list:
-                    if s.module != module or not s.visible:
-                        continue
-                    p_item = plot_of(s)
+                    if s.module == module and s.visible and plot_of(s) is not None:
+                        has_rows.setdefault(plot_of(s), False)
+                continue
+            floor_ns = 0 if in_replay else self._clear_floor_ns.get(module, 0)
+            kind, window, loading_spans = self._pick_source(module, history, t_min_ns, t_max_ns, num_bins, floor_ns)
+            if kind == SOURCE_WINDOW or kind == SOURCE_FOLD:
+                lock, version = window.lock, window.version
+            else:
+                lock, version = history.lock, history.version
 
-                    view_moved = s._last_t_min != t_min or s._last_t_max != t_max or s._last_bins != num_bins
-                    # Not following, new rows show only if the last drawn ones ended inside the
-                    # view; a window's new rows are the view's own
-                    data_visible = (
-                        self.is_auto_scroll
-                        or s._last_drawn_newest < t_max
-                        or kind == SOURCE_WINDOW
-                        or kind == SOURCE_FOLD
-                    )
-                    is_dirty = s._drawn_version != version or s._drawn_kind != kind
-                    # Older rows can land anywhere in the view, not only after the newest drawn
-                    # (a fold window draws from the pyramid where it isn't folded yet)
-                    backfilled = (kind == SOURCE_PYRAMID or kind == SOURCE_FOLD) and (
-                        s._drawn_history_version != history.history_version
-                    )
+            for s in series_list:
+                if s.module != module or not s.visible:
+                    continue
+                p_item = plot_of(s)
 
-                    # Redraw and cache the bounds only if the view moved or new data arrived
-                    if view_moved or s._drawn_kind != kind or (is_dirty and data_visible) or backfilled:
-                        s.buf_idx = 1 - s.buf_idx
-                        out_x = s.main_x[s.buf_idx]
-                        out_y = s.main_y[s.buf_idx]
-
-                        # The worker writes the history and the window under these locks: held
-                        # for the kernel only, never for setData. A fold window's curve takes
-                        # both (the worker never holds both, so they can't deadlock).
-                        with history.lock if kind == SOURCE_FOLD else contextlib.nullcontext(), lock:
-                            if kind == SOURCE_FOLD:
-                                newest_ns = history.newest_ns()
-                                covered_ns = 0
-                                drawn_history_version = history.history_version
-                                n, y_min, y_max = self._render_fold(
-                                    s, history, window, out_x, out_y, t_min_ns, t_max_ns, num_bins, floor_ns
-                                )
-                            elif kind == SOURCE_PYRAMID:
-                                newest_ns = history.newest_ns()
-                                covered_ns = history.covered_from_ns()
-                                drawn_history_version = history.history_version
-                                n, y_min, y_max = history.render(
-                                    s.index, out_x, out_y, t_min_ns, t_max_ns, num_bins, floor_ns, s.is_discrete
-                                )
-                            else:
-                                if kind == SOURCE_RING:
-                                    newest_ns = history.newest_ns()
-                                    covered_ns = history.ring_oldest_ns()
-                                    drawn_history_version = history.history_version
-                                    bundle = history.bundle(floor_ns) if floor_ns else history.bundle()
-                                else:
-                                    newest_ns = window.newest_ns()
-                                    covered_ns = 0
-                                    drawn_history_version = -1
-                                    bundle = window.bundle(floor_ns) if floor_ns else window.bundle()
-                                n, y_min, y_max = nb_slice_and_downsample(
-                                    bundle,
-                                    s.index,
-                                    out_x,
-                                    out_y,
-                                    t_min,
-                                    t_max,
-                                    num_bins,
-                                    PLOT_INTERPOLATION_MODE_DISCRETE
-                                    if s.is_discrete
-                                    else PLOT_INTERPOLATION_MODE_LINEAR,
-                                )
-                        # The render differs for a new view, source, discrete flag, backfill or
-                        # Clear: a finished part drawn for another key is drawn again
-                        tail_key = (
-                            (t_min, t_max, num_bins, kind, s.is_discrete, drawn_history_version, floor_ns)
-                            if live_tail
-                            else None
-                        )
-                        self._draw_curve(s, out_x[:n], out_y[:n], tail_key)
-
-                        s._last_t_min, s._last_t_max, s._last_bins = t_min, t_max, num_bins
-                        s._last_drawn_newest = newest_ns / 1e9
-                        s._drawn_version = version
-                        s._drawn_kind = kind
-                        s._drawn_history_version = drawn_history_version
-                        s._covered_ns = covered_ns
-                        s._drawn_from_pyramid = kind == SOURCE_PYRAMID
-
-                        if n > 0:
-                            s._last_y_min = y_min
-                            s._last_y_max = y_max
-                        else:
-                            s._last_y_min = None
-                            s._last_y_max = None
-
-                    has_rows[p_item] = True
-                    shading = no_data.get(p_item)
-                    if shading is None:
-                        shading = no_data[p_item] = [0, (), False, (), 0]
-                    if s._drawn_kind != SOURCE_WINDOW and s._covered_ns:
-                        shading[0] = max(shading[0], s._covered_ns)
-                        shading[1] += history.gaps
-                        shading[2] = shading[2] or (s._drawn_from_pyramid and history.loading)
-                    if loading_spans:
-                        shading[3] += loading_spans
-                    shading[4] = max(shading[4], floor_ns)
-
-                    # Cached bounds count for the frame even when the series wasn't redrawn now
-                    if getattr(s, "_last_y_min", None) is not None:
-                        if p_item not in frame_bounds:
-                            frame_bounds[p_item] = [s._last_y_min, s._last_y_max, True]
-                        else:
-                            b = frame_bounds[p_item]
-                            if s._last_y_min < b[0]:
-                                b[0] = s._last_y_min
-                            if s._last_y_max > b[1]:
-                                b[1] = s._last_y_max
-
-            for p_item, (y_min, y_max, _) in frame_bounds.items():
-                self._apply_hysteresis_to_plot(p_item, y_min, y_max)
-
-            for p_item in {plot_of(s) for s in series_list} - {None}:
-                covered, gaps, loading, fetching, floor = no_data.get(p_item, (0, (), False, (), 0))
-                self._shade_no_data(
-                    p_item, covered, gaps, loading, fetching, floor_ns=floor, empty=has_rows.get(p_item) is False
+                view_moved = s._last_t_min != t_min or s._last_t_max != t_max or s._last_bins != num_bins
+                # Not following, new rows show only if the last drawn ones ended inside the
+                # view; a window's new rows are the view's own
+                data_visible = (
+                    self.is_auto_scroll or s._last_drawn_newest < t_max or kind == SOURCE_WINDOW or kind == SOURCE_FOLD
+                )
+                is_dirty = s._drawn_version != version or s._drawn_kind != kind
+                # Older rows can land anywhere in the view, not only after the newest drawn
+                # (a fold window draws from the pyramid where it isn't folded yet)
+                backfilled = (kind == SOURCE_PYRAMID or kind == SOURCE_FOLD) and (
+                    s._drawn_history_version != history.history_version
                 )
 
-        finally:
-            self.graph_view.blockSignals(False)
+                # Redraw and cache the bounds only if the view moved or new data arrived
+                if view_moved or s._drawn_kind != kind or (is_dirty and data_visible) or backfilled:
+                    s.buf_idx = 1 - s.buf_idx
+                    out_x = s.main_x[s.buf_idx]
+                    out_y = s.main_y[s.buf_idx]
 
-    def _draw_curve(self, s: SeriesContainer, x: np.ndarray, y: np.ndarray, tail_key: Optional[tuple]):
-        """Sets series `s`'s main curve to x, y. With `tail_key` (a LIVE step follow, see
-        LIVE_TAIL_SHARE) its points before a cut are its finished part, kept while the render
-        starts with the same points, and only the tail after them is repainted. Without, or
-        with too few points to cut, the whole curve is.
+                    # The worker writes the history and the window under these locks: held
+                    # for the kernel only, never for setData. A fold window's curve takes
+                    # both (the worker never holds both, so they can't deadlock).
+                    with history.lock if kind == SOURCE_FOLD else contextlib.nullcontext(), lock:
+                        if kind == SOURCE_FOLD:
+                            newest_ns = history.newest_ns()
+                            covered_ns = 0
+                            drawn_history_version = history.history_version
+                            n, y_min, y_max = self._render_fold(
+                                s, history, window, out_x, out_y, t_min_ns, t_max_ns, num_bins, floor_ns
+                            )
+                        elif kind == SOURCE_PYRAMID:
+                            newest_ns = history.newest_ns()
+                            covered_ns = history.covered_from_ns()
+                            drawn_history_version = history.history_version
+                            n, y_min, y_max = history.render(
+                                s.index, out_x, out_y, t_min_ns, t_max_ns, num_bins, floor_ns, s.is_discrete
+                            )
+                        else:
+                            if kind == SOURCE_RING:
+                                newest_ns = history.newest_ns()
+                                covered_ns = history.ring_oldest_ns()
+                                drawn_history_version = history.history_version
+                                bundle = history.bundle(floor_ns) if floor_ns else history.bundle()
+                            else:
+                                newest_ns = window.newest_ns()
+                                covered_ns = 0
+                                drawn_history_version = -1
+                                bundle = window.bundle(floor_ns) if floor_ns else window.bundle()
+                            n, y_min, y_max = nb_slice_and_downsample(
+                                bundle,
+                                s.index,
+                                out_x,
+                                out_y,
+                                t_min,
+                                t_max,
+                                num_bins,
+                                PLOT_INTERPOLATION_MODE_DISCRETE if s.is_discrete else PLOT_INTERPOLATION_MODE_LINEAR,
+                            )
+                    # The render differs for a new view, source, discrete flag, backfill or
+                    # Clear: older points drawn for another key are drawn again
+                    still = (
+                        (t_min, t_max, num_bins, kind, s.is_discrete, drawn_history_version, floor_ns)
+                        if still_view
+                        else None
+                    )
+                    set_curve(s, out_x[:n], out_y[:n], still)
 
-        The cut lies on a time grid 1-2 steps behind the newest point. The renders' bins lie on
-        fixed time grids (the pyramid's power-of-two bins, the ring's stable bin edges), so a bin
-        with newer rows after it keeps its points, and the left edge's neighbour holds while the
-        view does; only the open last bin, the right edge's neighbour and a discrete series' end
-        cap move. What can still change an earlier point (rows arriving out of time order, the
-        raw ring dropping rows under the left edge, a pyramid level's ring moving past it) shows
-        as a render that starts differently, which the curve compares (~20 us a series). In GPU
-        mode the canvas draws x, y on its next frame."""
-        if self._canvas is not None:
-            s.gpu_x, s.gpu_y = x, y
-            self._canvas.mark_dirty()
-            return
-        n = len(x)
-        if tail_key is not None and n >= 4:
-            t_min, t_max, num_bins = tail_key[0], tail_key[1], tail_key[2]
-            grid = (t_max - t_min) * max(LIVE_TAIL_SHARE, LIVE_TAIL_MIN_BINS / max(num_bins, 1))
-            cut_s = (math.floor(float(x[-1]) / grid) - 1) * grid
-            # The finished part ends at the first point at or past the cut
-            end = int(np.searchsorted(x, cut_s))
-            if 1 <= end <= n - 3:
-                s.curve.set_live_data(x, y, end + 1, (tail_key, cut_s), t_max)
-                return
-        s.curve.setData(x, y)
+                    s._last_t_min, s._last_t_max, s._last_bins = t_min, t_max, num_bins
+                    s._last_drawn_newest = newest_ns / 1e9
+                    s._drawn_version = version
+                    s._drawn_kind = kind
+                    s._drawn_history_version = drawn_history_version
+                    s._covered_ns = covered_ns
+                    s._drawn_from_pyramid = kind == SOURCE_PYRAMID
+
+                    if n > 0:
+                        s._last_y_min = y_min
+                        s._last_y_max = y_max
+                    else:
+                        s._last_y_min = None
+                        s._last_y_max = None
+
+                has_rows[p_item] = True
+                shading = no_data.get(p_item)
+                if shading is None:
+                    shading = no_data[p_item] = [0, (), False, (), 0]
+                if s._drawn_kind != SOURCE_WINDOW and s._covered_ns:
+                    shading[0] = max(shading[0], s._covered_ns)
+                    shading[1] += history.gaps
+                    shading[2] = shading[2] or (s._drawn_from_pyramid and history.loading)
+                if loading_spans:
+                    shading[3] += loading_spans
+                shading[4] = max(shading[4], floor_ns)
+
+                # Cached bounds count for the frame even when the series wasn't redrawn now
+                if getattr(s, "_last_y_min", None) is not None:
+                    if p_item not in frame_bounds:
+                        frame_bounds[p_item] = [s._last_y_min, s._last_y_max, True]
+                    else:
+                        b = frame_bounds[p_item]
+                        if s._last_y_min < b[0]:
+                            b[0] = s._last_y_min
+                        if s._last_y_max > b[1]:
+                            b[1] = s._last_y_max
+
+        for p_item, (y_min, y_max, _) in frame_bounds.items():
+            self._apply_hysteresis_to_plot(p_item, y_min, y_max)
+
+        for p_item in {plot_of(s) for s in series_list} - {None}:
+            covered, gaps, loading, fetching, floor = no_data.get(p_item, (0, (), False, (), 0))
+            self._shade_no_data(
+                p_item, covered, gaps, loading, fetching, floor_ns=floor, empty=has_rows.get(p_item) is False
+            )
 
     def _shade_no_data(
         self,
@@ -2189,58 +1874,23 @@ class TelemetryPlotter(QWidget):
         session), so the whole view is shaded."""
         regions = []
         if empty or covered_ns > 0 or floor_ns > 0:
-            if self._canvas is not None:
-                # Unbounded: the canvas clips each span to its plot
-                view_lo, view_hi, pad = -math.inf, math.inf, math.inf
-            else:
-                (view_lo, view_hi), _ = plot_item.getViewBox().viewRange()
-                # Not unbounded: the item paints its whole rect, however far off screen it reaches
-                pad = max(view_hi - view_lo, 1.0)
             if empty:
                 # Never loading: a module that never sent keeps its history `loading` for good
-                regions.append((view_lo - pad, view_hi + pad, False))
+                regions.append((-math.inf, math.inf, False))
             else:
                 # The rows a Clear hides read as "sent nothing" when left blank; no backfill
                 # brings them back, so they are not loading either
                 before_loading = loading and covered_ns > floor_ns
                 covered_ns = max(covered_ns, floor_ns)
                 covered_s = covered_ns / 1e9
-                regions.append((min(view_lo, covered_s) - pad, covered_s, before_loading))
+                regions.append((-math.inf, covered_s, before_loading))
                 for gap_lo, gap_hi in gaps:
                     if gap_hi > covered_ns:
                         regions.append((max(gap_lo, covered_ns) / 1e9, gap_hi / 1e9, loading))
         for span_lo, span_hi in fetching:
             regions.append((span_lo / 1e9, span_hi / 1e9, True))
 
-        if self._canvas is not None:
-            self._canvas.set_shading(plot_item, tuple(regions))
-            return
-        items = self._no_data_items.setdefault(plot_item, [])
-        if not regions and not items:
-            return
-        pg = self._pg
-        while len(items) < len(regions):
-            item = pg.LinearRegionItem(
-                values=regions[len(items)][:2], brush=NO_DATA_BRUSH, pen=pg.mkPen(None), movable=False
-            )
-            item.setZValue(NO_DATA_Z)
-            item.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
-            item.setToolTip(NO_DATA_TOOLTIP)
-            item._loading = False
-            plot_item.addItem(item, ignoreBounds=True)
-            items.append(item)
-        for item, (lo, hi, region_loading) in zip(items, regions):
-            if tuple(item.getRegion()) != (lo, hi):
-                item.setRegion((lo, hi))
-            if item._loading != region_loading:
-                item._loading = region_loading
-                item.setBrush(pg.mkBrush(LOADING_BRUSH if region_loading else NO_DATA_BRUSH))
-                item.setToolTip(LOADING_TOOLTIP if region_loading else NO_DATA_TOOLTIP)
-            if not item.isVisible():
-                item.show()
-        for item in items[len(regions) :]:
-            if item.isVisible():
-                item.hide()
+        self.backend.set_shading(plot_item, tuple(regions))
 
     def _update_overview(self):
         # Fixed resolution for the small strip
@@ -2248,18 +1898,13 @@ class TelemetryPlotter(QWidget):
         if not series_list:
             return
 
-        # Ensure we have a plot to scale
-        canvas = self._canvas
-        if canvas is None:
-            ov_plot = self.overview_plot
-            if not ov_plot:
-                return
-            ov_bins = self._get_target_resolution(ov_plot)
-        else:
-            if not self.show_overview:
-                return
-            ov_plot = canvas.overview
-            ov_bins = ov_plot.width_px or 1000
+        backend = self.backend
+        ov_plot = backend.overview_plot()
+        if ov_plot is None:
+            return
+        ov_bins = self._get_target_resolution(ov_plot)
+        # A series the renderer hasn't laid out (a setup just applied) has no overview curve yet
+        plot_of = backend.plot_for
 
         # Aggregator for the overview's Y-axis
         ov_min = float("inf")
@@ -2282,14 +1927,12 @@ class TelemetryPlotter(QWidget):
         for module in self.modules:
             history = self._live_history(module)
             if history is None or history.size == 0:
-                shown = shown or any(
-                    s.module == module and (canvas is not None or s.overview_curve) and s.visible for s in series_list
-                )
+                shown = shown or any(s.module == module and plot_of(s) is not None and s.visible for s in series_list)
                 continue
             floor_ns = 0 if in_replay else self._clear_floor_ns.get(module, 0)
 
             for s in series_list:
-                if s.module != module or (canvas is None and not s.overview_curve) or not s.visible:
+                if s.module != module or plot_of(s) is None or not s.visible:
                     continue
                 shown = has_rows = True
                 floor_max = max(floor_max, floor_ns)
@@ -2328,11 +1971,7 @@ class TelemetryPlotter(QWidget):
                     loading = loading or history.loading
 
                 if n_ov > 0:
-                    if canvas is None:
-                        s.overview_curve.setData(out_x[:n_ov], out_y[:n_ov])
-                    else:
-                        s.gpu_ov_x, s.gpu_ov_y = out_x[:n_ov], out_y[:n_ov]
-                        canvas.mark_dirty()
+                    backend.set_overview_curve(s, out_x[:n_ov], out_y[:n_ov])
 
                     # Aggregate bounds
                     if y_min < ov_min:
@@ -2347,33 +1986,16 @@ class TelemetryPlotter(QWidget):
             self._apply_hysteresis_to_plot(ov_plot, ov_min, ov_max, track_view=True)
             self._overview_data_x = (x_first, x_last)
         self._shade_no_data(ov_plot, covered_max, gaps, loading, floor_ns=floor_max, empty=shown and not has_rows)
-
-        if self.region and self.series_list and self.series_list[0].plot_item:
-            v_range = self.series_list[0].plot_item.viewRange()
-            rlow, rhigh = v_range[0]
-
-            self.region.blockSignals(True)
-            self.region.setRegion([rlow, rhigh])
-            self.region.blockSignals(False)
+        backend.overview_drawn()
 
     def _apply_hysteresis_to_plot(self, plot_item, y_min, y_max, track_view: bool = False):
         """Fits the y range to [y_min, y_max] with 5 % padding: at once when the data leaves the
-        range, lazily when it shrinks. With `track_view` the range the plot really shows is what
-        the data is compared with, not the one last set here (the overview: anything else that
-        moved its range was never undone; a GPU overview takes no mouse input, so there the two
-        are the same)."""
-        canvas = self._canvas
-        if canvas is not None:
-            state = plot_item.y_state
-            if update_hysteresis_range(state, y_min, y_max):
-                canvas.set_y_view(plot_item, state["min"], state["max"])
+        range, lazily when it shrinks (update_hysteresis_range). With `track_view` the range the
+        plot really shows is what the data is compared with, not the one last set here (the
+        overview: anything else that moved its range was never undone)."""
+        backend = self.backend
+        if not backend.y_range_ready(plot_item):
             return
-        # A plot not laid out yet (height 0) makes pyqtgraph's tick maths divide by zero; the next
-        # update catches it.
-        vb = plot_item.getViewBox()
-        if vb.height() <= 1.0:
-            return
-
         if math.isnan(y_min) or math.isnan(y_max) or math.isinf(y_min) or math.isinf(y_max):
             return
 
@@ -2382,29 +2004,11 @@ class TelemetryPlotter(QWidget):
             state = {"min": 0.0, "max": 0.0, "init": False}
             self.plot_range_states[plot_item] = state
         if track_view and state["init"]:
-            state["min"], state["max"] = vb.viewRange()[1]
-
-        data_span = y_max - y_min
-        padding = data_span * 0.05 if data_span > 0 else 1.0
-        ideal_min = y_min - padding
-        ideal_max = y_max + padding
-
-        should_update = False
-        if not state["init"]:
-            should_update = True
-        elif y_min < state["min"] or y_max > state["max"]:
-            should_update = True
-        else:
-            # Shrinks once the data spans less than 75 % of the range
-            current_view_span = state["max"] - state["min"]
-            if data_span < (current_view_span * 0.75):
-                should_update = True
-
-        if should_update:
-            state["init"] = True
-            state["min"] = ideal_min
-            state["max"] = ideal_max
-            plot_item.setYRange(ideal_min, ideal_max, padding=0, update=True)
+            shown = backend.y_view(plot_item)
+            if shown is not None:
+                state["min"], state["max"] = shown
+        if update_hysteresis_range(state, y_min, y_max):
+            backend.set_y_range(plot_item, state["min"], state["max"])
 
     def _scroll_to_now(self):
         """Moves the window to the current system time, regardless of data arrival."""
@@ -2444,16 +2048,10 @@ class TelemetryPlotter(QWidget):
         for series in self.series_list:
             series._drawn_version = -1
             series._drawn_kind = -1
-            if series.curve:
-                series.curve.setData([], [])
-            if series.overview_curve:
-                series.overview_curve.setData([], [])
-            series.gpu_x = series.gpu_y = series.gpu_ov_x = series.gpu_ov_y = None
+        self.backend.clear_curves(self.series_list)
         self._ov_drawn_versions.clear()
 
         self.plot_range_states.clear()
-        if self._canvas is not None:
-            self._canvas.reset_y_states()
 
         self._update_plots()
         self._update_overview()
@@ -2473,13 +2071,15 @@ class TelemetryPlotter(QWidget):
 
     def _schedule_tick(self):
         """Arms the plot's own tick for just after the next multiple of its redraw interval, as
-        the gate in apply_updates counts them. The GPU canvas' background cap sets a longer one."""
+        the gate in apply_updates counts them. A renderer's own cap (the GPU canvas' in the
+        background) sets a longer one."""
         registry = self.gui_context.registry
         if registry is None or not self.isVisible():
             return
         interval_ns = self._update_interval_ns
-        if self._canvas is not None:
-            interval_ns = max(interval_ns, 1_000_000_000 // self._canvas.effective_rate_hz())
+        cap_hz = self.backend.rate_cap_hz()
+        if cap_hz:
+            interval_ns = max(interval_ns, 1_000_000_000 // cap_hz)
         if not self._is_shown():
             interval_ns = max(interval_ns, OFFSCREEN_TICK_NS)
         wait_ns = interval_ns - registry.now_ns() % interval_ns + TICK_LAG_NS
@@ -2493,11 +2093,10 @@ class TelemetryPlotter(QWidget):
 
     def closeEvent(self, event):
         """Cleanup registration when the widget is closed."""
-        self._gpu_pending = False
+        self._renderer_pending = False
         plot_ticker().cancel(self)
-        for canvas in (self._canvas, self._spare_canvas):
-            if canvas is not None:
-                canvas.shutdown()
+        for renderer in self._renderers.values():
+            renderer.shutdown()
         if self.node is not None:
             if self._view_save_timer.isActive():
                 self._view_save_timer.stop()
@@ -2524,30 +2123,9 @@ class TelemetryPlotter(QWidget):
         button_widget = self.toolbar.widgetForAction(self.channel_btn)
         menu.exec(button_widget.mapToGlobal(button_widget.rect().bottomLeft()))
 
-    def _setup_legend_callbacks(self, legend):
-        """Connects legend clicks to our toggle_series logic."""
-        for sample, label in legend.items:
-            # The 'label' is a LabelItem; its 'item' is the underlying GraphicsWidget
-            # We override the click event to trigger our custom logic
-            for series in self.series_list:
-                if series.name == label.text:
-                    # Capture the series in a closure
-                    label.mouseClickEvent = lambda ev, s=series: self.toggle_series(s, not s.visible)
-                    sample.mouseClickEvent = lambda ev, s=series: self.toggle_series(s, not s.visible)
-
     def toggle_series(self, series: SeriesContainer, visible: bool):
         series.visible = visible
-
-        if series.curve:
-            series.curve.setVisible(visible)
-
-        if series.overview_curve:
-            series.overview_curve.setVisible(visible)
-
-        if self.is_split and series.plot_item:
-            series.plot_item.setVisible(visible)
-        if self._canvas is not None:
-            self._canvas.mark_dirty()  # shown or hidden on its next frame
+        self.backend.set_series_visible(series, visible)
 
         self._schedule_view_save()
         # Force a refresh of both to account for the new/hidden data
@@ -2559,10 +2137,7 @@ class TelemetryPlotter(QWidget):
             s = self.series_list[index]
             s.name = new_name
             self._schedule_view_save()
-            # If the UI exists, update the legend/label immediately
-            if s.curve:
-                s.curve.opts["name"] = new_name
-                # Note: pyqtgraph legends might need a refresh call here
+            self.backend.set_titles(self._series_titles())
 
     def set_autoscroll(self, enabled: bool):
         if self.is_auto_scroll == enabled:
@@ -2682,54 +2257,15 @@ class TelemetryPlotter(QWidget):
             (not self.is_auto_scroll) or self._update_interval_ns >= 250_000_000 or self.follow_mode == PLOT_FOLLOW_STEP
         )
 
-        if self.series_list:
-            # In split mode, we only ever want labels on the bottom-most plot anyway
-            if self.is_split:
-                for i, s in enumerate(self.series_list):
-                    if s.plot_item:
-                        is_bottom = i == len(self.series_list) - 1
-                        self._show_time_axis(s.plot_item, show_labels, show_labels and is_bottom)
-            elif self.series_list[0].plot_item:
-                # Single plot mode. No plot item yet: restored series before their first data.
-                self._show_time_axis(self.series_list[0].plot_item, show_labels, show_labels)
-
-        # Usually keep labels on here for context, or hide if you're hardcore
-        if self.overview_plot:
-            self.overview_plot.getAxis("bottom").setStyle(showValues=True)
-
-    @staticmethod
-    def _show_time_axis(plot_item, ticks: bool, labels: bool):
-        axis = plot_item.getAxis("bottom")
-        axis.setStyle(showValues=labels)
-        axis.hide_ticks(not ticks)
+        self.backend.set_time_labels(show_labels)
 
     def _apply_view_range(self, start_time: float, end_time: float, force=False):
-        """Safely updates both the region and the main plots without triggering feedback loops."""
+        """Shows [start_time, end_time] on the main plots without counting as the user's pan;
+        `force` moves the overview's region along at once (a scroll leaves that to the overview's
+        next draw)."""
         if end_time - start_time < 0.1:
             start_time = end_time - 0.1
-
-        if self._canvas is not None:
-            self._canvas.set_x_range(start_time, end_time)
-            return
-
-        self._is_system_updating = True
-        try:
-            # 1. Update the overview slider ONLY if it exists
-            if self.region:
-                now_ns = self.gui_context.registry.now_ns()
-                # 33ms is the "sweet spot" for visual smoothness vs CPU usage
-                if force:  # or (now_ns - self._last_region_update_ns) > 950_000_000:
-                    self.region.blockSignals(True)
-                    self.region.setRegion([start_time, end_time])
-                    self.region.blockSignals(False)
-                    self._last_region_update_ns = now_ns
-
-            # 2. ALWAYS update the main plots (the bottom views)
-            # This ensures auto-scroll works even if the overview is hidden
-            if self.series_list and self.series_list[0].plot_item:
-                self.series_list[0].plot_item.setXRange(start_time, end_time, padding=0)
-        finally:
-            self._is_system_updating = False
+        self.backend.set_x_range(start_time, end_time, region=force)
 
     def _get_latest_timestamp(self) -> float:
         """Finds the most recent timestamp across the modules' shared rings (seconds)."""
@@ -2788,14 +2324,9 @@ class TelemetryPlotter(QWidget):
             event.acceptProposedAction()
             self._schedule_view_save()
 
-    def _get_target_resolution(self, plot_item) -> int:
-        """Returns the number of bins required based on pixel width."""
-        try:
-            # Get width in pixels. Fallback to 1920 if not yet rendered.
-            width = plot_item.getViewBox().width()
-            return int(width) if width > 0 else 1000
-        except AttributeError:
-            return 1000
+    def _get_target_resolution(self, plot) -> int:
+        """The bins to draw `plot` with: one per pixel of its width, 1000 before it is laid out."""
+        return self.backend.plot_width_px(plot) or 1000
 
     def set_overview_visible(self, visible: bool):
         """Toggles the visibility of the history overview plot."""
@@ -2805,92 +2336,9 @@ class TelemetryPlotter(QWidget):
         self.set_split_mode(self.is_split)
 
     def _current_view_range_s(self):
-        """The primary plot's visible x-range in seconds, or None if there's no plot yet."""
-        if self._canvas is not None:
-            return self._canvas.view_range()
-        if self.series_list and self.series_list[0].plot_item is not None:
-            (x_min, x_max), _ = self.series_list[0].plot_item.getViewBox().viewRange()
-            if x_max > x_min:
-                return x_min, x_max
-        return None
-
-    def _on_region_changed(self):
-        if self._is_system_updating or not self.region:
-            return
-
-        clock = self._clock()
-        if clock is not None and clock.mode is PlaybackMode.REPLAY:
-            self.follow_playback = False
-            self._sync_autoscroll_button()
-        else:
-            self.set_autoscroll(False)
-
-        minX, maxX = self.region.getRegion()
-
-        # FIX: Same here, only apply to the primary linked plot
-        if self.series_list and self.series_list[0].plot_item:
-            self.series_list[0].plot_item.setXRange(minX, maxX, padding=0)
-
-        self._update_plots()  # Fills the new view range, asking for a window if it needs one
-        self._apply_view_transforms()
-
-    def _on_canvas_range_changed(self):
-        """The user panned or zoomed a GPU plot, whose canvas holds the new range already: as
-        _on_main_plot_range_changed, it stops following and draws that range."""
-        if self._in_replay():
-            self.follow_playback = False
-            self._sync_autoscroll_button()
-        elif self.is_auto_scroll:
-            self.set_autoscroll(False)
-        self._update_plots()
-        self._apply_view_transforms()
-
-    def _on_canvas_region_changed(self, lo: float, hi: float):
-        """The GPU overview's region was dragged to [lo, hi]: as _on_region_changed."""
-        if self._in_replay():
-            self.follow_playback = False
-            self._sync_autoscroll_button()
-        else:
-            self.set_autoscroll(False)
-        self._canvas.set_x_range(lo, hi)
-        self._update_plots()
-        self._apply_view_transforms()
-
-    def _on_main_plot_range_changed(self):
-
-        import math
-
-        if self._is_system_updating:
-            return
-        try:
-            v_range = self.series_list[0].plot_item.viewRange()
-            rlow, rhigh = v_range[0]
-            if math.isnan(rlow) or math.isnan(rhigh):
-                return
-
-            # Stop following because the user is manually interacting
-            clock = self._clock()
-            in_replay = clock is not None and clock.mode is PlaybackMode.REPLAY
-            if in_replay:
-                self.follow_playback = False
-                self._sync_autoscroll_button()
-            elif self.is_auto_scroll:
-                self.set_autoscroll(False)
-
-            # Sync the Overview Slider (ONLY if it exists)
-            if self.region:
-                self._is_system_updating = True
-                try:
-                    self.region.setRegion([rlow, rhigh])
-                finally:
-                    self._is_system_updating = False
-
-            # Fills the new range; a view finer than the store's history asks for a window
-            self._update_plots()
-            self._apply_view_transforms()
-
-        except Exception as e:
-            print(f"Range change error: {e}")
+        """The main plots' visible x-range in seconds, or None if there's no plot yet."""
+        view = self.backend.view_range()
+        return view if view is not None and view[1] > view[0] else None
 
     def _show_discrete_menu(self):
         """Generates a popup menu to toggle discrete (staircase) mode per series.

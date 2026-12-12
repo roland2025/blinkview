@@ -12,6 +12,7 @@ import shiboken6
 from qtpy.QtCore import QTimer
 
 from blinkview.core.numpy_batch_manager import PooledLogBatch
+from blinkview.ui.widgets import plot_renderer, pyqtgraph_renderer
 from blinkview.ui.widgets import plotter as plotter_module
 from blinkview.ui.widgets.plotter import SeriesContainer, TelemetryPlotter
 from tests.fakes.real_registry import make_real_gui_context, make_real_registry
@@ -153,7 +154,7 @@ class TestSplitMode:
 
         assert plotter.is_split is True
         for s in plotter.series_list:
-            assert s.plot_item is not None
+            assert s.drawn.plot_item is not None
 
     def test_switching_back_to_shared_reuses_a_single_plot(self, plotter):
         plotter.apply_updates(force=True)
@@ -161,7 +162,7 @@ class TestSplitMode:
         plotter.set_split_mode(False)
 
         assert plotter.is_split is False
-        plot_items = {s.plot_item for s in plotter.series_list}
+        plot_items = {s.drawn.plot_item for s in plotter.series_list}
         assert len(plot_items) == 1
 
     def test_has_name_collisions_true_when_names_repeat(self, plotter):
@@ -193,9 +194,9 @@ class TestOnePaintPerTick:
         return plotter
 
     def _view_boxes(self, plotter):
-        items = {s.plot_item for s in plotter.series_list if s.plot_item is not None}
-        if plotter.overview_plot is not None:
-            items.add(plotter.overview_plot)
+        items = {s.drawn.plot_item for s in plotter.series_list if s.drawn is not None}
+        if plotter.backend.overview_plot() is not None:
+            items.add(plotter.backend.overview_plot())
         assert items
         return [item.getViewBox() for item in items]
 
@@ -206,7 +207,7 @@ class TestOnePaintPerTick:
         # Not _autoRangeNeedsUpdate: updateMatrix() itself re-queues an auto-range, which the paint
         # then finds unchanged; only a pending transform makes the paint schedule another one.
         assert not any(vb._matrixNeedsUpdate for vb in self._view_boxes(shown))
-        assert shown.graph_view.updatesEnabled()
+        assert shown.backend.graph_view.updatesEnabled()
 
     def test_a_scrolling_tick_paints_the_view_once(self, qtbot, shown):
         from qtpy.QtCore import QEvent, QObject
@@ -220,7 +221,7 @@ class TestOnePaintPerTick:
                 return False
 
         counter = Counter()
-        shown.graph_view.viewport().installEventFilter(counter)
+        shown.backend.graph_view.viewport().installEventFilter(counter)
         qtbot.wait(20)
         shown.apply_updates(force=True)
         qtbot.wait(100)
@@ -313,15 +314,15 @@ class TestOverviewXRange:
         plotter.show()
         qtbot.waitExposed(plotter)
         plotter.apply_updates(force=True)
-        assert plotter.overview_plot is not None
+        assert plotter.backend.overview_plot() is not None
 
         def fit(data, region):
             plotter._overview_data_x = data
-            plotter.region.blockSignals(True)
-            plotter.region.setRegion(region)
-            plotter.region.blockSignals(False)
+            plotter.backend.region.blockSignals(True)
+            plotter.backend.region.setRegion(region)
+            plotter.backend.region.blockSignals(False)
             plotter._fit_overview_x()
-            return tuple(plotter.overview_plot.getViewBox().viewRange()[0])
+            return tuple(plotter.backend.overview_plot().getViewBox().viewRange()[0])
 
         return fit
 
@@ -439,7 +440,7 @@ class TestFollowStep:
     def test_a_step_view_moves_a_step_past_the_anchor(self, shown):
         shown.set_follow_mode("step")
         shown.view_duration = 10.0
-        shown.series_list[0].plot_item.setXRange(100.0, 110.0, padding=0)
+        shown.series_list[0].drawn.plot_item.setXRange(100.0, 110.0, padding=0)
         shown._update_interval_ns = 1_000_000_000
 
         assert shown._follow_view_range(105.0, centered=False) is None
@@ -447,10 +448,10 @@ class TestFollowStep:
 
     def _pan_left(self, plotter, by_s):
         """What a drag does: the view moves, then the manual-range handler stops following."""
-        item = plotter.series_list[0].plot_item
+        item = plotter.series_list[0].drawn.plot_item
         lo, hi = item.viewRange()[0]
         item.setXRange(lo - by_s, hi - by_s, padding=0)
-        plotter._on_main_plot_range_changed()
+        plotter.backend._on_main_plot_range_changed()
         assert not plotter.is_auto_scroll
         return lo - by_s, hi - by_s
 
@@ -462,7 +463,7 @@ class TestFollowStep:
         anchor_s = (plotter.gui_context.registry.now_ns() - plotter.data_update_interval_ns) / 1e9
         step_s = plotter_module.follow_step_s(plotter.view_duration, plotter._update_interval_ns / 1e9)
         assert view[1] - anchor_s == pytest.approx(step_s, abs=0.2)
-        assert plotter.region.getRegion() == pytest.approx(view, abs=1e-6)
+        assert plotter.backend.region.getRegion() == pytest.approx(view, abs=1e-6)
 
     def test_resuming_after_a_small_pan_places_the_view_afresh(self, shown):
         """A view panned a little left still holds the newest data, so the step follow kept it
@@ -485,7 +486,7 @@ class TestFollowStep:
 
     def test_a_step_moves_the_overview_region_with_the_view(self, shown):
         shown.view_duration = 10.0
-        item = shown.series_list[0].plot_item
+        item = shown.series_list[0].drawn.plot_item
         lo, _ = item.viewRange()[0]
         item.setXRange(lo - 60.0, lo - 50.0, padding=0)  # a step view far behind the data, still following
 
@@ -494,13 +495,13 @@ class TestFollowStep:
 
         view = shown._current_view_range_s()
         assert view[1] > shown.gui_context.registry.now_ns() / 1e9 - 1.0
-        assert shown.region.getRegion() == pytest.approx(view, abs=1e-6)
+        assert shown.backend.region.getRegion() == pytest.approx(view, abs=1e-6)
 
     def test_going_back_past_the_left_edge_steps_back(self, shown):
         shown.set_follow_mode("step")
         shown.view_duration = 10.0
         shown._update_interval_ns = 1_000_000_000 // 60
-        shown.series_list[0].plot_item.setXRange(100.0, 110.0, padding=0)
+        shown.series_list[0].drawn.plot_item.setXRange(100.0, 110.0, padding=0)
 
         assert shown._follow_view_range(99.0, centered=False) == pytest.approx((97.0, 107.0))
 
@@ -508,7 +509,7 @@ class TestFollowStep:
         shown.set_follow_mode("step")
         shown.view_duration = 20.0
         shown._update_interval_ns = 1_000_000_000 // 60
-        shown.series_list[0].plot_item.setXRange(100.0, 110.0, padding=0)
+        shown.series_list[0].drawn.plot_item.setXRange(100.0, 110.0, padding=0)
 
         assert shown._follow_view_range(105.0, centered=False) == pytest.approx((90.0, 110.0))
 
@@ -535,7 +536,7 @@ class TestFollowStep:
         plotter.set_follow_mode("step")
         plotter._on_freq_changed("60 Hz")
         plotter.apply_updates(force=True)
-        assert plotter.series_list[0].plot_item.getAxis("bottom").style["showValues"]
+        assert plotter.series_list[0].drawn.plot_item.getAxis("bottom").style["showValues"]
 
 
 class TestToggleSeries:
@@ -546,8 +547,8 @@ class TestToggleSeries:
         plotter.toggle_series(series, False)
 
         assert series.visible is False
-        assert series.curve.isVisible() is False
-        assert series.overview_curve.isVisible() is False
+        assert series.drawn.curve.isVisible() is False
+        assert series.drawn.overview_curve.isVisible() is False
 
     def test_toggle_series_shows_again(self, plotter):
         plotter.apply_updates(force=True)
@@ -557,7 +558,7 @@ class TestToggleSeries:
         plotter.toggle_series(series, True)
 
         assert series.visible is True
-        assert series.curve.isVisible() is True
+        assert series.drawn.curve.isVisible() is True
 
 
 class TestToggleDiscrete:
@@ -611,7 +612,7 @@ class TestFollowOff:
         plotter.apply_updates(force=True)
         plotter.set_autoscroll(False)
         newest_s = plotter._get_latest_timestamp()
-        plotter.series_list[0].plot_item.setXRange(newest_s - 5.0, newest_s + 5.0, padding=0)
+        plotter.series_list[0].drawn.plot_item.setXRange(newest_s - 5.0, newest_s + 5.0, padding=0)
         plotter.apply_updates(force=True)
         return plotter, int(newest_s * 1_000_000_000)
 
@@ -635,7 +636,7 @@ class TestFollowOff:
 
     @staticmethod
     def _drawn_newest_y(plotter):
-        _, y = plotter.series_list[0].curve.getData()
+        _, y = plotter.series_list[0].drawn.curve.getData()
         return float(y[-1])
 
     def test_rows_in_view_are_drawn_on_the_tick_they_arrive(self, still, registry):
@@ -671,7 +672,7 @@ class TestAxisVisibility:
 
         plotter._update_axis_visibility()
 
-        bottom = plotter.series_list[-1].plot_item.getAxis("bottom")
+        bottom = plotter.series_list[-1].drawn.plot_item.getAxis("bottom")
         assert bottom.style["showValues"] is True
 
 
@@ -688,7 +689,7 @@ class TestYGrid:
 
     @staticmethod
     def _plots(plotter):
-        return list(dict.fromkeys(s.plot_item for s in plotter.series_list))
+        return list(dict.fromkeys(s.drawn.plot_item for s in plotter.series_list))
 
     @staticmethod
     def _grid_ys(axis):
@@ -788,7 +789,7 @@ class TestYGrid:
             if plot.legend is not None:
                 plot.legend.setVisible(False)
         qapp.processEvents()
-        got = shown.graph_view.grab().toImage()
+        got = shown.backend.graph_view.grab().toImage()
 
         monkeypatch.setattr(GridAxisItem, "_grid_shown", lambda self: False)
         for plot in plots:
@@ -798,7 +799,7 @@ class TestYGrid:
             axis.picture = None
             axis.update()
         qapp.processEvents()
-        want = shown.graph_view.grab().toImage()
+        want = shown.backend.graph_view.grab().toImage()
         for plot in plots:
             axis = plot.getAxis("left")
             assert axis._grid_lines.boundingRect().isEmpty()
@@ -893,7 +894,7 @@ class TestHiddenTimeAxis:
 
     @staticmethod
     def _bottoms(plotter):
-        return list(dict.fromkeys(s.plot_item.getAxis("bottom") for s in plotter.series_list))
+        return list(dict.fromkeys(s.drawn.plot_item.getAxis("bottom") for s in plotter.series_list))
 
     @staticmethod
     def _count_tick_values(monkeypatch):
@@ -979,7 +980,7 @@ class TestHiddenTimeAxis:
         assert ticks and texts
 
     def test_an_x_grid_keeps_the_ticks(self, monkeypatch, qapp, scroll):
-        plot = scroll.series_list[0].plot_item
+        plot = scroll.series_list[0].drawn.plot_item
         plot.showGrid(x=True, y=True)
         axis = plot.getAxis("bottom")
         assert axis._ticks_hidden
@@ -996,7 +997,7 @@ class TestApplyViewRange:
         plotter.apply_updates(force=True)
         plotter._apply_view_range(100.0, 100.05, force=True)
 
-        low, high = plotter.series_list[0].plot_item.viewRange()[0]
+        low, high = plotter.series_list[0].drawn.plot_item.viewRange()[0]
         assert pytest.approx(high - low, abs=0.01) == 0.1
 
 
@@ -1008,7 +1009,7 @@ class TestOnDurationChanged:
         plotter._on_duration_changed("30s")
 
         assert plotter.view_duration == 30.0
-        low, high = plotter.series_list[0].plot_item.viewRange()[0]
+        low, high = plotter.series_list[0].drawn.plot_item.viewRange()[0]
         assert pytest.approx(high - low, abs=1.0) == 30.0
 
     def test_manual_mode_keeps_the_current_right_edge(self, plotter):
@@ -1034,11 +1035,11 @@ class TestScrollToNow:
     def test_noop_when_not_auto_scrolling(self, plotter):
         plotter.apply_updates(force=True)
         plotter.set_autoscroll(False)
-        low_before, high_before = plotter.series_list[0].plot_item.viewRange()[0]
+        low_before, high_before = plotter.series_list[0].drawn.plot_item.viewRange()[0]
 
         plotter._scroll_to_now()
 
-        low_after, high_after = plotter.series_list[0].plot_item.viewRange()[0]
+        low_after, high_after = plotter.series_list[0].drawn.plot_item.viewRange()[0]
         assert (low_before, high_before) == (low_after, high_after)
 
     def test_moves_view_to_current_time_when_auto_scrolling(self, plotter):
@@ -1047,7 +1048,7 @@ class TestScrollToNow:
 
         plotter._scroll_to_now()
 
-        low, high = plotter.series_list[0].plot_item.viewRange()[0]
+        low, high = plotter.series_list[0].drawn.plot_item.viewRange()[0]
         now_sec = plotter.gui_context.registry.now_ns() / 1e9
         assert pytest.approx(high, abs=1.0) == now_sec
 
@@ -1064,7 +1065,7 @@ class TestGetLatestTimestamp:
 class TestGetTargetResolution:
     def test_falls_back_to_default_when_width_is_not_positive(self, plotter):
         plotter.apply_updates(force=True)
-        plot_item = plotter.series_list[0].plot_item
+        plot_item = plotter.series_list[0].drawn.plot_item
         vb = plot_item.getViewBox()
         original_width = vb.width
         vb.width = lambda: 0
@@ -1088,7 +1089,7 @@ class TestSetOverviewVisible:
 
         assert plotter.show_overview is False
         assert plotter.overview_action.isChecked() is False
-        assert plotter.overview_plot is None
+        assert plotter.backend.overview_plot() is None
 
 
 class TestDragAndDrop:
@@ -1181,7 +1182,7 @@ class TestDragAndDrop:
 
         plotter.show()
         qtbot.waitExposed(plotter)
-        target = plotter.graph_view.viewport()
+        target = plotter.backend.graph_view.viewport()
         mime = QMimeData()
         mime.setText(module.name_with_device())
         pos = QPoint(target.width() // 2, target.height() // 2)
@@ -1206,7 +1207,7 @@ class TestDragAndDrop:
 class TestApplyHysteresisToPlot:
     def test_zero_height_viewbox_is_a_noop(self, plotter):
         plotter.apply_updates(force=True)
-        plot_item = plotter.series_list[0].plot_item
+        plot_item = plotter.series_list[0].drawn.plot_item
         vb = plot_item.getViewBox()
         original_height = vb.height
         vb.height = lambda: 0.0
@@ -1219,7 +1220,7 @@ class TestApplyHysteresisToPlot:
 
     def test_nan_bounds_are_a_noop(self, plotter):
         plotter.apply_updates(force=True)
-        plot_item = plotter.series_list[0].plot_item
+        plot_item = plotter.series_list[0].drawn.plot_item
         plotter.plot_range_states.clear()
 
         plotter._apply_hysteresis_to_plot(plot_item, float("nan"), 1.0)
@@ -1228,7 +1229,7 @@ class TestApplyHysteresisToPlot:
 
     def test_inf_bounds_are_a_noop(self, plotter):
         plotter.apply_updates(force=True)
-        plot_item = plotter.series_list[0].plot_item
+        plot_item = plotter.series_list[0].drawn.plot_item
         plotter.plot_range_states.clear()
 
         plotter._apply_hysteresis_to_plot(plot_item, float("-inf"), 1.0)
@@ -1238,7 +1239,7 @@ class TestApplyHysteresisToPlot:
     def test_valid_bounds_initialize_state_and_set_range(self, plotter):
         plotter.apply_updates(force=True)
         plotter.set_split_mode(False)
-        plot_item = plotter.series_list[0].plot_item
+        plot_item = plotter.series_list[0].drawn.plot_item
         plotter.plot_range_states.clear()
 
         plotter._apply_hysteresis_to_plot(plot_item, 0.0, 10.0)
@@ -1254,40 +1255,40 @@ class TestClearLiveMode:
         assert history.size > 0
         newest_s = plotter._get_latest_timestamp()
         plotter.set_autoscroll(False)
-        plotter.series_list[0].plot_item.setXRange(newest_s - 5.0, newest_s + 5.0, padding=0)
+        plotter.series_list[0].drawn.plot_item.setXRange(newest_s - 5.0, newest_s + 5.0, padding=0)
 
         plotter.clear()
 
         # The ring is shared with other plots of the module: Clear hides its rows, keeps them
         assert history.size > 0
         for s in plotter.series_list:
-            if s.curve:
-                assert s.curve.xData is None or len(s.curve.xData) == 0
+            if s.drawn is not None:
+                assert s.drawn.curve.xData is None or len(s.drawn.curve.xData) == 0
 
         TestFollowOff._push_at(plotter, registry, int((newest_s + 1.0) * 1e9), 42.0)
         _fill(plotter)
         plotter.apply_updates(force=True)
 
-        _, y = plotter.series_list[0].curve.getData()
+        _, y = plotter.series_list[0].drawn.curve.getData()
         assert y is not None and set(y.tolist()) == {42.0}
 
 
 class TestOnRegionChanged:
     def test_ignored_while_system_is_updating(self, plotter):
         plotter.apply_updates(force=True)
-        plotter._is_system_updating = True
+        plotter.backend._is_system_updating = True
         plotter.set_autoscroll(True)
 
-        plotter._on_region_changed()  # must be a no-op
+        plotter.backend._on_region_changed()  # must be a no-op
 
         assert plotter.is_auto_scroll is True
 
     def test_live_mode_manual_region_change_detaches_autoscroll(self, plotter):
         plotter.apply_updates(force=True)
         plotter.set_autoscroll(True)
-        plotter._is_system_updating = False
+        plotter.backend._is_system_updating = False
 
-        plotter._on_region_changed()
+        plotter.backend._on_region_changed()
 
         assert plotter.is_auto_scroll is False
 
@@ -1463,7 +1464,9 @@ def _plot_of(qtbot, registry, series, split=False):
 def _shading(plotter, plot_item):
     """(lo, hi, loading) of each shown no-data region."""
     return [
-        (*item.getRegion(), item._loading) for item in plotter._no_data_items.get(plot_item, []) if item.isVisible()
+        (*item.getRegion(), item._loading)
+        for item in plotter.backend._no_data_items.get(plot_item, [])
+        if item.isVisible()
     ]
 
 
@@ -1486,7 +1489,7 @@ class TestNoDataShading:
     def test_a_split_plot_whose_module_sent_nothing_is_shaded_whole(self, qtbot, registry, modules):
         sensor, idle = modules
         plotter = _plot_of(qtbot, registry, [(sensor, 0), (idle, 0)], split=True)
-        sensor_plot, idle_plot = (s.plot_item for s in plotter.series_list)
+        sensor_plot, idle_plot = (s.drawn.plot_item for s in plotter.series_list)
         assert sensor_plot is not idle_plot
 
         assert _shaded_whole(plotter, idle_plot)
@@ -1499,37 +1502,37 @@ class TestNoDataShading:
     def test_a_plot_whose_only_module_sent_nothing_is_shaded_whole_in_the_overview_too(self, qtbot, registry, modules):
         _, idle = modules
         plotter = _plot_of(qtbot, registry, [(idle, 0)])
-        plot_item = plotter.series_list[0].plot_item
+        plot_item = plotter.series_list[0].drawn.plot_item
         assert plot_item is not None
 
         assert _shaded_whole(plotter, plot_item)
         plotter._update_overview()
-        assert _shaded_whole(plotter, plotter.overview_plot)
+        assert _shaded_whole(plotter, plotter.backend.overview_plot())
 
     def test_a_shared_plot_is_shaded_by_its_series_with_rows_not_over_them(self, qtbot, registry, modules):
         sensor, idle = modules
         plotter = _plot_of(qtbot, registry, [(sensor, 0), (idle, 0)])
-        plot_item = plotter.series_list[0].plot_item
-        assert all(s.plot_item is plot_item for s in plotter.series_list)
+        plot_item = plotter.series_list[0].drawn.plot_item
+        assert all(s.drawn.plot_item is plot_item for s in plotter.series_list)
 
-        x, _ = plotter.series_list[0].curve.getData()
+        x, _ = plotter.series_list[0].drawn.curve.getData()
         assert x is not None and len(x) > 0
         [(_, hi, _)] = _shading(plotter, plot_item)
         assert hi <= x[0] + 1e-6
         plotter._update_overview()
-        [(_, ov_hi, _)] = _shading(plotter, plotter.overview_plot)
+        [(_, ov_hi, _)] = _shading(plotter, plotter.backend.overview_plot())
         assert ov_hi <= x[0] + 1e-6
 
     def test_after_a_session_rotation_the_plot_is_shaded_whole_until_rows_arrive(self, qtbot, registry, modules):
         sensor, _ = modules
         plotter = _plot_of(qtbot, registry, [(sensor, 0)])
-        plot_item = plotter.series_list[0].plot_item
+        plot_item = plotter.series_list[0].drawn.plot_item
         assert not _shaded_whole(plotter, plot_item)
 
         registry.rotate_session()
         plotter.apply_updates(force=True)  # the store's rings still hold the old session's rows
         assert _shaded_whole(plotter, plot_item)
-        assert _shaded_whole(plotter, plotter.overview_plot)
+        assert _shaded_whole(plotter, plotter.backend.overview_plot())
         _fill(plotter)  # the worker empties them
         plotter.apply_updates(force=True)
         assert _shaded_whole(plotter, plot_item)
@@ -1538,24 +1541,24 @@ class TestNoDataShading:
         _fill(plotter)
         plotter.apply_updates(force=True)
         assert not _shaded_whole(plotter, plot_item)
-        assert not _shaded_whole(plotter, plotter.overview_plot)
+        assert not _shaded_whole(plotter, plotter.backend.overview_plot())
 
     def test_clear_shades_the_rows_it_hides(self, qtbot, registry, modules):
         sensor, _ = modules
         plotter = _plot_of(qtbot, registry, [(sensor, 0)])
-        plot_item = plotter.series_list[0].plot_item
+        plot_item = plotter.series_list[0].drawn.plot_item
 
         plotter.clear()
         plotter.apply_updates(force=True)
         floor_s = plotter._clear_floor_ns[sensor] / 1e9
-        for item in (plot_item, plotter.overview_plot):
+        for item in (plot_item, plotter.backend.overview_plot()):
             [(_, hi, loading)] = _shading(plotter, item)
             assert hi == pytest.approx(floor_s, abs=1e-6)
             assert not loading
 
     def test_time_a_clear_hides_is_not_shaded_as_loading(self, plotter):
         plotter.apply_updates(force=True)
-        plot_item = plotter.series_list[0].plot_item
+        plot_item = plotter.series_list[0].drawn.plot_item
 
         plotter._shade_no_data(plot_item, 2_000_000_000, (), loading=True, floor_ns=3_000_000_000)
         [(_, hi, loading)] = _shading(plotter, plot_item)
@@ -1630,14 +1633,14 @@ class TestLiveTail:
     @staticmethod
     def _rendered(s):
         """The arrays the last redraw rendered."""
-        x, y = s.curve.getData()
+        x, y = s.drawn.curve.getData()
         assert np.shares_memory(x, s.main_x[s.buf_idx])
         return x, y
 
     @staticmethod
     def _finished_paths(plotter):
         """The path object of each series' finished part (None when drawn whole)."""
-        return [None if s.curve._live is None else s.curve._live[2] for s in plotter.series_list]
+        return [None if s.drawn.curve._live is None else s.drawn.curve._live[2] for s in plotter.series_list]
 
     @staticmethod
     def _paint_regions(plotter):
@@ -1652,32 +1655,32 @@ class TestLiveTail:
                 return False
 
         counter = Counter(plotter)
-        plotter.graph_view.viewport().installEventFilter(counter)
+        plotter.backend.graph_view.viewport().installEventFilter(counter)
         return regions
 
     def test_a_step_follow_keeps_a_finished_part_of_each_curve(self, step):
         self._tick(step)
         for s in step.series_list:
-            k = s.curve.live_points()
+            k = s.drawn.curve.live_points()
             x, y = self._rendered(s)
             assert 2 <= k <= len(x) - 2
             # The cut sits 1-2 % of the view behind the newest point
-            assert x[-1] - x[k - 1] <= 2 * plotter_module.LIVE_TAIL_SHARE * step.view_duration * 1.05
+            assert x[-1] - x[k - 1] <= 2 * pyqtgraph_renderer.LIVE_TAIL_SHARE * step.view_duration * 1.05
 
     def test_the_joined_path_paints_the_same_pixels_as_one_built_whole(self, step):
         self._tick(step)
-        assert all(s.curve.live_points() for s in step.series_list)
-        joined = step.graph_view.grab().toImage()
+        assert all(s.drawn.curve.live_points() for s in step.series_list)
+        joined = step.backend.graph_view.grab().toImage()
 
         for s in step.series_list:
-            s.curve.setData(*s.curve.getData())
-            assert not s.curve.live_points()
-        whole = step.graph_view.grab().toImage()
+            s.drawn.curve.setData(*s.drawn.curve.getData())
+            assert not s.drawn.curve.live_points()
+        whole = step.backend.graph_view.grab().toImage()
 
         assert joined == whole
         for s in step.series_list:
-            s.curve.hide()
-        assert step.graph_view.grab().toImage() != whole  # the comparison covers the curves
+            s.drawn.curve.hide()
+        assert step.backend.graph_view.grab().toImage() != whole  # the comparison covers the curves
 
     def test_rows_after_the_cut_repaint_only_the_tail(self, qtbot, step):
         self._tick(step)
@@ -1689,7 +1692,7 @@ class TestLiveTail:
         qtbot.wait(50)
 
         assert self._finished_paths(step) == paths
-        viewport = step.graph_view.viewport().rect()
+        viewport = step.backend.graph_view.viewport().rect()
         painted = sum(r.width() * r.height() for r in regions)
         assert painted < 0.15 * viewport.width() * viewport.height(), regions
 
@@ -1701,8 +1704,8 @@ class TestLiveTail:
         for _ in range(12):
             self._tick(step, rows=2)
             qtbot.wait(20)
-        assert all(s.curve.live_points() for s in step.series_list)
-        view = step.graph_view
+        assert all(s.drawn.curve.live_points() for s in step.series_list)
+        view = step.backend.graph_view
         shown = QApplication.primaryScreen().grabWindow(step.window().winId()).toImage()
         origin = view.mapTo(step.window(), view.rect().topLeft())
         shown = shown.copy(origin.x(), origin.y(), view.width(), view.height())
@@ -1713,36 +1716,36 @@ class TestLiveTail:
         self._tick(step)
         s = step.series_list[0]
         # Just past a move of the cut: the next ones are a grid step (60 rows) away
-        cut = s.curve._live[0][1]
+        cut = s.drawn.curve._live[0][1]
         for _ in range(80):
             self._tick(step, rows=1)
-            if s.curve._live[0][1] != cut:
+            if s.drawn.curve._live[0][1] != cut:
                 break
-        cut = s.curve._live[0][1]
+        cut = s.drawn.curve._live[0][1]
         paths = self._finished_paths(step)
         newest = []
         for _ in range(5):
             self._tick(step, rows=1)
-            assert s.curve._live[0][1] == cut
+            assert s.drawn.curve._live[0][1] == cut
             assert self._finished_paths(step) == paths
-            newest.append(float(s.curve.getData()[0][-1]))
+            newest.append(float(s.drawn.curve.getData()[0][-1]))
         assert newest == sorted(set(newest))  # each new row drawn
 
     def test_the_finished_part_moves_with_the_cut_grid(self, step):
         self._tick(step)
         s = step.series_list[0]
-        cut, k = s.curve._live[0][1], s.curve.live_points()
+        cut, k = s.drawn.curve._live[0][1], s.drawn.curve.live_points()
         paths = self._finished_paths(step)
         grid_rows = int(step.view_duration * 0.02 * 1e9 / self.SPACING_NS)
         self._tick(step, rows=grid_rows)
-        assert s.curve._live[0][1] > cut and s.curve.live_points() > k
+        assert s.drawn.curve._live[0][1] > cut and s.drawn.curve.live_points() > k
         assert all(a is not b for a, b in zip(self._finished_paths(step), paths))
 
     def test_a_step_draws_the_finished_part_again(self, step):
         self._tick(step)
         # The view ends just before now (less the data latency): the next redraw steps
         anchor_s = (step.gui_context.registry.now_ns() - step.data_update_interval_ns) / 1e9
-        step.series_list[0].plot_item.setXRange(anchor_s - 60.05, anchor_s - 0.05, padding=0)
+        step.series_list[0].drawn.plot_item.setXRange(anchor_s - 60.05, anchor_s - 0.05, padding=0)
         paths = self._finished_paths(step)
         first_view = step._current_view_range_s()
         self._tick(step)
@@ -1755,7 +1758,7 @@ class TestLiveTail:
         step.duration_combo.setCurrentText("30s")
         self._tick(step)
         assert all(a is not b for a, b in zip(self._finished_paths(step), paths))
-        assert all(s.curve._live[0][0][1] - s.curve._live[0][0][0] < 31 for s in step.series_list)
+        assert all(s.drawn.curve._live[0][0][1] - s.drawn.curve._live[0][0][0] < 31 for s in step.series_list)
 
     def test_an_earlier_point_that_changed_draws_the_finished_part_again(self, step):
         """Whatever changes a point before the cut (here: values rewritten in the pyramid) shows as
@@ -1772,7 +1775,7 @@ class TestLiveTail:
             history.version += 1
         self._tick(step, rows=0)
         assert self._finished_paths(step)[0] is not paths[0]
-        assert s.curve.getData()[1].min() > 900.0
+        assert s.drawn.curve.getData()[1].min() > 900.0
 
     def test_a_backfill_into_the_view_draws_the_finished_part_again(self, step):
         self._tick(step)
@@ -1790,34 +1793,34 @@ class TestLiveTail:
         step.toggle_discrete(s, True)
         self._tick(step)
         assert self._finished_paths(step)[0] is not paths[0]
-        assert s.curve._live[0][0][4] is True
+        assert s.drawn.curve._live[0][0][4] is True
 
     def test_clear_draws_the_curves_whole_until_rows_after_it_fill_a_cut(self, step):
         self._tick(step)
         step.clear()
-        assert not any(s.curve.live_points() for s in step.series_list)
+        assert not any(s.drawn.curve.live_points() for s in step.series_list)
         self._tick(step, rows=400)
-        assert all(s.curve.live_points() for s in step.series_list)
+        assert all(s.drawn.curve.live_points() for s in step.series_list)
         floor_s = step._clear_floor_ns[step.module] / 1e9
-        assert step.series_list[0].curve.getData()[0][0] >= floor_s - 1.0
+        assert step.series_list[0].drawn.curve.getData()[0][0] >= floor_s - 1.0
 
     def test_a_new_session_draws_the_curves_whole(self, step, registry):
         self._tick(step)
         registry.rotate_session()
         step.apply_updates(force=True)
-        assert not any(s.curve.live_points() for s in step.series_list)
+        assert not any(s.drawn.curve.live_points() for s in step.series_list)
 
     def test_a_scroll_draws_the_curves_whole(self, step):
         self._tick(step)
-        assert all(s.curve.live_points() for s in step.series_list)
+        assert all(s.drawn.curve.live_points() for s in step.series_list)
         step.set_follow_mode("scroll")
         self._tick(step)
         for s in step.series_list:
-            assert not s.curve.live_points()
-            assert len(s.curve.getData()[0]) > 100
+            assert not s.drawn.curve.live_points()
+            assert len(s.drawn.curve.getData()[0]) > 100
         step.set_follow_mode("step")
         self._tick(step)
-        assert all(s.curve.live_points() for s in step.series_list)
+        assert all(s.drawn.curve.live_points() for s in step.series_list)
 
     def test_replay_draws_the_curves_whole(self, step, registry):
         self._tick(step)
@@ -1826,20 +1829,20 @@ class TestLiveTail:
         clock.enter_replay(step._newest_ns - 3_000_000_000)
         step.apply_updates(force=True)
         for s in step.series_list:
-            assert not s.curve.live_points()
-            assert len(s.curve.getData()[0]) > 0
+            assert not s.drawn.curve.live_points()
+            assert len(s.drawn.curve.getData()[0]) > 0
 
     def test_not_following_draws_the_curves_whole(self, step):
         self._tick(step)
         step.set_autoscroll(False)
         newest_s = step._newest_ns / 1e9
-        step.series_list[0].plot_item.setXRange(newest_s - 5.0, newest_s + 1.0, padding=0)
-        step._on_main_plot_range_changed()
-        assert not any(s.curve.live_points() for s in step.series_list)
+        step.series_list[0].drawn.plot_item.setXRange(newest_s - 5.0, newest_s + 1.0, padding=0)
+        step.backend._on_main_plot_range_changed()
+        assert not any(s.drawn.curve.live_points() for s in step.series_list)
 
     def test_one_legend_entry_per_series(self, step):
         self._tick(step)
-        legend = step.series_list[0].plot_item.legend
+        legend = step.series_list[0].drawn.plot_item.legend
         assert legend is not None
         assert [label.text for _, label in legend.items] == [s.name for s in step.series_list]
 
@@ -1847,18 +1850,33 @@ class TestLiveTail:
         self._tick(step)
         s = step.series_list[0]
         step.toggle_series(s, False)
-        assert not s.curve.isVisible()
+        assert not s.drawn.curve.isVisible()
         step.toggle_series(s, True)
-        assert s.curve.isVisible()
+        assert s.drawn.curve.isVisible()
         self._tick(step)
-        assert s.curve.live_points()
+        assert s.drawn.curve.live_points()
 
     def test_split_plots_keep_a_finished_part_in_each_plot(self, step):
         step.set_split_mode(True)
         self._tick(step)
-        assert len({s.plot_item for s in step.series_list}) == 2
-        assert all(s.curve.live_points() for s in step.series_list)
+        assert len({s.drawn.plot_item for s in step.series_list}) == 2
+        assert all(s.drawn.curve.live_points() for s in step.series_list)
         # Back to one plot: the rebuilt curves start whole and keep a finished part again
         step.set_split_mode(False)
         self._tick(step)
-        assert all(s.curve.live_points() for s in step.series_list)
+        assert all(s.drawn.curve.live_points() for s in step.series_list)
+
+
+class TestRendererInterface:
+    """The plotter talks to its renderer only through PlotRenderer, so each renderer class must
+    have every member of it (a missing one shows only once that renderer draws)."""
+
+    @pytest.mark.parametrize("name", plot_renderer.RENDERERS)
+    def test_each_renderer_has_every_member(self, name):
+        cls = plot_renderer.renderer_class(name)
+        members = {n for n in vars(plot_renderer.PlotRenderer) if not n.startswith("_")}
+        members |= set(plot_renderer.PlotRenderer.__annotations__)
+        members.discard("error")  # an instance attribute of the GPU canvas
+        assert members
+        assert sorted(n for n in members if not hasattr(cls, n)) == []
+        assert cls.name == name

@@ -1985,7 +1985,7 @@ def test_end_to_end_source_to_drawn_plot(qapp, qtbot, tmp_path):
 
         def drawn(series_index):
             series = plotter.series_list[series_index]
-            _, y = series.overview_curve.getData()
+            _, y = series.drawn.overview_curve.getData()
             return [] if y is None else sorted(set(y.tolist()))
 
         def all_drawn():
@@ -2051,19 +2051,19 @@ def test_end_to_end_a_fast_module_longer_than_the_ring_is_drawn_whole(qapp, qtbo
 
         def drawn():
             plotter.apply_updates(force=True)
-            ov = plotter.series_list[0].overview_curve.getData() if plotter.series_list else (None, None)
+            ov = plotter.series_list[0].drawn.overview_curve.getData() if plotter.series_list else (None, None)
             return ov[1] is not None and ov[1].size and ov[1][-1] == total - 1
 
         qtbot.waitUntil(drawn, timeout=10_000)
         series = plotter.series_list[0]
-        for curve in (series.overview_curve, series.curve):
+        for curve in (series.drawn.overview_curve, series.drawn.curve):
             x, y = curve.getData()
             assert x[0] * 1e9 == pytest.approx(covered, abs=2_000)
             assert y.min() == 0.0 and y.max() == total - 1
 
         # Left of the history: shaded as not loaded, up to where it starts
-        for plot_item in (plotter.overview_plot, series.plot_item):
-            items = [item for item in plotter._no_data_items[plot_item] if item.isVisible()]
+        for plot_item in (plotter.backend.overview_plot(), series.drawn.plot_item):
+            items = [item for item in plotter.backend._no_data_items[plot_item] if item.isVisible()]
             assert len(items) == 1
             assert items[0].getRegion()[1] == pytest.approx(covered / 1e9, abs=1e-6)
 
@@ -2077,7 +2077,7 @@ def test_end_to_end_a_plot_opened_late_shows_the_whole_session(qapp, qtbot, tmp_
     max_points rows first and backfills the rest, so its overview ends up drawing the session
     from its first row, shaded as loading meanwhile. Real kernels chained: file_tail source ->
     pipeline -> central storage -> the store's periodic worker -> plotter."""
-    from blinkview.ui.widgets import plotter as plotter_module
+    from blinkview.ui.widgets import plot_renderer
     from blinkview.ui.widgets.plotter import TelemetryPlotter
 
     # Small fetches, one a pass: the backfill takes several passes, so the loading state shows
@@ -2117,19 +2117,21 @@ def test_end_to_end_a_plot_opened_late_shows_the_whole_session(qapp, qtbot, tmp_
             plotter.apply_updates(force=True)
             if not plotter.series_list:
                 return False
-            shading = [i for i in plotter._no_data_items.get(plotter.overview_plot, []) if i.isVisible()]
+            shading = [
+                i for i in plotter.backend._no_data_items.get(plotter.backend.overview_plot(), []) if i.isVisible()
+            ]
             if history.loading and shading:
-                loading_seen.append(shading[0].toolTip() == plotter_module.LOADING_TOOLTIP)
-            _, y = plotter.series_list[0].overview_curve.getData()
+                loading_seen.append(shading[0].toolTip() == plot_renderer.LOADING_TOOLTIP)
+            _, y = plotter.series_list[0].drawn.overview_curve.getData()
             return not history.loading and y is not None and y.size and y.min() == 0.0
 
         qtbot.waitUntil(complete, timeout=30_000)
         assert loading_seen and all(loading_seen)
 
         series = plotter.series_list
-        x, y = series[0].overview_curve.getData()
+        x, y = series[0].drawn.overview_curve.getData()
         assert (y.min(), y.max()) == (0.0, total - 1.0)
-        _, y1 = series[1].overview_curve.getData()
+        _, y1 = series[1].drawn.overview_curve.getData()
         assert (y1.min(), y1.max()) == (-(total - 1.0), 0.0)
         with history.lock:
             covered = history.covered_from_ns()
@@ -2139,9 +2141,9 @@ def test_end_to_end_a_plot_opened_late_shows_the_whole_session(qapp, qtbot, tmp_
         assert history.gaps == ()
 
         # Done: what lies before the session's first row is shaded as never loaded
-        items = [item for item in plotter._no_data_items[plotter.overview_plot] if item.isVisible()]
+        items = [item for item in plotter.backend._no_data_items[plotter.backend.overview_plot()] if item.isVisible()]
         assert len(items) == 1
-        assert items[0].toolTip() == plotter_module.NO_DATA_TOOLTIP
+        assert items[0].toolTip() == plot_renderer.NO_DATA_TOOLTIP
         assert items[0].getRegion()[1] == pytest.approx(covered / 1e9, abs=1e-6)
 
         plotter.close()
@@ -2358,7 +2360,7 @@ def test_end_to_end_a_zoom_into_old_time_draws_the_raw_rows_the_worker_fetched(q
             plotter.apply_updates()
             if series._drawn_kind != SOURCE_WINDOW:
                 return False
-            t_min, t_max = series.plot_item.viewRange()[0]
+            t_min, t_max = series.drawn.plot_item.viewRange()[0]
             out_x, out_y = np.zeros(50_000), np.zeros(50_000)
             n, _, _ = nb_slice_and_downsample(
                 every_row,
@@ -2367,16 +2369,16 @@ def test_end_to_end_a_zoom_into_old_time_draws_the_raw_rows_the_worker_fetched(q
                 out_y,
                 t_min,
                 t_max,
-                plotter._get_target_resolution(series.plot_item),
+                plotter._get_target_resolution(series.drawn.plot_item),
                 PLOT_INTERPOLATION_MODE_LINEAR,
             )
-            x, y = series.curve.getData()
+            x, y = series.drawn.curve.getData()
             return n > 10 and np.array_equal(y, out_y[:n]) and np.array_equal(x, out_x[:n])
 
         plotter.set_autoscroll(False)
         zoomed_at = time.perf_counter()
-        series.plot_item.setXRange(lo_ns / 1e9, hi_ns / 1e9, padding=0)
-        plotter._on_main_plot_range_changed()
+        series.drawn.plot_item.setXRange(lo_ns / 1e9, hi_ns / 1e9, padding=0)
+        plotter.backend._on_main_plot_range_changed()
         qtbot.waitUntil(drawn_from_window, timeout=10_000)
         assert time.perf_counter() - zoomed_at < 2.0
 
@@ -2493,13 +2495,13 @@ def test_end_to_end_an_old_coarse_view_of_a_fast_module_is_drawn_from_a_fold(qap
         plotter.apply_updates(force=True)
         plotter.set_autoscroll(False)
         series = plotter.series_list[0]
-        series.plot_item.setXRange(lo_ns / 1e9, hi_ns / 1e9, padding=0)
-        plotter._on_main_plot_range_changed()
+        series.drawn.plot_item.setXRange(lo_ns / 1e9, hi_ns / 1e9, padding=0)
+        plotter.backend._on_main_plot_range_changed()
         assert series._drawn_kind == SOURCE_PYRAMID  # until the fold comes, shaded as loading
-        blocky_x = series.curve.getData()[0]
+        blocky_x = series.drawn.curve.getData()[0]
         zoomed_at = time.perf_counter()
-        (t_min, t_max), _ = series.plot_item.viewRange()
-        num_px = plotter._get_target_resolution(series.plot_item)
+        (t_min, t_max), _ = series.drawn.plot_item.viewRange()
+        num_px = plotter._get_target_resolution(series.drawn.plot_item)
         ref_x, ref_y = np.zeros(50_000), np.zeros(50_000)
         n, _, _ = history_module.nb_pyramid_render(
             reference, 0, ref_x, ref_y, int(round(t_min * 1e9)), int(round(t_max * 1e9)), num_px, 0, False
@@ -2511,7 +2513,7 @@ def test_end_to_end_an_old_coarse_view_of_a_fast_module_is_drawn_from_a_fold(qap
             fold = plotter.fold_windows.get(module)
             if series._drawn_kind != SOURCE_FOLD or fold is None or fold.pending or fold.folding:
                 return False
-            x, y = series.curve.getData()
+            x, y = series.drawn.curve.getData()
             return x.size == n and np.array_equal(y, ref_y) and np.abs(x - ref_x).max() < 1e-6
 
         qtbot.waitUntil(drawn_from_fold, timeout=20_000)

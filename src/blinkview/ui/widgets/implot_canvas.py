@@ -10,13 +10,12 @@ The surface is a QOpenGLWindow inside QWidget.createWindowContainer, never a QOp
 QOpenGLWidget switches its whole top-level window to GL composition, which made the plotter's
 neighbouring widgets glitch when pyqtgraph's useOpenGL was tried.
 
-The plotter's data path is the same for both renderers: its ticks pick the view range (follow,
-step, REPLAY), draw each series from the shared history store into the series' buffers and work
-out the y ranges and the shaded spans. In GPU mode those land on the canvas (a CanvasPlot per
-ImPlot plot, the series' gpu_* arrays) instead of on pyqtgraph items, and the canvas presents them
-on its next frame. Mouse navigation happens inside ImPlot's frame; the canvas hands the new range
-back to the plotter, which detaches the follow and draws the data for it, as pyqtgraph's manual
-range change does.
+The canvas is a PlotRenderer (plot_renderer.py): the plotter's ticks pick the view range
+(follow, step, REPLAY), draw each series from the shared history store into the series' buffers
+and work out the y ranges and the shaded spans, and hand them over (a CanvasPlot per ImPlot plot,
+each series' arrays in its _CanvasSeries); the canvas presents them on its next frame. Mouse
+navigation happens inside ImPlot's frame; the canvas hands the new range back to the plotter,
+which detaches the follow and draws the data for it, as pyqtgraph's manual range change does.
 """
 
 from __future__ import annotations
@@ -26,7 +25,7 @@ import os
 import sys
 import threading
 import time
-from typing import TYPE_CHECKING, Callable, Optional
+from typing import TYPE_CHECKING, Callable, Optional, Sequence
 
 import numpy as np
 from qtpy.QtCore import QEvent, QObject, Qt, QTimer, Signal
@@ -34,10 +33,19 @@ from qtpy.QtGui import QColor, QFontInfo, QGuiApplication, QSurfaceFormat
 from qtpy.QtOpenGL import QOpenGLWindow
 from qtpy.QtWidgets import QVBoxLayout, QWidget
 
-from blinkview.core.playback_clock import PlaybackMode
+from blinkview.ui.widgets.plot_renderer import (
+    LOADING_BRUSH,
+    LOADING_TOOLTIP,
+    NO_DATA_BRUSH,
+    NO_DATA_TOOLTIP,
+    PLAYHEAD_RGB,
+    RENDERER_IMPLOT,
+    PlotLayout,
+)
 
 if TYPE_CHECKING:
-    from blinkview.ui.widgets.plotter import SeriesContainer, TelemetryPlotter
+    from blinkview.ui.widgets.plot_renderer import PlotHost
+    from blinkview.ui.widgets.plotter import SeriesContainer
 
 _MOUSE_BUTTONS = {Qt.MouseButton.LeftButton: 0, Qt.MouseButton.RightButton: 1, Qt.MouseButton.MiddleButton: 2}
 
@@ -60,7 +68,7 @@ _PG_FOREGROUND = (150 / 255, 150 / 255, 150 / 255, 1.0)
 # showGrid's default alpha, 128 of 255
 _PG_GRID = (150 / 255, 150 / 255, 150 / 255, 128 / 255)
 _CLEAR = (0.0, 0.0, 0.0, 0.0)
-_PLAYHEAD_RGBA = (0.0, 220 / 255, 220 / 255, 1.0)  # pyqtgraph playhead's (0, 220, 220)
+_PLAYHEAD_RGBA = (*(c / 255 for c in PLAYHEAD_RGB), 1.0)
 # pyqtgraph's LinearRegionItem brush, blue at 50/255: ImPlot fills a drag rect at a quarter
 # of its color's alpha
 _REGION_RGBA = (0.0, 0.0, 1.0, 4 * 50 / 255)
@@ -240,15 +248,14 @@ def _differs(a: tuple, b: tuple) -> bool:
 
 
 class CanvasPlot:
-    """One ImPlot plot as the plotter's data path fills it: what a pyqtgraph PlotItem holds in
-    GPU mode. `y_state` is the y hysteresis' state, `y_view` the y range the plot shows (the
+    """One ImPlot plot as the plotter's data path fills it (the plotter's plot handle): what a
+    pyqtgraph PlotItem holds in GPU mode. `y_view` is the y range the plot shows (the plotter's
     hysteresis' or a mouse zoom's), `shading` the (lo_s, hi_s, loading) spans shaded as no data
     or loading, `width_px`/`height_px` the plot area's size at the last frame (0 before one). The
     overview's x range is its own (`x_range`); the main plots share the canvas'. `x_applied`/`y_applied`
     are the ranges last handed to ImPlot and `seen_frame` the last frame that drew the plot."""
 
     __slots__ = (
-        "y_state",
         "y_view",
         "shading",
         "width_px",
@@ -260,7 +267,6 @@ class CanvasPlot:
     )
 
     def __init__(self):
-        self.y_state: dict = {}
         self.y_view: Optional[tuple[float, float]] = None
         self.shading: tuple = ()
         self.width_px = 0
@@ -269,6 +275,26 @@ class CanvasPlot:
         self.x_applied: Optional[tuple[float, float]] = None
         self.y_applied: Optional[tuple[float, float]] = None
         self.seen_frame = -2
+
+
+class _CanvasSeries:
+    """What the canvas draws of a series (SeriesContainer.drawn): views into the series' main and
+    overview buffers, None while there is nothing."""
+
+    __slots__ = ("x", "y", "ov_x", "ov_y")
+
+    def __init__(self):
+        self.x: Optional[np.ndarray] = None
+        self.y: Optional[np.ndarray] = None
+        self.ov_x: Optional[np.ndarray] = None
+        self.ov_y: Optional[np.ndarray] = None
+
+
+def _drawn(series: "SeriesContainer") -> _CanvasSeries:
+    drawn = series.drawn
+    if drawn is None:
+        drawn = series.drawn = _CanvasSeries()
+    return drawn
 
 
 class _PlotWindow(QOpenGLWindow):
@@ -314,19 +340,34 @@ class _PlotWindow(QOpenGLWindow):
 
 
 class ImPlotCanvas(QWidget):
-    """The plotter's drawing surface in GPU mode. `on_failed(reason)` is called (deferred) when GL
-    or ImGui cannot run, so the plotter can go back to pyqtgraph."""
+    """The plotter's drawing surface in GPU mode, a PlotRenderer (plot_renderer.py). When GL or
+    ImGui cannot run it tells the host (deferred), so the plotter can go back to pyqtgraph."""
 
-    def __init__(self, plotter: "TelemetryPlotter", on_failed: Callable[[str], None]):
-        super().__init__(plotter)
-        self.plotter = plotter
-        self._on_failed = on_failed
+    name = RENDERER_IMPLOT
+    MAX_RATE_HZ = 240
+
+    @classmethod
+    def installed(cls) -> bool:
+        return implot_installed()
+
+    @classmethod
+    def prepare(cls, on_ready: Callable[[], None]) -> bool:
+        return prepare_gpu_mode(on_ready)
+
+    @classmethod
+    def unavailable_reason(cls) -> Optional[str]:
+        return implot_unavailable_reason()
+
+    def __init__(self, host: "PlotHost"):
+        super().__init__(host)
+        self._host = host
         self.error: Optional[str] = None
 
         self._ctx = None
         self._plot_ctx = None
         self._renderer = None
 
+        self._layout = PlotLayout()
         # Something the next frame shows differently from the last one
         self._dirty = True
         # The main plots' x range: the plotter's (follow, step, a set range) or a mouse
@@ -341,6 +382,8 @@ class ImPlotCanvas(QWidget):
         # labels only when it draws them.
         self._labels_h = 0.0
         self.overview = CanvasPlot()
+        # The REPLAY playhead the plotter set (ns), None outside REPLAY
+        self._playhead_ns: Optional[int] = None
         # The playhead time the last frame drew (ns), None outside REPLAY
         self.drawn_playhead_ns: Optional[int] = None
         self._last_input_s = 0.0
@@ -364,9 +407,9 @@ class ImPlotCanvas(QWidget):
 
         self._window = _PlotWindow(self)
         self._drag_handlers = {
-            QEvent.Type.DragEnter: plotter.dragEnterEvent,
-            QEvent.Type.DragMove: plotter.dragMoveEvent,
-            QEvent.Type.Drop: plotter.dropEvent,
+            QEvent.Type.DragEnter: host.dragEnterEvent,
+            QEvent.Type.DragMove: host.dragMoveEvent,
+            QEvent.Type.Drop: host.dropEvent,
         }
         self._window.installEventFilter(self)
         self._container = QWidget.createWindowContainer(self._window, self)
@@ -388,7 +431,21 @@ class ImPlotCanvas(QWidget):
         if app is not None:
             app.applicationStateChanged.connect(self._on_app_state)
 
-    # --- The plotter's side ---
+    # --- The plotter's side (PlotRenderer) ---
+
+    def widget(self) -> QWidget:
+        return self
+
+    def activate(self):
+        """Taken into use again after being kept hidden: the view starts over like a new canvas's."""
+        self._x_range = None
+        self._last_paint_s = 0.0
+        self._reset_layout()
+
+    def deactivate(self):
+        for s in self._layout.series:
+            if isinstance(s.drawn, _CanvasSeries):
+                s.drawn = None
 
     def set_rate_hz(self, hz: int):
         """How often a moving plot redraws: the plot's update_freq."""
@@ -400,13 +457,32 @@ class ImPlotCanvas(QWidget):
     def effective_rate_hz(self) -> int:
         return self._rate_hz if self._app_active else min(self._rate_hz, _BACKGROUND_MAX_HZ)
 
+    def rate_cap_hz(self) -> Optional[int]:
+        return self.effective_rate_hz()
+
+    def set_layout(self, layout: PlotLayout):
+        """The canvas lays its plots out on each frame from the layout: their y ranges and
+        shading start over."""
+        self._layout = layout
+        for s in layout.series:
+            _drawn(s)
+        self._reset_layout()
+
+    def set_titles(self, titles: Sequence[str]):
+        layout = self._layout
+        self._layout = PlotLayout(layout.series, tuple(titles), layout.split, layout.overview, layout.region)
+        self._dirty = True
+
     def plot_for(self, series: "SeriesContainer") -> CanvasPlot:
         """The plot `series` is drawn on: the shared one, or its own in split mode."""
-        key = ("split", id(series)) if self.plotter.is_split else "main"
+        key = ("split", id(series)) if self._layout.split else "main"
         plot = self._plots.get(key)
         if plot is None:
             plot = self._plots[key] = CanvasPlot()
         return plot
+
+    def overview_plot(self) -> Optional[CanvasPlot]:
+        return self.overview if self._layout.overview else None
 
     def main_width_px(self) -> int:
         """The main plots' width at the last frame, 0 before the first."""
@@ -415,7 +491,16 @@ class ImPlotCanvas(QWidget):
                 return plot.width_px
         return self._width_hint
 
-    def set_y_view(self, plot: CanvasPlot, lo: float, hi: float):
+    def plot_width_px(self, plot: CanvasPlot) -> int:
+        return plot.width_px
+
+    def y_range_ready(self, plot: CanvasPlot) -> bool:
+        return True
+
+    def y_view(self, plot: CanvasPlot) -> Optional[tuple[float, float]]:
+        return plot.y_view
+
+    def set_y_range(self, plot: CanvasPlot, lo: float, hi: float):
         plot.y_view = (lo, hi)
         self._dirty = True
 
@@ -427,6 +512,49 @@ class ImPlotCanvas(QWidget):
     def set_overview_x(self, lo: float, hi: float):
         self.overview.x_range = (lo, hi)
         self._dirty = True
+
+    def overview_x_range(self) -> Optional[tuple[float, float]]:
+        return self.overview.x_range
+
+    def overview_region(self) -> Optional[tuple[float, float]]:
+        # The region is drawn where the main plots' range is, on every frame
+        return self._x_range if self._layout.overview else None
+
+    def overview_drawn(self):
+        pass
+
+    def set_curve(self, series: "SeriesContainer", x: np.ndarray, y: np.ndarray, still: Optional[tuple]):
+        """Every frame draws whole curves: `still` doesn't save anything here."""
+        drawn = _drawn(series)
+        drawn.x, drawn.y = x, y
+        self._dirty = True
+
+    def set_overview_curve(self, series: "SeriesContainer", x: np.ndarray, y: np.ndarray):
+        drawn = _drawn(series)
+        drawn.ov_x, drawn.ov_y = x, y
+        self._dirty = True
+
+    def clear_curves(self, series: Sequence["SeriesContainer"]):
+        for s in series:
+            drawn = s.drawn
+            if isinstance(drawn, _CanvasSeries):
+                drawn.x = drawn.y = drawn.ov_x = drawn.ov_y = None
+        self._dirty = True
+
+    def set_series_visible(self, series: "SeriesContainer", visible: bool):
+        self._dirty = True  # shown or hidden on its next frame
+
+    def set_playhead(self, ts_ns: Optional[int]):
+        """Drawn on each frame: one when it moved."""
+        self._playhead_ns = ts_ns
+        if self.drawn_playhead_ns != ts_ns:
+            self._dirty = True
+
+    def set_time_labels(self, shown: bool):
+        """The bottom plot always labels its time axis: ImPlot's labels cost little."""
+
+    def present(self):
+        self.flush()
 
     def mark_dirty(self):
         self._dirty = True
@@ -472,7 +600,7 @@ class ImPlotCanvas(QWidget):
         """Draws nothing until the plotter or the user changes something."""
         return not self._dirty and not self._frame_timer.isActive()
 
-    def reset_layout(self):
+    def _reset_layout(self):
         """Series, split or overview changed: the plots' ranges and states start over."""
         self._width_hint = self.main_width_px()
         self._plots.clear()
@@ -482,19 +610,8 @@ class ImPlotCanvas(QWidget):
         self._drag_zoomed = False
         self._dirty = True
 
-    def reset_y_states(self):
-        """The y ranges refit to the data on the next draw (pyqtgraph: plot_range_states.clear())."""
-        for plot in (*self._plots.values(), self.overview):
-            plot.y_state = {}
-
-    def restart(self):
-        """Taken into use again after being kept hidden: the view starts over like a new canvas's."""
-        self._x_range = None
-        self._last_paint_s = 0.0
-        self.reset_layout()
-
-    def set_x_range(self, start_s: float, end_s: float):
-        """Shows [start_s, end_s] from the next frame on."""
+    def set_x_range(self, start_s: float, end_s: float, region: bool = False):
+        """Shows [start_s, end_s] from the next frame on, the overview's region with it."""
         if self._x_range != (start_s, end_s):
             self._x_range = (start_s, end_s)
             self._dirty = True
@@ -549,7 +666,7 @@ class ImPlotCanvas(QWidget):
     def _fail(self, reason: str):
         self.error = reason
         self._renderer = None
-        QTimer.singleShot(0, lambda: self._on_failed(reason))
+        QTimer.singleShot(0, lambda: self._host.on_renderer_failed(self, reason))
 
     def _init_gl(self):
         try:
@@ -609,7 +726,7 @@ class ImPlotCanvas(QWidget):
 
         font_path = os.path.join(os.path.dirname(imgui_bundle.__file__), _FONT_FILE)
         if os.path.exists(font_path):
-            pixel_size = QFontInfo(self.plotter.font()).pixelSize() or 13
+            pixel_size = QFontInfo(self._host.font()).pixelSize() or 13
             imgui.get_io().fonts.add_font_from_file_ttf(font_path, float(pixel_size))
 
     def _paint(self):
@@ -618,9 +735,7 @@ class ImPlotCanvas(QWidget):
         try:
             self._draw()
         except Exception as exc:
-            logger = getattr(self.plotter.gui_context, "logger", None)
-            if logger is not None:
-                logger.exception("ImPlot frame failed", exc=exc)
+            self._host.log_exception("ImPlot frame failed", exc)
             self._fail(f"{type(exc).__name__}: {exc}")
             return
         # What the frame changed itself (a navigation's data, a y range): shown on the next one
@@ -674,32 +789,30 @@ class ImPlotCanvas(QWidget):
     def _draw_plots(self, now: float):
         from imgui_bundle import imgui, implot
 
-        plotter = self.plotter
-        if not plotter.series_list:
+        layout = self._layout
+        if not layout.series:
             imgui.text_disabled("Drop modules here to plot them.")
             return
 
-        clock = plotter._clock()
-        in_replay = clock is not None and clock.mode is PlaybackMode.REPLAY
-        self.drawn_playhead_ns = clock.current_ts_ns if in_replay else None
-        playhead = np.array([clock.current_ts_ns / 1_000_000_000], dtype=np.float64) if in_replay else None
+        playhead_ns = self.drawn_playhead_ns = self._playhead_ns
+        playhead = np.array([playhead_ns / 1_000_000_000], dtype=np.float64) if playhead_ns is not None else None
         tooltip_ok = now - self._last_move_s >= _TOOLTIP_DELAY_S
 
         toggles: list["SeriesContainer"] = []
         avail_y = imgui.get_content_region_avail().y
         overview_h = min(_OVERVIEW_MAX_HEIGHT, max(_OVERVIEW_MIN_HEIGHT, avail_y * 0.25))
-        if plotter.is_split and any(s.visible for s in plotter.series_list):
+        if layout.split and any(s.visible for s in layout.series):
             # Subplots align their rows' y axes themselves, and ending them ends any aligned group
             # around them: the overview is their first row instead
-            self._draw_split(playhead, toggles, tooltip_ok, overview_h if plotter.show_overview else 0.0, avail_y)
+            self._draw_split(playhead, toggles, tooltip_ok, overview_h if layout.overview else 0.0, avail_y)
         else:
             # The overview's and the main plot's y axes as wide as each other, so their time axes
             # line up (pyqtgraph gives every left axis the same width)
             aligned = implot.begin_aligned_plots("##align")
             try:
-                if plotter.show_overview:
+                if layout.overview:
                     self._draw_overview(overview_h, playhead, tooltip_ok)
-                if plotter.is_split:
+                if layout.split:
                     imgui.text_disabled("Every channel is hidden: pick some under Channels.")
                 else:
                     self._draw_shared(playhead, toggles, tooltip_ok)
@@ -709,7 +822,8 @@ class ImPlotCanvas(QWidget):
 
         if toggles:
             # toggle_series redraws the plot: not from inside a frame.
-            QTimer.singleShot(0, lambda: [plotter.toggle_series(s, not s.visible) for s in toggles])
+            host = self._host
+            QTimer.singleShot(0, lambda: [host.toggle_series(s, not s.visible) for s in toggles])
 
     def _spec(self, color: str, playhead: bool = False):
         spec = self._specs.get(color)
@@ -730,8 +844,6 @@ class ImPlotCanvas(QWidget):
         color = self._shade_colors.get(loading)
         if color is None:
             from imgui_bundle import imgui
-
-            from blinkview.ui.widgets.plotter import LOADING_BRUSH, NO_DATA_BRUSH
 
             r, g, b, a = LOADING_BRUSH if loading else NO_DATA_BRUSH
             color = imgui.color_convert_float4_to_u32(imgui.ImVec4(r / 255, g / 255, b / 255, a / 255))
@@ -760,8 +872,6 @@ class ImPlotCanvas(QWidget):
         finally:
             implot.pop_plot_clip_rect()
         if tooltip_ok and implot.is_plot_hovered():
-            from blinkview.ui.widgets.plotter import LOADING_TOOLTIP, NO_DATA_TOOLTIP
-
             mouse_x = implot.get_plot_mouse_pos().x
             for lo, hi, loading in reversed(plot.shading):
                 if lo <= mouse_x <= hi:
@@ -821,7 +931,7 @@ class ImPlotCanvas(QWidget):
         plot.y_view = plot.y_applied = y_now
         if moved_x:
             self._x_range = plot.x_applied = x_now
-        self.plotter._on_canvas_range_changed()
+        self._host.on_user_range_changed()
 
     def _drag_zoom(self, plot: CanvasPlot, x_now: tuple, y_now: tuple) -> bool:
         """pyqtgraph's right-drag: scales the plot around the point pressed on, right and up
@@ -849,7 +959,7 @@ class ImPlotCanvas(QWidget):
         plot.y_view = (center_y + (y_now[0] - center_y) * scale_y, center_y + (y_now[1] - center_y) * scale_y)
         self._dirty = True
         self._drag_zoomed = True
-        self.plotter._on_canvas_range_changed()
+        self._host.on_user_range_changed()
         return True
 
     def _main_flags(self, flags: int) -> int:
@@ -867,7 +977,8 @@ class ImPlotCanvas(QWidget):
 
         spec = self._spec(series.color)
         implot.hide_next_item(not series.visible, imgui.Cond_.always)
-        x, y = series.gpu_x, series.gpu_y
+        drawn = series.drawn
+        x, y = (drawn.x, drawn.y) if drawn is not None else (None, None)
         if series.visible and x is not None:
             implot.plot_line(label, x, y, spec)
             self.last_frame_points[id(series)] = len(x)
@@ -877,15 +988,11 @@ class ImPlotCanvas(QWidget):
         if legend and implot.is_legend_entry_hovered(label) and imgui.is_mouse_clicked(0):
             toggles.append(series)
 
-    def _title(self, series: "SeriesContainer", collisions: bool) -> str:
-        return series.module.name_with_device() if collisions else series.name
-
     def _draw_shared(self, playhead, toggles: list, tooltip_ok: bool):
         from imgui_bundle import imgui, implot
 
-        plotter = self.plotter
-        series_list = plotter.series_list
-        collisions = plotter.has_name_collisions()
+        series_list = self._layout.series
+        titles = self._layout.titles
         # pyqtgraph adds a legend only for more than one series
         legend = len(series_list) > 1
         flags = self._main_flags(0 if legend else implot.Flags_.no_legend)
@@ -897,7 +1004,7 @@ class ImPlotCanvas(QWidget):
             implot.setup_finish()
             self._after_setup(plot)
             self._draw_shading(plot, tooltip_ok)
-            labels = [f"{self._title(series, collisions)}##{index}" for index, series in enumerate(series_list)]
+            labels = [f"{title}##{index}" for index, title in enumerate(titles)]
             if legend:
                 # The legend lists items in the order they're first given: channel 0 first
                 for series, label in zip(series_list, labels):
@@ -915,9 +1022,8 @@ class ImPlotCanvas(QWidget):
         """One plot per shown series, under the overview when overview_h isn't 0."""
         from imgui_bundle import imgui, implot
 
-        plotter = self.plotter
-        collisions = plotter.has_name_collisions()
-        visible = [(i, s) for i, s in enumerate(plotter.series_list) if s.visible]
+        titles = self._layout.titles
+        visible = [(i, s) for i, s in enumerate(self._layout.series) if s.visible]
         rows = len(visible) + (1 if overview_h else 0)
         labels_h = self._labels_h if len(visible) > 1 else 0.0
         each = max(1.0, (avail_y - overview_h - labels_h) / len(visible))
@@ -935,7 +1041,7 @@ class ImPlotCanvas(QWidget):
             last = len(visible) - 1
             for row, (index, series) in enumerate(visible):
                 plot = self.plot_for(series)
-                title = self._title(series, collisions)
+                title = titles[index]
                 if not implot.begin_plot(f"{title}##{index}", flags=self._main_flags(implot.Flags_.no_legend)):
                     continue
                 try:
@@ -991,9 +1097,10 @@ class ImPlotCanvas(QWidget):
 
             self._draw_shading(ov, tooltip_ok)
             # Channel 0 on top, as on the main plot
-            for index, series in reversed(list(enumerate(self.plotter.series_list))):
-                if series.visible and series.gpu_ov_x is not None:
-                    implot.plot_line(f"##ov{index}", series.gpu_ov_x, series.gpu_ov_y, self._spec(series.color))
+            for index, series in reversed(list(enumerate(self._layout.series))):
+                drawn = series.drawn
+                if series.visible and drawn is not None and drawn.ov_x is not None:
+                    implot.plot_line(f"##ov{index}", drawn.ov_x, drawn.ov_y, self._spec(series.color))
             if playhead is not None:
                 implot.plot_inf_lines("##playhead", playhead, self._spec("__playhead__", playhead=True))
 
@@ -1014,7 +1121,7 @@ class ImPlotCanvas(QWidget):
                 )[:5]
                 if changed:
                     # Moving the region browses, like dragging pyqtgraph's
-                    self.plotter._on_canvas_region_changed(min(x1, x2), max(x1, x2))
+                    self._host.on_user_region_changed(min(x1, x2), max(x1, x2))
         finally:
             implot.end_plot()
 
