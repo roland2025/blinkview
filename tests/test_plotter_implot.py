@@ -544,6 +544,20 @@ class TestFrames:
         assert live_plotter._canvas is canvas
         assert all(canvas.last_frame_points.get(id(s), 0) > 0 for s in live_plotter.series_list)
 
+    @pytest.mark.parametrize("overview", [True, False])
+    def test_split_plots_are_the_same_height(self, qtbot, live_plotter, overview):
+        # Only the bottom plot shows time labels: its row is that much taller, not its plot shorter
+        live_plotter.set_overview_visible(overview)
+        canvas = _shown_canvas(qtbot, live_plotter)
+        live_plotter.set_split_mode(True)
+
+        for _ in range(4):
+            _frame(qtbot, canvas)
+
+        heights = [canvas.plot_for(s).height_px for s in live_plotter.series_list]
+        assert len(heights) == 2 and heights[0] > 50, heights
+        assert abs(heights[0] - heights[1]) <= 1, heights
+
     def test_dragging_the_plot_stops_auto_scroll(self, qtbot, live_plotter):
         live_plotter.set_overview_visible(False)
         canvas = _shown_canvas(qtbot, live_plotter)

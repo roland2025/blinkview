@@ -222,17 +222,28 @@ class CanvasPlot:
     """One ImPlot plot as the plotter's data path fills it: what a pyqtgraph PlotItem holds in
     GPU mode. `y_state` is the y hysteresis' state, `y_view` the y range the plot shows (the
     hysteresis' or a mouse zoom's), `shading` the (lo_s, hi_s, loading) spans shaded as no data
-    or loading, `width_px` the plot area's width at the last frame (0 before one). The overview's
-    x range is its own (`x_range`); the main plots share the canvas'. `x_applied`/`y_applied`
+    or loading, `width_px`/`height_px` the plot area's size at the last frame (0 before one). The
+    overview's x range is its own (`x_range`); the main plots share the canvas'. `x_applied`/`y_applied`
     are the ranges last handed to ImPlot and `seen_frame` the last frame that drew the plot."""
 
-    __slots__ = ("y_state", "y_view", "shading", "width_px", "x_range", "x_applied", "y_applied", "seen_frame")
+    __slots__ = (
+        "y_state",
+        "y_view",
+        "shading",
+        "width_px",
+        "height_px",
+        "x_range",
+        "x_applied",
+        "y_applied",
+        "seen_frame",
+    )
 
     def __init__(self):
         self.y_state: dict = {}
         self.y_view: Optional[tuple[float, float]] = None
         self.shading: tuple = ()
         self.width_px = 0
+        self.height_px = 0
         self.x_range: Optional[tuple[float, float]] = None
         self.x_applied: Optional[tuple[float, float]] = None
         self.y_applied: Optional[tuple[float, float]] = None
@@ -304,6 +315,10 @@ class ImPlotCanvas(QWidget):
         # The main plots' width before a layout change: the first redraw after a split switch
         # runs before the new plots' first frame
         self._width_hint = 0
+        # Split view: what the bottom row is given over the others (px), for its time labels,
+        # so every plot area is the same height. Measured on the frames, as ImPlot sizes the
+        # labels only when it draws them.
+        self._labels_h = 0.0
         self.overview = CanvasPlot()
         # The playhead time the last frame drew (ns), None outside REPLAY
         self.drawn_playhead_ns: Optional[int] = None
@@ -763,7 +778,8 @@ class ImPlotCanvas(QWidget):
         from imgui_bundle import imgui, implot
 
         limits = implot.get_plot_limits()
-        plot.width_px = int(implot.get_plot_size().x)
+        size = implot.get_plot_size()
+        plot.width_px, plot.height_px = int(size.x), int(size.y)
         x_now = (limits.x.min, limits.x.max)
         y_now = (limits.y.min, limits.y.max)
         moved_x = self._x_range is not None and _differs(x_now, self._x_range)
@@ -828,13 +844,15 @@ class ImPlotCanvas(QWidget):
         collisions = plotter.has_name_collisions()
         visible = [(i, s) for i, s in enumerate(plotter.series_list) if s.visible]
         rows = len(visible) + (1 if overview_h else 0)
-        ratios = None
+        labels_h = self._labels_h if len(visible) > 1 else 0.0
+        each = max(1.0, (avail_y - overview_h - labels_h) / len(visible))
+        row_ratios = [each] * len(visible)
+        row_ratios[-1] += labels_h
         if overview_h:
-            each = max(1.0, (avail_y - overview_h) / len(visible))
-            ratios = implot.SubplotsRowColRatios(row_ratios=[overview_h] + [each] * len(visible), col_ratios=[1.0])
-        if not implot.begin_subplots(
-            "##split", rows, 1, imgui.ImVec2(-1, -1), implot.SubplotFlags_.no_resize, ratios
-        ):
+            row_ratios.insert(0, overview_h)
+        ratios = implot.SubplotsRowColRatios(row_ratios=row_ratios, col_ratios=[1.0])
+        heights = []
+        if not implot.begin_subplots("##split", rows, 1, imgui.ImVec2(-1, -1), implot.SubplotFlags_.no_resize, ratios):
             return
         try:
             if overview_h:
@@ -849,6 +867,7 @@ class ImPlotCanvas(QWidget):
                     self._setup_main(plot, bottom=row == last, legend=False)
                     implot.setup_finish()
                     self._after_setup(plot)
+                    heights.append(plot.height_px)
                     self._draw_shading(plot, tooltip_ok)
                     self._plot_series(series, f"{title}##{index}", toggles, legend=False)
                     if playhead is not None:
@@ -857,6 +876,13 @@ class ImPlotCanvas(QWidget):
                     implot.end_plot()
         finally:
             implot.end_subplots()
+        if len(heights) > 1 and len(heights) == len(visible):
+            short_by = heights[0] - heights[-1]
+            # ImPlot rounds its row split to whole pixels: a 1 px difference would flip back and
+            # forth, redrawing every frame
+            if abs(short_by) >= 2:
+                self._labels_h = max(0.0, self._labels_h + short_by)
+                self._dirty = True
 
     def _draw_overview(self, height: float, playhead, tooltip_ok: bool):
         """Every series' whole history, with the main view's range on it as a draggable rect. Its
