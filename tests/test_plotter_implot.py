@@ -11,6 +11,7 @@ conftest runs Qt on its offscreen platform, which has no OpenGL, so TestFrames s
 on a real display with: QT_QPA_PLATFORM=windows pytest tests/test_plotter_implot.py"""
 
 import json
+import math
 
 import numpy as np
 import pytest
@@ -24,6 +25,7 @@ from blinkview.core.numpy_batch_manager import PooledLogBatch
 from blinkview.ui.utils.config_node_manager import ConfigNodeManager
 from blinkview.ui.utils.plot_y_range import update_hysteresis_range
 from blinkview.ui.widgets import implot_canvas
+from blinkview.ui.widgets import plotter as plotter_module
 from blinkview.ui.widgets.message_box import MessageBox
 from blinkview.ui.widgets.plotter import (
     RENDERER_IMPLOT,
@@ -341,16 +343,22 @@ class TestSwitching:
         canvas.set_rate_hz(60)
         assert canvas.effective_rate_hz() == 60
 
-    def test_a_rate_above_the_heartbeat_drives_the_plot_itself(self, make_plotter, registry):
-        """The GUI heartbeat ticks the plots at ~60 Hz; 120 Hz and up need the canvas' own timer."""
+    def test_in_the_background_the_plot_ticks_at_the_cap(self, qtbot, make_plotter, registry, monkeypatch):
+        """The plot's own tick drives the canvas at any rate: behind another app, at the 25 Hz
+        cap's interval, not the plot's."""
         plotter = make_plotter(_state(registry, renderer=RENDERER_IMPLOT, update_freq="120 Hz"))
         canvas = plotter._canvas
+        monkeypatch.setattr(plotter, "isVisible", lambda: True)
+        monkeypatch.setattr(plotter, "_is_shown", lambda: True)
+        monkeypatch.setattr(registry, "now_ns", lambda: 0)
+
         canvas._on_app_state(Qt.ApplicationState.ApplicationActive)
-        assert canvas._drive_timer.interval() == 1000 // 120
-        ticks = []
-        plotter.apply_updates = lambda force=False: ticks.append(force)
-        canvas._drive()
-        assert ticks == [False]
+        plotter._schedule_tick()
+        assert plotter._tick_timer.interval() == math.ceil((1_000_000_000 // 120 + plotter_module.TICK_LAG_NS) / 1e6)
+
+        canvas._on_app_state(Qt.ApplicationState.ApplicationInactive)
+        plotter._schedule_tick()
+        assert plotter._tick_timer.interval() == math.ceil((1_000_000_000 // 25 + plotter_module.TICK_LAG_NS) / 1e6)
 
     def test_switching_back_and_forth_reuses_the_canvas(self, make_plotter, registry):
         """A new GL window's first present froze the UI for 0.1-0.3 s on every switch to GPU."""

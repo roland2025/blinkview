@@ -224,6 +224,60 @@ class TestOnePaintPerTick:
         assert len(paints) == 1, paints
 
 
+class TestOwnTick:
+    """The plot ticks itself just after each multiple of its interval: the GUI heartbeat's 16 ms
+    ticks fell unevenly on a 33 ms one, and every ~11th frame at 30 Hz came 48 ms late."""
+
+    @pytest.fixture
+    def shown(self, qtbot, plotter):
+        plotter.show()
+        qtbot.waitExposed(plotter)
+        return plotter
+
+    def test_the_tick_lands_just_after_the_next_multiple(self, shown, registry, monkeypatch):
+        shown._on_freq_changed("30 Hz")
+        interval_ns = 1_000_000_000 // 30
+        now_ns = 1_000 * interval_ns + 5_000_000  # 5 ms past a multiple
+        monkeypatch.setattr(registry, "now_ns", lambda: now_ns)
+
+        shown._schedule_tick()
+
+        assert shown._tick_timer.isActive()
+        wait_ms = shown._tick_timer.interval()
+        assert interval_ns - 5_000_000 + plotter_module.TICK_LAG_NS <= wait_ms * 1_000_000
+        assert wait_ms * 1_000_000 < interval_ns - 5_000_000 + plotter_module.TICK_LAG_NS + 1_000_000
+
+    def test_a_tick_redraws_and_arms_the_next(self, shown):
+        shown._on_freq_changed("30 Hz")
+        ticks = []
+        shown.apply_updates = lambda force=False: ticks.append(force)
+        shown._tick_timer.stop()
+
+        shown._on_tick()
+
+        assert ticks == [False]
+        assert shown._tick_timer.isActive()
+
+    def test_frames_come_evenly_at_30_hz(self, qtbot, shown, registry):
+        shown._on_freq_changed("30 Hz")
+        shown.set_follow_mode("scroll")
+        shown._update_plots = lambda *a, **k: None  # timing only
+        passes = []
+        original = shown._apply_view_transforms  # once on every pass through the gate
+        shown._apply_view_transforms = lambda: (passes.append(registry.now_ns()), original())
+
+        qtbot.wait(1000)
+
+        gaps_ms = np.diff(passes) / 1e6
+        assert len(gaps_ms) >= 25, gaps_ms
+        assert gaps_ms.max() < 40, gaps_ms  # a missed multiple is 66 ms, a heartbeat slip 48 ms
+
+    def test_hiding_stops_the_tick(self, shown):
+        shown._schedule_tick()
+        shown.hide()
+        assert not shown._tick_timer.isActive()
+
+
 class TestOverviewXRange:
     """The overview keeps its x range until its content reaches an edge: each move rebuilt its
     date axis labels, ~1 ms a redraw (_fit_overview_x)."""
@@ -542,7 +596,9 @@ class TestFollowOff:
             PooledLogBatch, 1, 4096, has_levels=True, has_modules=True, has_devices=True
         )
         with src:
-            src.insert_any(ts_ns, ts_ns, f"{value}".encode("ascii"), level=0, module=plotter.module.id, device=device.id)
+            src.insert_any(
+                ts_ns, ts_ns, f"{value}".encode("ascii"), level=0, module=plotter.module.id, device=device.id
+            )
             registry.central.log_pool.batch_append(src)
 
     @staticmethod

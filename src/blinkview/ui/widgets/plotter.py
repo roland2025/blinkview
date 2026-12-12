@@ -104,6 +104,13 @@ _PYQTGRAPH_MAX_HZ = 60
 # or a quick run through the duration combo is one write.
 VIEW_SAVE_DELAY_MS = 300
 
+# A plot's own ticks land this long after each multiple of its redraw interval, where the gate
+# lets a redraw through. The GUI heartbeat's 16 ms ticks fall unevenly on those multiples: at
+# 30 Hz every ~11th frame came 48 ms after the last instead of 32.
+TICK_LAG_NS = 1_000_000
+# How often a plot that is visible but not on screen (a minimized window) ticks
+OFFSCREEN_TICK_NS = 250_000_000
+
 # How far a "step" follow moves the view ahead of the data or the playhead (follow_step_s): the
 # view holds still in between, so most redraws keep its time axis labels and transform: ~20-25 %
 # less CPU per plot
@@ -311,6 +318,11 @@ class TelemetryPlotter(QWidget):
         self._view_save_timer.setSingleShot(True)
         self._view_save_timer.setInterval(VIEW_SAVE_DELAY_MS)
         self._view_save_timer.timeout.connect(self._flush_view_save)
+        # Redraws at the plot's rate, on time (_schedule_tick); the heartbeat still ticks too
+        self._tick_timer = QTimer(self)
+        self._tick_timer.setTimerType(Qt.TimerType.PreciseTimer)
+        self._tick_timer.setSingleShot(True)
+        self._tick_timer.timeout.connect(self._on_tick)
 
         import pyqtgraph as pg
 
@@ -646,6 +658,8 @@ class TelemetryPlotter(QWidget):
             self._update_interval_ns = 1_000_000_000 // hz
             if self._canvas is not None:
                 self._canvas.set_rate_hz(hz)
+            if self._tick_timer.isActive():
+                self._schedule_tick()
             self._schedule_view_save()
 
         self._update_axis_visibility()
@@ -2378,10 +2392,36 @@ class TelemetryPlotter(QWidget):
         # Shown during construction, before the pipeline exists: the next tick covers it
         if registry is not None and getattr(registry, "central", None) is not None:
             self.apply_updates(force=True)
+        self._schedule_tick()
+
+    def hideEvent(self, event):
+        self._tick_timer.stop()
+        super().hideEvent(event)
+
+    def _schedule_tick(self):
+        """Arms the plot's own tick for just after the next multiple of its redraw interval, as
+        the gate in apply_updates counts them. The GPU canvas' background cap sets a longer one."""
+        registry = self.gui_context.registry
+        if registry is None or not self.isVisible():
+            return
+        interval_ns = self._update_interval_ns
+        if self._canvas is not None:
+            interval_ns = max(interval_ns, 1_000_000_000 // self._canvas.effective_rate_hz())
+        if not self._is_shown():
+            interval_ns = max(interval_ns, OFFSCREEN_TICK_NS)
+        wait_ns = interval_ns - registry.now_ns() % interval_ns + TICK_LAG_NS
+        self._tick_timer.start(max(1, math.ceil(wait_ns / 1_000_000)))
+
+    def _on_tick(self):
+        try:
+            self.apply_updates()
+        finally:
+            self._schedule_tick()
 
     def closeEvent(self, event):
         """Cleanup registration when the widget is closed."""
         self._gpu_pending = False
+        self._tick_timer.stop()
         for canvas in (self._canvas, self._spare_canvas):
             if canvas is not None:
                 canvas.shutdown()
@@ -2566,9 +2606,7 @@ class TelemetryPlotter(QWidget):
         them: its view, and so its labels, change only at a step. While they are hidden so, the
         tick marks are too (TimeAxisItem.hide_ticks)."""
         show_labels = (
-            (not self.is_auto_scroll)
-            or self._update_interval_ns >= 250_000_000
-            or self.follow_mode == PLOT_FOLLOW_STEP
+            (not self.is_auto_scroll) or self._update_interval_ns >= 250_000_000 or self.follow_mode == PLOT_FOLLOW_STEP
         )
 
         if self.series_list:
@@ -2698,7 +2736,6 @@ class TelemetryPlotter(QWidget):
         if self._canvas is not None:
             return self._canvas.view_range()
         if self.series_list and self.series_list[0].plot_item is not None:
-
             (x_min, x_max), _ = self.series_list[0].plot_item.getViewBox().viewRange()
             if x_max > x_min:
                 return x_min, x_max

@@ -48,8 +48,6 @@ _LINGER_FRAME_MS = 16
 # While another app is in front, the NVIDIA driver presents a GL window at ~30 fps and busy-waits
 # in the next frame's first GL call: asking for 60 Hz burnt a whole core. 25 Hz stays under it.
 _BACKGROUND_MAX_HZ = 25
-# The plotter's ticks come from the GUI heartbeat (~60 Hz); a faster GPU rate drives them itself.
-_HEARTBEAT_HZ = 60
 # A shaded span's tooltip shows once the mouse rests this long, as a Qt item's tooltip does.
 _TOOLTIP_DELAY_S = 0.6
 _OVERVIEW_MAX_HEIGHT = 150
@@ -377,46 +375,29 @@ class ImPlotCanvas(QWidget):
         layout.setContentsMargins(0, 0, 0, 0)
         layout.addWidget(self._container)
 
-        # Drives the plotter's ticks when its rate is above the heartbeat's
-        self._drive_timer = QTimer(self)
-        self._drive_timer.setTimerType(Qt.TimerType.PreciseTimer)
-        self._drive_timer.timeout.connect(self._drive)
         # One frame later: a deferred frame (background cap), the frames after an input, a tooltip
         self._frame_timer = QTimer(self)
         self._frame_timer.setTimerType(Qt.TimerType.PreciseTimer)
         self._frame_timer.setSingleShot(True)
         self._frame_timer.timeout.connect(self._on_frame_timer)
+        # The plotter ticks the canvas (TelemetryPlotter._schedule_tick), at most this often
         self._rate_hz = 60
         app = QGuiApplication.instance()
         self._app_active = app is None or app.applicationState() == Qt.ApplicationState.ApplicationActive
         if app is not None:
             app.applicationStateChanged.connect(self._on_app_state)
-        self._apply_rate()
 
     # --- The plotter's side ---
 
     def set_rate_hz(self, hz: int):
         """How often a moving plot redraws: the plot's update_freq."""
         self._rate_hz = max(1, hz)
-        self._apply_rate()
 
     def _on_app_state(self, app_state):
         self._app_active = app_state == Qt.ApplicationState.ApplicationActive
-        self._apply_rate()
 
     def effective_rate_hz(self) -> int:
         return self._rate_hz if self._app_active else min(self._rate_hz, _BACKGROUND_MAX_HZ)
-
-    def _apply_rate(self):
-        hz = self.effective_rate_hz()
-        self._drive_timer.setInterval(max(1, int(1000 / hz)))
-        if hz > _HEARTBEAT_HZ and self.isVisible():
-            self._drive_timer.start()
-        else:
-            self._drive_timer.stop()
-
-    def _drive(self):
-        self.plotter.apply_updates()
 
     def plot_for(self, series: "SeriesContainer") -> CanvasPlot:
         """The plot `series` is drawn on: the shared one, or its own in split mode."""
@@ -522,7 +503,6 @@ class ImPlotCanvas(QWidget):
 
     def shutdown(self):
         """Frees the GL objects and ImGui contexts. The canvas is unusable afterwards."""
-        self._drive_timer.stop()
         self._frame_timer.stop()
         app = QGuiApplication.instance()
         if app is not None:
@@ -551,11 +531,9 @@ class ImPlotCanvas(QWidget):
     def showEvent(self, event):
         super().showEvent(event)
         self._dirty = True
-        self._apply_rate()
         self.request_frame()
 
     def hideEvent(self, event):
-        self._drive_timer.stop()
         self._frame_timer.stop()
         super().hideEvent(event)
 

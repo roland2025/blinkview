@@ -2208,13 +2208,20 @@ def test_end_to_end_modules_are_fetched_at_their_plots_rates_just_before_each_re
         qtbot.waitExposed(tabs)
 
         redraws = []
+        real_apply = shown.apply_updates
+
+        def apply_updates(force=False):
+            # The plot's own tick redraws as well as the heartbeat: count either's
+            before = shown._last_update_ns
+            real_apply(force)
+            if shown._last_update_ns != before:
+                redraws.append(time.perf_counter())
+
+        shown.apply_updates = apply_updates
 
         def tick():
             for plot in (shown, hidden):
-                before = plot._last_update_ns
                 plot.apply_updates()
-                if plot is shown and plot._last_update_ns != before:
-                    redraws.append(time.perf_counter())
 
         timer = QTimer()
         timer.timeout.connect(tick)
