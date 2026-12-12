@@ -376,8 +376,9 @@ class ImPlotCanvas(QWidget):
         layout.addWidget(self._container)
 
         # One frame later: a deferred frame (background cap), the frames after an input, a tooltip
+        # Coarse, as a deferred frame can be a few ms late: precise timers are scarce on Windows
+        # (plotter._PlotTicker). Qt makes its 16 ms linger frames precise by itself.
         self._frame_timer = QTimer(self)
-        self._frame_timer.setTimerType(Qt.TimerType.PreciseTimer)
         self._frame_timer.setSingleShot(True)
         self._frame_timer.timeout.connect(self._on_frame_timer)
         # The plotter ticks the canvas (TelemetryPlotter._schedule_tick), at most this often

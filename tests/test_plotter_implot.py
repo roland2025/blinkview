@@ -11,7 +11,7 @@ conftest runs Qt on its offscreen platform, which has no OpenGL, so TestFrames s
 on a real display with: QT_QPA_PLATFORM=windows pytest tests/test_plotter_implot.py"""
 
 import json
-import math
+import time
 
 import numpy as np
 import pytest
@@ -353,12 +353,16 @@ class TestSwitching:
         monkeypatch.setattr(registry, "now_ns", lambda: 0)
 
         canvas._on_app_state(Qt.ApplicationState.ApplicationActive)
+        start_ns = time.perf_counter_ns()
         plotter._schedule_tick()
-        assert plotter._tick_timer.interval() == math.ceil((1_000_000_000 // 120 + plotter_module.TICK_LAG_NS) / 1e6)
+        wait_ns = plotter_module.plot_ticker().due_ns(plotter) - start_ns
+        assert wait_ns == pytest.approx(1_000_000_000 // 120 + plotter_module.TICK_LAG_NS, abs=1_000_000)
 
         canvas._on_app_state(Qt.ApplicationState.ApplicationInactive)
+        start_ns = time.perf_counter_ns()
         plotter._schedule_tick()
-        assert plotter._tick_timer.interval() == math.ceil((1_000_000_000 // 25 + plotter_module.TICK_LAG_NS) / 1e6)
+        wait_ns = plotter_module.plot_ticker().due_ns(plotter) - start_ns
+        assert wait_ns == pytest.approx(1_000_000_000 // 25 + plotter_module.TICK_LAG_NS, abs=1_000_000)
 
     def test_switching_back_and_forth_reuses_the_canvas(self, make_plotter, registry):
         """A new GL window's first present froze the UI for 0.1-0.3 s on every switch to GPU."""

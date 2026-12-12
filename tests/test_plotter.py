@@ -4,8 +4,12 @@
 #
 # Copyright (c) 2026 Roland Uuesoo
 
+import time
+
 import numpy as np
 import pytest
+import shiboken6
+from qtpy.QtCore import QTimer
 
 from blinkview.core.numpy_batch_manager import PooledLogBatch
 from blinkview.ui.widgets import plotter as plotter_module
@@ -240,23 +244,24 @@ class TestOwnTick:
         now_ns = 1_000 * interval_ns + 5_000_000  # 5 ms past a multiple
         monkeypatch.setattr(registry, "now_ns", lambda: now_ns)
 
+        before_ns = time.perf_counter_ns()
         shown._schedule_tick()
+        after_ns = time.perf_counter_ns()
 
-        assert shown._tick_timer.isActive()
-        wait_ms = shown._tick_timer.interval()
-        assert interval_ns - 5_000_000 + plotter_module.TICK_LAG_NS <= wait_ms * 1_000_000
-        assert wait_ms * 1_000_000 < interval_ns - 5_000_000 + plotter_module.TICK_LAG_NS + 1_000_000
+        due_ns = plotter_module.plot_ticker().due_ns(shown)
+        wait_ns = interval_ns - 5_000_000 + plotter_module.TICK_LAG_NS
+        assert before_ns + wait_ns <= due_ns <= after_ns + wait_ns
 
     def test_a_tick_redraws_and_arms_the_next(self, shown):
         shown._on_freq_changed("30 Hz")
         ticks = []
         shown.apply_updates = lambda force=False: ticks.append(force)
-        shown._tick_timer.stop()
+        plotter_module.plot_ticker().cancel(shown)
 
         shown._on_tick()
 
         assert ticks == [False]
-        assert shown._tick_timer.isActive()
+        assert plotter_module.plot_ticker().due_ns(shown) is not None
 
     def test_frames_come_evenly_at_30_hz(self, qtbot, shown, registry):
         shown._on_freq_changed("30 Hz")
@@ -275,7 +280,28 @@ class TestOwnTick:
     def test_hiding_stops_the_tick(self, shown):
         shown._schedule_tick()
         shown.hide()
-        assert not shown._tick_timer.isActive()
+        assert plotter_module.plot_ticker().due_ns(shown) is None
+
+    def test_plots_share_one_timer(self, qtbot, registry, shown):
+        # A timer each used up Windows' few precise (multimedia) timers
+        other = TelemetryPlotter(make_real_gui_context(registry))
+        qtbot.addWidget(other)
+        other.show()
+        qtbot.waitExposed(other)
+        ticker = plotter_module.plot_ticker()
+        assert ticker.due_ns(shown) is not None and ticker.due_ns(other) is not None
+        timers = [t for t in ticker.findChildren(QTimer)]
+        assert len(timers) == 1 and timers[0].isActive()
+
+    def test_a_deleted_plot_leaves_the_ticker(self, qtbot, registry):
+        other = TelemetryPlotter(make_real_gui_context(registry))
+        other.show()
+        qtbot.waitExposed(other)
+        ticker = plotter_module.plot_ticker()
+        assert ticker.due_ns(other) is not None
+        key = id(other)
+        shiboken6.delete(other)
+        assert key not in ticker._due and key not in ticker._watched
 
 
 class TestOverviewXRange:

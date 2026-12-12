@@ -6,6 +6,7 @@
 
 import contextlib
 import math
+import time
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, List, Optional
 
@@ -40,7 +41,7 @@ if TYPE_CHECKING:
     from blinkview.core.warmup import NumbaWarmupHelper
     from blinkview.ui.widgets.plot_items import LiveCurveItem
 
-from qtpy.QtCore import Qt, QTimer, Signal
+from qtpy.QtCore import QObject, Qt, QTimer, Signal
 from qtpy.QtGui import QAction, QActionGroup, QColor
 from qtpy.QtWidgets import (
     QComboBox,
@@ -110,6 +111,83 @@ VIEW_SAVE_DELAY_MS = 300
 TICK_LAG_NS = 1_000_000
 # How often a plot that is visible but not on screen (a minimized window) ticks
 OFFSCREEN_TICK_NS = 250_000_000
+
+
+class _PlotTicker(QObject):
+    """One precise timer for every plot's own tick, aimed at the plot due first. On Windows Qt
+    backs a precise timer, and any timer of 20 ms or less, with a multimedia timer, of which a
+    process gets few: a timer for each plot used them up, and Qt downgraded the rest to coarse
+    ones ("Failed to create a precise timer ..."). Deadlines are perf_counter_ns."""
+
+    # A plot due within this much of the earliest one ticks on the same timeout
+    SLACK_NS = 500_000
+
+    def __init__(self):
+        super().__init__()
+        self._timer = QTimer(self)
+        self._timer.setTimerType(Qt.TimerType.PreciseTimer)
+        self._timer.setSingleShot(True)
+        self._timer.timeout.connect(self._fire)
+        self._due: dict[int, tuple["TelemetryPlotter", int]] = {}
+        # Plots whose deletion drops their entry, one connection each
+        self._watched: set[int] = set()
+
+    def schedule(self, plot: "TelemetryPlotter", wait_ns: int):
+        key = id(plot)
+        if key not in self._watched:
+            # A plot deleted without a hide or close: its entry goes with it
+            self._watched.add(key)
+            plot.destroyed.connect(lambda _=None, key=key: self._deleted(key))
+        self._due[key] = (plot, time.perf_counter_ns() + wait_ns)
+        self._arm()
+
+    def cancel(self, plot: "TelemetryPlotter"):
+        self._forget(id(plot))
+
+    def due_ns(self, plot: "TelemetryPlotter") -> Optional[int]:
+        """The plot's next tick (perf_counter_ns), None when none is scheduled."""
+        entry = self._due.get(id(plot))
+        return entry[1] if entry is not None else None
+
+    def _deleted(self, key: int):
+        self._watched.discard(key)
+        self._forget(key)
+
+    def _forget(self, key: int):
+        if self._due.pop(key, None) is not None:
+            self._arm()
+
+    def _arm(self):
+        if not self._due:
+            self._timer.stop()
+            return
+        wait_ns = min(due for _, due in self._due.values()) - time.perf_counter_ns()
+        self._timer.start(max(0, math.ceil(wait_ns / 1_000_000)))
+
+    def _fire(self):
+        limit_ns = time.perf_counter_ns() + self.SLACK_NS
+        due = [key for key, (_, at_ns) in self._due.items() if at_ns <= limit_ns]
+        plots = [self._due.pop(key)[0] for key in due]
+        for plot in plots:
+            # Each schedules its next tick; one failing doesn't stop the others'
+            try:
+                plot._on_tick()
+            except Exception as exc:
+                logger = getattr(plot.gui_context, "logger", None)
+                if logger is not None:
+                    logger.exception("Plot tick failed", exc=exc)
+        self._arm()
+
+
+_ticker: Optional[_PlotTicker] = None
+
+
+def plot_ticker() -> _PlotTicker:
+    global _ticker
+    if _ticker is None:
+        _ticker = _PlotTicker()
+    return _ticker
+
 
 # How far a "step" follow moves the view ahead of the data or the playhead (follow_step_s): the
 # view holds still in between, so most redraws keep its time axis labels and transform: ~20-25 %
@@ -318,11 +396,6 @@ class TelemetryPlotter(QWidget):
         self._view_save_timer.setSingleShot(True)
         self._view_save_timer.setInterval(VIEW_SAVE_DELAY_MS)
         self._view_save_timer.timeout.connect(self._flush_view_save)
-        # Redraws at the plot's rate, on time (_schedule_tick); the heartbeat still ticks too
-        self._tick_timer = QTimer(self)
-        self._tick_timer.setTimerType(Qt.TimerType.PreciseTimer)
-        self._tick_timer.setSingleShot(True)
-        self._tick_timer.timeout.connect(self._on_tick)
 
         import pyqtgraph as pg
 
@@ -658,7 +731,7 @@ class TelemetryPlotter(QWidget):
             self._update_interval_ns = 1_000_000_000 // hz
             if self._canvas is not None:
                 self._canvas.set_rate_hz(hz)
-            if self._tick_timer.isActive():
+            if plot_ticker().due_ns(self) is not None:
                 self._schedule_tick()
             self._schedule_view_save()
 
@@ -2395,7 +2468,7 @@ class TelemetryPlotter(QWidget):
         self._schedule_tick()
 
     def hideEvent(self, event):
-        self._tick_timer.stop()
+        plot_ticker().cancel(self)
         super().hideEvent(event)
 
     def _schedule_tick(self):
@@ -2410,7 +2483,7 @@ class TelemetryPlotter(QWidget):
         if not self._is_shown():
             interval_ns = max(interval_ns, OFFSCREEN_TICK_NS)
         wait_ns = interval_ns - registry.now_ns() % interval_ns + TICK_LAG_NS
-        self._tick_timer.start(max(1, math.ceil(wait_ns / 1_000_000)))
+        plot_ticker().schedule(self, wait_ns)
 
     def _on_tick(self):
         try:
@@ -2421,7 +2494,7 @@ class TelemetryPlotter(QWidget):
     def closeEvent(self, event):
         """Cleanup registration when the widget is closed."""
         self._gpu_pending = False
-        self._tick_timer.stop()
+        plot_ticker().cancel(self)
         for canvas in (self._canvas, self._spare_canvas):
             if canvas is not None:
                 canvas.shutdown()
