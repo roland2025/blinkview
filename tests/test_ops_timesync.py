@@ -642,3 +642,39 @@ def test_a_warm_restart_keeps_the_model_until_a_few_pongs_agree():
         nb_sync_kernel(tx, dev, dev, tx + rtt, engine, sync, False)
         errs.append(_project(sync, tx - boot_host) - tx)
     assert max(abs(e) for e in errs) < 30_000, errs
+
+
+class _RecordingLogger:
+    def __init__(self, path=""):
+        self.path = path
+        self.lines = []
+        self.children = {}
+
+    def child(self, name):
+        return self.children.setdefault(name, _RecordingLogger(f"{self.path}.{name}" if self.path else name))
+
+    def debug(self, msg, *args):
+        self.lines.append(msg % args)
+
+    info = debug
+
+
+def test_skipped_pongs_log_on_their_own_module():
+    # A plot of the syncer's own module drew its numeric status lines (asymmetry_ratio=500000) as skipped RTTs.
+    from blinkview.core.time_sync_engine import TimeSyncEngine
+
+    log = _RecordingLogger()
+    engine = TimeSyncEngine(create_default_sync(0), logger=log)
+    host0 = 1_795_000_000_000_000_000
+    rtts = [10_000_000, 10_500_000, 200_000_000]  # the last one is far past the warm-up allowance
+
+    results = []
+    for i, rtt in enumerate(rtts):
+        tx = host0 + i * 1_000_000_000
+        dev = 1_000_000_000 + i * 1_000_000_000
+        results.append(engine.feed(tx, dev, dev, tx + rtt))
+
+    assert results == [True, True, False]
+    assert [line.startswith("Skipped jittery pong. rtt=200.0") for line in log.children["skipped"].lines] == [True]
+    assert len(log.children["sync"].lines) == 1  # the first accepted pong has no statistic yet
+    assert log.lines == []

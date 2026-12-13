@@ -64,7 +64,7 @@ ASYMMETRY_RATIO_PROPERTY = dict(
 
 
 class TimeSyncEngine:
-    __slots__ = ("sync", "engine", "logger", "logger_ref", "logger_sync", "anchor_is_boot")
+    __slots__ = ("sync", "engine", "logger", "logger_ref", "logger_sync", "logger_skipped", "anchor_is_boot")
 
     def __init__(self, sync_state: SyncState, anchor_is_boot: bool = False, logger=None):
         self.sync = sync_state
@@ -72,6 +72,9 @@ class TimeSyncEngine:
         self.logger = logger
         # Create child logger only if parent exists
         self.logger_sync = logger.child("sync") if logger else None
+        # Skipped pongs get their own module, like accepted ones: a plot of the parent module also drew the
+        # syncer's numeric status lines (asymmetry_ratio=500000) as RTTs.
+        self.logger_skipped = logger.child("skipped") if logger else None
 
         # self.logger_ref = logger.child("ref") if logger else None
 
@@ -115,7 +118,7 @@ class TimeSyncEngine:
                 # offset = sync.offset[idx]
                 # self.logger_ref.info(f"ref={ref_time} offset={offset}")
         else:
-            if log := self.logger:
+            if log := self.logger_skipped:
                 log.debug(
                     "Skipped jittery pong. rtt=%s q=%.3f (mean=%.3fms, std=%.3fms)",
                     (pc_rx - pc_tx) / 1e6,
