@@ -283,11 +283,22 @@ class PyqtgraphRenderer:
     def _setup_legend_callbacks(self, legend):
         """Connects legend clicks to the plotter's toggle_series."""
         host = self._host
+
+        def on_click(ev, s, sample):
+            if ev.button() != Qt.MouseButton.LeftButton:
+                ev.ignore()
+                return
+            ev.accept()
+            host.toggle_series(s, not s.visible)
+            # The sample paints its eye icon from the curve's visibility; nothing else repaints it until the view
+            # moves (pyqtgraph's own handler, replaced here, calls update() too).
+            sample.update()
+
         for sample, label in legend.items:
             for series in self._layout.series:
                 if series.name == label.text:
-                    label.mouseClickEvent = lambda ev, s=series: host.toggle_series(s, not s.visible)
-                    sample.mouseClickEvent = lambda ev, s=series: host.toggle_series(s, not s.visible)
+                    label.mouseClickEvent = lambda ev, s=series, smp=sample: on_click(ev, s, smp)
+                    sample.mouseClickEvent = lambda ev, s=series, smp=sample: on_click(ev, s, smp)
 
     def set_titles(self, titles: Sequence[str]):
         """The legend is not rebuilt: a new name shows from the next layout."""

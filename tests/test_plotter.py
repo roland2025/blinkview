@@ -9,7 +9,7 @@ import time
 import numpy as np
 import pytest
 import shiboken6
-from qtpy.QtCore import QTimer
+from qtpy.QtCore import Qt, QTimer
 
 from blinkview.core.numpy_batch_manager import PooledLogBatch
 from blinkview.ui.widgets import plot_renderer, pyqtgraph_renderer
@@ -1845,6 +1845,41 @@ class TestLiveTail:
         legend = step.series_list[0].drawn.plot_item.legend
         assert legend is not None
         assert [label.text for _, label in legend.items] == [s.name for s in step.series_list]
+
+    def test_a_legend_click_repaints_its_eye_icon(self, step):
+        """The sample paints its eye icon from the curve's visibility: without its own update() the old icon stayed
+        until the view moved."""
+        self._tick(step)
+        sample, label = step.series_list[0].drawn.plot_item.legend.items[0]
+        repaints = []
+        sample.update = lambda *a: repaints.append(a)
+
+        class Click:
+            def __init__(self, button):
+                self._button = button
+                self.accepted = None
+
+            def button(self):
+                return self._button
+
+            def accept(self):
+                self.accepted = True
+
+            def ignore(self):
+                self.accepted = False
+
+        s = step.series_list[0]
+        left = Click(Qt.MouseButton.LeftButton)
+        label.mouseClickEvent(left)
+        assert left.accepted and not s.visible and not s.drawn.curve.isVisible()
+        assert repaints
+
+        right = Click(Qt.MouseButton.RightButton)
+        sample.mouseClickEvent(right)
+        assert right.accepted is False and not s.visible
+
+        sample.mouseClickEvent(Click(Qt.MouseButton.LeftButton))
+        assert s.visible and len(repaints) == 2
 
     def test_hiding_a_series_hides_its_curve(self, step):
         self._tick(step)
