@@ -95,7 +95,9 @@ class TimeSyncEngine:
         )
 
         if success:
-            if log_s := self.logger_sync:
+            # One RTT in the window (a cold start, or the first pong after soft_reset) gives std=0, mean=that RTT
+            # and a quality docked for the short window: no statistic yet, so the line is left out.
+            if (log_s := self.logger_sync) and self.engine.scalars[IDX_TOTAL_COUNT] >= 2:
                 idx = self.sync.active_idx[0]
                 rtt_ms = (pc_rx - pc_tx) / 1e6
                 drift = sync.drift_m[idx] / sync.drift_d[idx]
