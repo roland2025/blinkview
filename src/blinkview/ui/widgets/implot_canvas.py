@@ -731,7 +731,13 @@ class ImPlotCanvas(QWidget):
         font_path = os.path.join(os.path.dirname(imgui_bundle.__file__), _FONT_FILE)
         if os.path.exists(font_path):
             pixel_size = QFontInfo(self._host.font()).pixelSize() or 13
-            imgui.get_io().fonts.add_font_from_file_ttf(font_path, float(pixel_size))
+            # Glyphs on whole pixels, as Qt's hinting puts them: ImGui's default subpixel
+            # placement smears small text over two pixel columns, at 100% scaling too.
+            config = imgui.ImFontConfig()
+            config.pixel_snap_h = True
+            config.oversample_h = 1
+            config.oversample_v = 1
+            imgui.get_io().fonts.add_font_from_file_ttf(font_path, float(pixel_size), config)
 
     def _paint(self):
         if self._renderer is None:
