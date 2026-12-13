@@ -301,13 +301,17 @@ class PyqtgraphRenderer:
                     sample.mouseClickEvent = lambda ev, s=series, smp=sample: on_click(ev, s, smp)
 
     def set_titles(self, titles: Sequence[str]):
-        """The legend is not rebuilt: a new name shows from the next layout."""
         self._layout = PlotLayout(
             self._layout.series, tuple(titles), self._layout.split, self._layout.overview, self._layout.region
         )
         for s, title in zip(self._layout.series, titles):
-            if isinstance(s.drawn, PyqtgraphSeries):
-                s.drawn.curve.opts["name"] = title
+            if not isinstance(s.drawn, PyqtgraphSeries):
+                continue
+            s.drawn.curve.opts["name"] = title
+            if self._layout.split:
+                s.drawn.plot_item.setTitle(title)
+            elif (legend := s.drawn.plot_item.legend) is not None and (label := legend.getLabel(s.drawn.curve)):
+                label.setText(title)
 
     def plot_for(self, series: "SeriesContainer"):
         drawn = series.drawn

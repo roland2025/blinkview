@@ -2119,6 +2119,14 @@ class TelemetryPlotter(QWidget):
             action.triggered.connect(lambda checked, s=series: self.toggle_series(s, checked))
             menu.addAction(action)
 
+        if self.series_list:
+            menu.addSeparator()
+            rename_menu = menu.addMenu("Rename")
+            for i, series in enumerate(self.series_list):
+                title = series.module.name_with_device() if is_name_collisions else series.name
+                action = rename_menu.addAction(f"{title}...")
+                action.triggered.connect(lambda checked=False, i=i: self.prompt_rename_channel(i))
+
         # Position menu under the toolbar button
         button_widget = self.toolbar.widgetForAction(self.channel_btn)
         menu.exec(button_widget.mapToGlobal(button_widget.rect().bottomLeft()))
@@ -2131,11 +2139,21 @@ class TelemetryPlotter(QWidget):
         # Force a refresh of both to account for the new/hidden data
         self.apply_updates(force=True)
 
+    def prompt_rename_channel(self, index: int):
+        if not 0 <= index < len(self.series_list):
+            return
+        s = self.series_list[index]
+        name, ok = QInputDialog.getText(
+            self, titled("Rename Channel"), f"New name for {s.module.name_with_device()} [{s.index}]:", text=s.name
+        )
+        if ok:
+            self.rename_channel(index, name)
+
     def rename_channel(self, index: int, new_name: str):
-        """Example of why persistence is great: you just update the container."""
+        """Sets a series' legend name; an empty name goes back to the default one."""
         if 0 <= index < len(self.series_list):
             s = self.series_list[index]
-            s.name = new_name
+            s.name = new_name.strip() or f"{s.module.short_name} {s.index}"
             self._schedule_view_save()
             self.backend.set_titles(self._series_titles())
 

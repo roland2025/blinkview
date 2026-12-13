@@ -561,6 +561,76 @@ class TestToggleSeries:
         assert series.drawn.curve.isVisible() is True
 
 
+class TestRenameChannel:
+    @pytest.fixture
+    def two_channel_plotter(self, qapp, qtbot, registry):
+        gui_context = make_real_gui_context(registry)
+        device = registry.id_registry.get_device("plottertest")
+        module = device.get_module("pairs")
+        base = registry.now_ns()
+        src = registry.system_ctx.array_pool.create(
+            PooledLogBatch, 20, 4096, has_levels=True, has_modules=True, has_devices=True
+        )
+        with src:
+            for i in range(20):
+                ts = base + i * 100_000_000
+                src.insert_any(ts, ts, f"{i}.0 {2 * i}.0".encode("ascii"), level=0, module=module.id, device=device.id)
+            registry.central.log_pool.batch_append(src)
+
+        w = TelemetryPlotter(gui_context)
+        qtbot.addWidget(w)
+        w.modules = [module]
+        w.resize(800, 600)
+        _fill(w)
+        w.apply_updates(force=True)
+        assert len(w.series_list) == 2
+        return w
+
+    def test_shared_plot_legend_shows_the_new_name(self, two_channel_plotter):
+        w = two_channel_plotter
+        w.set_split_mode(False)
+        s = w.series_list[0]
+
+        w.rename_channel(0, "rtt skipped")
+
+        assert s.name == "rtt skipped"
+        assert s.drawn.plot_item.legend.getLabel(s.drawn.curve).text == "rtt skipped"
+
+    def test_split_plot_title_shows_the_new_name(self, two_channel_plotter):
+        w = two_channel_plotter
+        w.set_split_mode(True)
+        s = w.series_list[1]
+
+        w.rename_channel(1, "rtt mean")
+
+        assert s.drawn.plot_item.titleLabel.text == "rtt mean"
+
+    def test_empty_name_goes_back_to_the_default(self, two_channel_plotter):
+        w = two_channel_plotter
+        w.rename_channel(0, "custom")
+
+        w.rename_channel(0, "   ")
+
+        assert w.series_list[0].name == "pairs 0"
+
+    def test_saved_state_keeps_the_new_name(self, two_channel_plotter):
+        w = two_channel_plotter
+        w.rename_channel(0, "renamed")
+
+        assert w.get_state()["series"][0]["name"] == "renamed"
+
+    def test_prompt_renames_and_cancel_does_not(self, two_channel_plotter, monkeypatch):
+        w = two_channel_plotter
+        answers = iter([("from dialog", True), ("ignored", False)])
+        monkeypatch.setattr(plotter_module.QInputDialog, "getText", lambda *a, **k: next(answers))
+
+        w.prompt_rename_channel(0)
+        assert w.series_list[0].name == "from dialog"
+
+        w.prompt_rename_channel(0)
+        assert w.series_list[0].name == "from dialog"
+
+
 class TestToggleDiscrete:
     def test_single_series_toggles_immediately_without_a_menu(self, plotter):
         plotter.apply_updates(force=True)
