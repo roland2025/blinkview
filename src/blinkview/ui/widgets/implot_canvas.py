@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import math
 import os
+import struct
 import sys
 import threading
 import time
@@ -79,6 +80,23 @@ _EMPTY = np.empty(0, dtype=np.float64)
 
 _unavailable_reason: Optional[str] = None
 _availability_checked = False
+
+
+def _line_height_per_em(path: str) -> float:
+    """The font's line height (hhea ascender - descender) in ems. ImGui sizes a font by its line
+    height, Qt by its em: Qt's pixel size times this is the ImGui size whose letters are as big."""
+    try:
+        with open(path, "rb") as f:
+            data = f.read()
+        tables = {}
+        for i in range(struct.unpack_from(">H", data, 4)[0]):
+            tag, _checksum, offset, _length = struct.unpack_from(">4sIII", data, 12 + 16 * i)
+            tables[tag] = offset
+        units_per_em = struct.unpack_from(">H", data, tables[b"head"] + 18)[0]
+        ascender, descender = struct.unpack_from(">hh", data, tables[b"hhea"] + 4)
+        return (ascender - descender) / units_per_em
+    except (OSError, KeyError, struct.error):
+        return 1.0
 
 
 def implot_installed() -> bool:
@@ -730,14 +748,17 @@ class ImPlotCanvas(QWidget):
 
         font_path = os.path.join(os.path.dirname(imgui_bundle.__file__), _FONT_FILE)
         if os.path.exists(font_path):
+            # As big as the Qt font pyqtgraph draws its axes with: Qt's size is the em, ImGui's the
+            # line height (Droid Sans' and Segoe UI's capitals are within 2% at the same em).
             pixel_size = QFontInfo(self._host.font()).pixelSize() or 13
+            size = pixel_size * _line_height_per_em(font_path)
             # Glyphs on whole pixels, as Qt's hinting puts them: ImGui's default subpixel
             # placement smears small text over two pixel columns, at 100% scaling too.
             config = imgui.ImFontConfig()
             config.pixel_snap_h = True
             config.oversample_h = 1
             config.oversample_v = 1
-            imgui.get_io().fonts.add_font_from_file_ttf(font_path, float(pixel_size), config)
+            imgui.get_io().fonts.add_font_from_file_ttf(font_path, size, config)
 
     def _paint(self):
         if self._renderer is None:
