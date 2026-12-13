@@ -68,6 +68,48 @@ class TestShowNonEssentialToggle:
         assert sidebar.table.show_non_essential is False
 
 
+class TestShowHiddenReachesTheFilter:
+    """System Logs opens with show_hidden=True; its modules are all non-essential, so a filter that
+    missed the flag showed nothing once enabled."""
+
+    def _hidden_module(self, id_registry):
+        m = id_registry.get_device("esp32").get_module("hidden", essential=False)
+        m.set_essential(False)
+        return m
+
+    def test_constructed_with_show_hidden_passes_non_essential_modules(self, qapp, qtbot, id_registry, log_filter):
+        hidden = self._hidden_module(id_registry)
+        gui_context = type("FakeGuiContext", (), {"id_registry": id_registry})()
+        w = ModuleFilterSidebar(gui_context, log_filter, show_hidden=True)
+        qtbot.addWidget(w)
+
+        w.action_enable.setChecked(True)
+
+        enabled, mask = w.get_filter()
+        assert enabled is True
+        assert mask[hidden.id] != LogLevel.OFF.value
+
+    def test_restored_show_hidden_passes_non_essential_modules(self, qapp, qtbot, id_registry, log_filter):
+        hidden = self._hidden_module(id_registry)
+        gui_context = type("FakeGuiContext", (), {"id_registry": id_registry})()
+        w = ModuleFilterSidebar(gui_context, log_filter, show_hidden=True)
+        qtbot.addWidget(w)
+
+        w.restore_state({"enabled": True, "show_non_essential": True, "module_filters": {}})
+        w.sync_modules()
+
+        _, mask = w.get_filter()
+        assert mask[hidden.id] != LogLevel.OFF.value
+
+    def test_without_show_hidden_non_essential_modules_stay_off(self, sidebar, id_registry):
+        hidden = self._hidden_module(id_registry)
+
+        sidebar.action_enable.setChecked(True)
+
+        _, mask = sidebar.get_filter()
+        assert mask[hidden.id] == LogLevel.OFF.value
+
+
 class TestSearchBox:
     def test_typing_filters_the_table_after_the_debounce(self, sidebar, qtbot, id_registry):
         a_b = id_registry.get_device("esp32").get_module("a.b")

@@ -45,6 +45,9 @@ class ModuleFilterSidebar(QWidget):
         self.action_show_non_essential.setCheckable(True)
         self.action_show_non_essential.setChecked(show_hidden)
         self.action_show_non_essential.toggled.connect(self._on_show_non_essential_toggled)
+        # setChecked above ran before the connect, so the filter would still drop non-essential
+        # modules (every System Logs module) once the user enables it.
+        self.log_filter.set_show_hidden(show_hidden)
 
         # Just the glyph in a fixed slot: the search box shares this row, and a full "Sync Paused"
         # label appearing on hover would squeeze it or push it into the toolbar's overflow menu.
@@ -106,6 +109,8 @@ class ModuleFilterSidebar(QWidget):
         show_hidden = state.get("show_non_essential", False)
         self.action_show_non_essential.setChecked(show_hidden)
         self.table.set_show_non_essential(show_hidden)
+        # setChecked emits nothing when the value is unchanged, so set the filter directly.
+        self.log_filter.set_show_hidden(show_hidden)
 
         self.log_filter.restore_state(state.get("module_filters", {}))
 
