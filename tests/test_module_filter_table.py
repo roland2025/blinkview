@@ -186,3 +186,67 @@ class TestResetAll:
 
         assert tlf.enabled_mask[a_id]
         assert tlf.level_mask[a_id] == LogLevel.ALL.value
+
+
+class TestSetAllEnabled:
+    def test_disable_all_turns_every_module_off_and_keeps_levels(self, unconstrained_filter):
+        tlf, id_registry = unconstrained_filter
+        mods = id_registry.get_device("esp32").path_lookup
+        ids = [mods[p].id for p in ("a", "a.b", "c")]
+        tlf.set_module_level(ids[0], LogLevel.ERROR)
+
+        tlf.set_all_enabled(False)
+
+        assert not tlf.enabled_mask[ids].any()
+        assert (tlf.filter_mask[ids] == LogLevel.OFF.value).all()
+        assert tlf.level_mask[ids[0]] == LogLevel.ERROR.value
+
+    def test_enable_all_restores_each_modules_own_level(self, unconstrained_filter):
+        tlf, id_registry = unconstrained_filter
+        mods = id_registry.get_device("esp32").path_lookup
+        a_id, c_id = mods["a"].id, mods["c"].id
+        tlf.set_module_level(a_id, LogLevel.ERROR)
+        tlf.set_all_enabled(False)
+
+        tlf.set_all_enabled(True)
+
+        assert tlf.filter_mask[a_id] == LogLevel.ERROR.value
+        assert tlf.filter_mask[c_id] == LogLevel.ALL.value
+
+    def test_module_registered_after_disable_all_starts_disabled(self, unconstrained_filter):
+        tlf, id_registry = unconstrained_filter
+        tlf.set_all_enabled(False)
+
+        late = id_registry.get_device("late_dev", essential=True).get_module("x")
+        tlf.sync_modules()
+
+        assert not tlf.enabled_mask[late.id]
+        assert tlf.filter_mask[late.id] == LogLevel.OFF.value
+
+    def test_emits_filter_changed_only_on_a_change(self, unconstrained_filter):
+        tlf, _ = unconstrained_filter
+        emitted = []
+        tlf.filter_changed.connect(lambda: emitted.append(1))
+
+        tlf.set_all_enabled(True)  # already all enabled
+        assert emitted == []
+
+        tlf.set_all_enabled(False)
+        assert emitted == [1]
+
+    def test_constrained_tab_only_touches_its_subtree(self, qapp, id_registry):
+        _, mods = _build_tree(id_registry)
+        constrained = LogFilter(id_registry, filtered_module="esp32.a", filtered_module_children=True)
+        tlf = TempLogFilter(_gui_context(id_registry), constrained)
+        tlf.sync_modules()
+        c_id = mods["c"].id
+        c_before = bool(tlf.enabled_mask[c_id])
+
+        tlf.set_all_enabled(False)
+        assert not tlf.enabled_mask[mods["a"].id]
+        assert not tlf.enabled_mask[mods["b"].id]
+
+        tlf.set_all_enabled(True)
+        assert tlf.enabled_mask[mods["a"].id]
+        assert tlf.enabled_mask[mods["b"].id]
+        assert bool(tlf.enabled_mask[c_id]) == c_before  # outside the tab, untouched

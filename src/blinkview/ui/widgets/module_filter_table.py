@@ -318,6 +318,28 @@ class TempLogFilter(QObject):
         if not np.array_equal(old_mask, self.filter_mask):
             self.filter_changed.emit()
 
+    def set_all_enabled(self, enabled: bool):
+        """Enables or disables every module the tab can show, keeping each one's level."""
+        if m := self.log_filter.filtered_module:
+            # Modules outside the tab's constraint never show, and toggling them would only fill
+            # get_state() with overrides.
+            if self.log_filter.filtered_module_children:
+                self.set_subtree_enabled(m.id, enabled)
+            else:
+                self.set_module_enabled(m.id, enabled)
+            return
+
+        self.sync_modules()
+        old_mask = self.filter_mask.copy()
+        # The whole array, not just the known modules: a device registered later inherits the
+        # choice instead of reappearing.
+        self.enabled_mask[:] = enabled
+        active = self.enabled_mask & (self.show_hidden | self.essential_mask)
+        self.filter_mask[:] = np.where(active, self.level_mask, LogLevel.OFF.value)
+
+        if not np.array_equal(old_mask, self.filter_mask):
+            self.filter_changed.emit()
+
     def reset_all(self):
         old_mask = self.filter_mask.copy()
         is_constrained = self.log_filter.filtered_module is not None
@@ -580,6 +602,18 @@ class ModuleFilterTable(QTableView):
 
         menu.addSeparator()
 
+        all_header = QAction("All modules", self)
+        all_header.setEnabled(False)
+        menu.addAction(all_header)
+
+        action_enable_all = QAction("Enable All", self)
+        action_enable_all.triggered.connect(lambda: self.log_filter.set_all_enabled(True))
+        menu.addAction(action_enable_all)
+
+        action_disable_all = QAction("Disable All", self)
+        action_disable_all.triggered.connect(lambda: self.log_filter.set_all_enabled(False))
+        menu.addAction(action_disable_all)
+
         # Create a submenu for Reset
         reset_menu = menu.addMenu("Global Reset...")
 
@@ -591,6 +625,9 @@ class ModuleFilterTable(QTableView):
 
         # Show the menu at the cursor position
         menu.exec_(self.viewport().mapToGlobal(pos))
+        # The bulk actions change the masks behind the model's back; rows outside the menu's
+        # footprint would keep their old checkboxes until something else repaints them.
+        self.viewport().update()
 
     def set_show_non_essential(self, show: bool):
         self.show_non_essential = show
