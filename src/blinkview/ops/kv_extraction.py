@@ -25,7 +25,7 @@ per output batch - not per row.
 """
 
 from blinkview.core.numba_config import app_njit
-from blinkview.core.types.kv_extraction import KV_MATCH_CONTAINS, KV_MATCH_ENDS_WITH, KvRuleID
+from blinkview.core.types.kv_extraction import KV_ANY_MODULE, KV_MATCH_CONTAINS, KV_MATCH_ENDS_WITH, KvRuleID
 from blinkview.core.types.modules import MODULE_ID_FULL, MODULE_ID_UNKNOWN
 from blinkview.ops.discovery import nb_resolve_module_id
 from blinkview.ops.segments import nb_bundle_push_len
@@ -34,6 +34,7 @@ from blinkview.ops.strings import nb_is_whitespace, nb_to_lower
 CHAR_DQUOTE = 34
 CHAR_SQUOTE = 39
 CHAR_COMMA = 44
+CHAR_DOT = 46
 CHAR_RBRACE = 125
 CHAR_RBRACKET = 93
 
@@ -47,24 +48,31 @@ KV_RULE_POSITIONAL = KvRuleID.POSITIONAL
 
 
 @app_njit(inline="always")
-def nb_write_prefixed_key_lower(tracker, name_prefix_bytes, key_buffer, key_start, key_len):
-    """Writes name_prefix_bytes + lowercased(key_buffer[key_start:key_start+key_len]) into
-    tracker.name_bytes at the tracker's current write frontier (tracker.bytes_cursor[0]) -
-    WITHOUT advancing the cursor itself. nb_resolve_module_id decides whether to claim that span
-    (only if the name turns out to be genuinely new) - same handoff nb_parse_fixed_width_name uses
-    (ops/modules.py). Returns (write_start, total_len); total_len is -1 when the name does not fit
-    the table (a key's length is unbounded, and boundscheck is off)."""
+def nb_write_prefixed_key_lower(
+    tracker, prefix_buffer, prefix_start, prefix_len, add_dot, key_buffer, key_start, key_len
+):
+    """Writes lowercased(prefix_buffer[prefix_start:prefix_start+prefix_len]) + ('.' if add_dot)
+    + lowercased(key_buffer[key_start:key_start+key_len]) into tracker.name_bytes at the tracker's
+    current write frontier (tracker.bytes_cursor[0]) - WITHOUT advancing the cursor itself.
+    nb_resolve_module_id decides whether to claim that span (only if the name turns out to be
+    genuinely new) - same handoff nb_parse_fixed_width_name uses (ops/modules.py). Returns
+    (write_start, total_len); total_len is -1 when the name does not fit the table (a key's length
+    is unbounded, and boundscheck is off)."""
     write_start = tracker.bytes_cursor[0]
-    prefix_len = len(name_prefix_bytes)
-    if write_start + prefix_len + key_len > len(tracker.name_bytes):
+    dot_len = 1 if add_dot else 0
+    total_len = prefix_len + dot_len + key_len
+    if write_start + total_len > len(tracker.name_bytes):
         return write_start, -1
 
     for i in range(prefix_len):
-        tracker.name_bytes[write_start + i] = name_prefix_bytes[i]
+        tracker.name_bytes[write_start + i] = nb_to_lower(prefix_buffer[prefix_start + i])
+    if add_dot:
+        tracker.name_bytes[write_start + prefix_len] = CHAR_DOT
+    key_write = write_start + prefix_len + dot_len
     for i in range(key_len):
-        tracker.name_bytes[write_start + prefix_len + i] = nb_to_lower(key_buffer[key_start + i])
+        tracker.name_bytes[key_write + i] = nb_to_lower(key_buffer[key_start + i])
 
-    return write_start, prefix_len + key_len
+    return write_start, total_len
 
 
 @app_njit(inline="always")
@@ -108,10 +116,28 @@ def nb_find_word_span(buffer, start, end, z_start, y_count):
 
 
 @app_njit(inline="always")
-def nb_extract_key_value_row(in_b, i, cfg, tracker, string_table, out_b, device_id_int):
+def nb_extract_key_value_row(in_b, i, cfg, tracker, string_table, module_names, out_b, device_id_int):
+    """module_names is the global module-name table (IDRegistry.modules_table.bundle()), read only
+    when cfg.name_from_line_module."""
     start = in_b.offsets[i]
     end = start + in_b.lengths[i]
     buffer = in_b.buffer
+
+    # The prefix is read from module_names.buffer or cfg.name_prefix_bytes at the write below, not
+    # through one variable: Numba types the writable and the read-only array apart and won't unify them.
+    name_from_line_module = cfg.name_from_line_module
+    if name_from_line_module:
+        line_module = in_b.modules[i]
+        # A module registered after module_names was bundled: no name to put the keys under yet.
+        if line_module < 0 or line_module >= module_names.count:
+            return True
+        prefix_start = int(module_names.offsets[line_module])
+        prefix_len = int(module_names.lens[line_module])
+        add_dot = prefix_len > 0  # the root module's name is empty: its keys get no leading '.'
+    else:
+        prefix_start = 0
+        prefix_len = len(cfg.name_prefix_bytes)
+        add_dot = False
 
     prefix_bytes = cfg.prefix_bytes
     p_len = len(prefix_bytes)
@@ -130,7 +156,6 @@ def nb_extract_key_value_row(in_b, i, cfg, tracker, string_table, out_b, device_
 
     field_delim_int = cfg.field_delim
     kv_delim_int = cfg.kv_delim
-    name_prefix_bytes = cfg.name_prefix_bytes
 
     chunk_start = start
     kv_pos = -1
@@ -171,9 +196,14 @@ def nb_extract_key_value_row(in_b, i, cfg, tracker, string_table, out_b, device_
 
                 if k_start < k_end and v_start < v_end:
                     key_len = k_end - k_start
-                    write_start, total_len = nb_write_prefixed_key_lower(
-                        tracker, name_prefix_bytes, buffer, k_start, key_len
-                    )
+                    if name_from_line_module:
+                        write_start, total_len = nb_write_prefixed_key_lower(
+                            tracker, module_names.buffer, prefix_start, prefix_len, add_dot, buffer, k_start, key_len
+                        )
+                    else:
+                        write_start, total_len = nb_write_prefixed_key_lower(
+                            tracker, cfg.name_prefix_bytes, prefix_start, prefix_len, add_dot, buffer, k_start, key_len
+                        )
                     target_mod_id = MODULE_ID_FULL  # a name that does not fit: as if the tracker were full
                     if total_len >= 0:
                         target_mod_id = nb_resolve_module_id(
@@ -459,9 +489,9 @@ def nb_extract_dsv_row(in_b, i, cfg, out_b, device_id_int):
 
 
 @app_njit(inline="always")
-def nb_apply_kv_rule(in_b, i, rule_id, cfg, tracker, string_table, out_b, device_id_int):
+def nb_apply_kv_rule(in_b, i, rule_id, cfg, tracker, string_table, module_names, out_b, device_id_int):
     if rule_id == KV_RULE_KEY_VALUE:
-        return nb_extract_key_value_row(in_b, i, cfg, tracker, string_table, out_b, device_id_int)
+        return nb_extract_key_value_row(in_b, i, cfg, tracker, string_table, module_names, out_b, device_id_int)
     elif rule_id == KV_RULE_ANCHOR_WORD:
         return nb_extract_anchor_word_row(in_b, i, cfg, out_b, device_id_int)
     elif rule_id == KV_RULE_JSON_LITE:
@@ -480,14 +510,16 @@ def nb_process_kv_batch(
     rules,
     tracker,
     string_table,
+    module_names,
     out_b,
     device_identity_id,
     system_identity_id,
     device_id_int,
 ):
     """Processes in_b (resuming from state.in_idx[0]) against every rule in `rules` (a flat
-    NumbaList of (module_id, rule_id, config) triples), in ONE call,
-    for as many rows as fit in out_b.
+    NumbaList of (module_id, rule_id, config) triples; module_id KV_ANY_MODULE matches every
+    line), in ONE call, for as many rows as fit in out_b. string_table is the parser's own
+    device's module table (the keys' modules), module_names the global one (the lines' modules).
 
     Returns True if out_b filled up before the whole input batch was consumed (state.in_idx left
     at the first not-yet-processed row, so the caller can flush out_b, acquire a fresh one, and
@@ -515,8 +547,10 @@ def nb_process_kv_batch(
 
             for r in range(n_rules):
                 rule = rules[r]
-                if rule[0] == module_id:
-                    ok = nb_apply_kv_rule(in_b, i, rule[1], rule[2], tracker, string_table, out_b, device_id_int)
+                if rule[0] == module_id or rule[0] == KV_ANY_MODULE:
+                    ok = nb_apply_kv_rule(
+                        in_b, i, rule[1], rule[2], tracker, string_table, module_names, out_b, device_id_int
+                    )
                     if not ok:
                         state.in_idx[0] = i
                         return True

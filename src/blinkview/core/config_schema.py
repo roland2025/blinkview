@@ -197,7 +197,8 @@ def _check_node(factories, config: dict, schema: dict, data: Any, path: str, che
         if len(data) < shortest or (longest is not None and len(data) > longest):
             wanted = f"{shortest}" if shortest == longest else f"{shortest} to {longest or 'any number of'}"
             check.errors.append(f"{path}: {data!r} has {len(data)} characters, expected {wanted}")
-        if schema.get("_module_path"):
+        # An empty name is only valid where it is the field's own default (key_value's any module).
+        if schema.get("_module_path") and not (data == "" and schema.get("default") == ""):
             _check_module_path(config, data, path, check)
     if isinstance(data, (int, float)) and not isinstance(data, bool):
         if "minimum" in schema and data < schema["minimum"]:

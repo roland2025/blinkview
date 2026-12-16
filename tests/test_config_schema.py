@@ -64,7 +64,7 @@ def test_errors_name_the_path_and_what_was_expected(factories):
     config["pipelines"]["pipe_a"]["sources_"] = ["src_gone"]
     config["pipelines"]["pipe_kv"]["rules"] = [
         {"type": "anchor_word", "module_name": "a.battery", "match": "anywhere"},
-        {"type": "key_value"},
+        {"type": "anchor_word", "module_suffix": "vbat", "pattern": "Vbat:"},
         "not a rule",
     ]
     config["central"] = {"enabled": "yes", "type": "default"}
@@ -112,6 +112,21 @@ def test_a_rule_module_needs_its_device_and_a_device_some_pipeline_logs_as(facto
     )
 
 
+def test_a_key_value_rule_without_a_module_reads_every_module(factories):
+    """Only key_value may leave module_name empty; an empty name elsewhere is still an error."""
+    config = _config()
+    config["pipelines"]["pipe_kv"]["rules"] = [
+        {"type": "key_value"},
+        {"type": "key_value", "module_name": ""},
+        {"type": "anchor_word", "module_name": "", "module_suffix": "vbat", "pattern": "Vbat:"},
+    ]
+
+    assert check_config(factories, config) == (
+        ["/pipelines/pipe_kv/rules/2/module_name: '' is not a 'device.module' name, e.g. 'board.app.battery'"],
+        [],
+    )
+
+
 def test_a_delimiter_is_one_character(factories):
     config = _config()
     config["pipelines"]["pipe_kv"]["rules"] = [
@@ -155,13 +170,16 @@ def test_a_by_id_root_added_whole_names_its_entries():
 
 
 @pytest.mark.parametrize(
-    "text, seconds", [("60s", 60.0), ("5m", 300.0), ("1h", 3600.0), ("10", 10.0), (" 2M ", 120.0), ("5 min", None), (5, None)]
+    "text, seconds",
+    [("60s", 60.0), ("5m", 300.0), ("1h", 3600.0), ("10", 10.0), (" 2M ", 120.0), ("5 min", None), (5, None)],
 )
 def test_plot_duration(text, seconds):
     assert parse_plot_duration(text) == seconds
 
 
-@pytest.mark.parametrize("text, hz", [("30 Hz", 30), ("1hz", 1), ("60", 60), ("0 Hz", None), ("fast", None), (30, None)])
+@pytest.mark.parametrize(
+    "text, hz", [("30 Hz", 30), ("1hz", 1), ("60", 60), ("0 Hz", None), ("fast", None), (30, None)]
+)
 def test_plot_rate(text, hz):
     # 0 Hz has no redraw interval: the plot would divide by it
     assert parse_plot_rate_hz(text) == hz

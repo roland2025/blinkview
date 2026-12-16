@@ -20,7 +20,13 @@ from blinkview.core.factory_category_registry import register_factory_category
 from blinkview.core.numpy_batch_manager import PooledLogBatch
 from blinkview.core.system_context import SystemContext
 from blinkview.core.types.empty import EMPTY_BYTES_RO, EMPTY_ID
-from blinkview.core.types.kv_extraction import EmptyKvRuleConfig, KvExtractState, KvRuleConfig, KvRuleID
+from blinkview.core.types.kv_extraction import (
+    KV_ANY_MODULE,
+    EmptyKvRuleConfig,
+    KvExtractState,
+    KvRuleConfig,
+    KvRuleID,
+)
 from blinkview.core.types.modules import MODULE_ID_UNKNOWN, MODULE_TEMP_ID_BASE, ModuleTrackerState
 from blinkview.core.warmup_registry import register_warmup
 from blinkview.ops.kv_extraction import nb_process_kv_batch
@@ -90,7 +96,15 @@ class ExtractionRuleFactory(BaseFactory[ExtractionRule]):
     pass
 
 
-@configuration_property("module_name", **_MATCH_MODULE)
+@configuration_property(
+    "module_name",
+    **{
+        **_MATCH_MODULE,
+        "required": False,
+        "default": "",
+        "description": _MATCH_MODULE["description"] + " Empty: every module of the pipelines in `sources_`.",
+    },
+)
 @configuration_property(
     "module_suffix",
     type="string",
@@ -98,7 +112,7 @@ class ExtractionRuleFactory(BaseFactory[ExtractionRule]):
     ui_order=10,
     title="Module Name Suffix",
     description="The module the keys are put under, in this pipeline's device and without a device in front: "
-    "'power' gives 'power.vbat'. Empty: the matched module's own name ('app.battery.vbat').",
+    "'power' gives 'power.vbat'. Empty: the module of the line, without its device ('app.battery.vbat').",
 )
 @configuration_property(
     "prefix_strip",
@@ -137,7 +151,10 @@ and a value in quotes may contain the field delimiter. The keys need not be know
 
 Example, in a pipeline named 'kv', with module_name 'board.app.battery':
     line:   vbat=3.71 soc=82 state="on charge"
-    gives:  device 'kv', app.battery.vbat = 3.71, app.battery.soc = 82, app.battery.state = on charge"""
+    gives:  device 'kv', app.battery.vbat = 3.71, app.battery.soc = 82, app.battery.state = on charge
+
+With module_name empty, every line of every module is read, and each key goes under the module of its
+line: 'board.app.motor: rpm=1200' gives app.motor.rpm = 1200."""
 
     # The only rule type needing a per-row dynamic module lookup - the key text (and therefore the
     # target submodule) varies per row, so it's resolved at kernel time via the shared discovery
@@ -148,13 +165,17 @@ Example, in a pipeline named 'kv', with module_name 'board.app.battery':
     kv_delimiter: str
 
     def bundle(self) -> tuple[int, int, KvRuleConfig]:
-        resolve_module = self.shared.id_registry.resolve_module
-
-        parent_mod = resolve_module(self.module_name)
-        base_mod_id = parent_mod.id
-
         suffix = self.module_suffix.strip() or None
-        name_prefix = f"{suffix}." if suffix else f"{parent_mod.name}."
+        name_from_line_module = False
+
+        if self.module_name.strip():
+            parent_mod = self.shared.id_registry.resolve_module(self.module_name)
+            base_mod_id = parent_mod.id
+            name_prefix = f"{suffix}." if suffix else f"{parent_mod.name}."
+        else:
+            base_mod_id = KV_ANY_MODULE
+            name_prefix = f"{suffix}." if suffix else ""
+            name_from_line_module = suffix is None
 
         field_delim = self.field_delimiter.encode("ascii")
         kv_delim = self.kv_delimiter.encode("ascii")
@@ -166,7 +187,8 @@ Example, in a pipeline named 'kv', with module_name 'board.app.battery':
             field_delim=field_delim_int,
             kv_delim=kv_delim_int,
             prefix_bytes=_ascii_bytes_ro(self.prefix_strip) if self.prefix_strip else EMPTY_BYTES_RO,
-            name_prefix_bytes=_ascii_bytes_ro(name_prefix.lower()),
+            name_prefix_bytes=_ascii_bytes_ro(name_prefix.lower()) if name_prefix else EMPTY_BYTES_RO,
+            name_from_line_module=name_from_line_module,
         )
 
         return base_mod_id, KvRuleID.KEY_VALUE, cfg
@@ -497,8 +519,8 @@ module_suffix 'app.state':
     required=True,
     ui_order=10,
     title="Polymorphic Parsing Rules",
-    description="Each rule reads the lines of one module and says how values are taken out of them. Every rule "
-    "whose module matches a line is applied to it.",
+    description="Each rule reads the lines of one module (or, a key_value rule without module_name, of every "
+    "module) and says how values are taken out of them. Every rule whose module matches a line is applied to it.",
     items={
         "type": "object",
         "_factory": FactoryCategory.KEY_VALUE_RULE,
@@ -515,7 +537,8 @@ class MultiRuleKeyValueParser(BaseParser):
     __doc__ = """Takes values out of the log lines of other pipelines and logs each as a module of its own.
 
 * Reads the parsed lines of the pipelines in `sources_`; the lines themselves stay as they are.
-* Each rule reads one module's lines, named as 'device.module'. The rule types (category `key_value_rule`):
+* Each rule reads one module's lines, named as 'device.module' (a `key_value` rule without one reads every
+  module's). The rule types (category `key_value_rule`):
   `key_value` for key=value pairs, `anchor_word` and `positional` for a word at a fixed place, `dsv` for
   delimiter-separated fields.
 * The values are logged under this pipeline's `name` as their device. Give it a name no other pipeline has:
@@ -644,6 +667,10 @@ class MultiRuleKeyValueParser(BaseParser):
             # earlier in this same run() loop is visible to the very next kernel call.
             return device_identity.modules_table.bundle()
 
+        # Refetched per call like the string table: an any-module key_value rule names keys after
+        # modules the source pipelines register while this one runs.
+        global_module_names = self.shared.id_registry.modules_table
+
         speed_out = Speedometer(logger=self.logger.stats_child("stats_out"))
         tuner_out = ThroughputAutoTuner(speed_out, logger=self.logger.stats_child("tuner_out"))
 
@@ -706,6 +733,7 @@ class MultiRuleKeyValueParser(BaseParser):
                             rules,
                             tracker,
                             current_string_table(),
+                            global_module_names.bundle(),
                             batch_out.bundle,
                             device_identity_id,
                             system_identity_id,
@@ -757,6 +785,7 @@ class MultiRuleKeyValueParser(BaseParser):
 
         rules_raw = [
             build(KeyValueExtractionRule, module_name="numba.warmup"),
+            build(KeyValueExtractionRule, module_name=""),
             build(
                 AnchorWordExtractionRule,
                 module_name="numba.warmup",
@@ -827,6 +856,7 @@ class MultiRuleKeyValueParser(BaseParser):
                 rules,
                 tracker,
                 device.modules_table.bundle(),
+                helper.registry.modules_table.bundle(),
                 dummy_out.bundle,
                 device.id,
                 helper.registry.get_device("SYSTEM").id,

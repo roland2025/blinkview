@@ -127,7 +127,16 @@ class TestKeyValueNameTableBounds:
         string_table = device.modules_table.bundle()
 
         _base, _rule_id, cfg = rule.bundle()
-        nb_extract_key_value_row(in_batch.bundle, 0, cfg, tracker, string_table, out_batch.bundle, device.id)
+        nb_extract_key_value_row(
+            in_batch.bundle,
+            0,
+            cfg,
+            tracker,
+            string_table,
+            id_registry.modules_table.bundle(),
+            out_batch.bundle,
+            device.id,
+        )
 
         assert (backing[size:] == self.SENTINEL).all()
         values = [msg for msg, _mod in _rows(out_batch)]
@@ -150,7 +159,16 @@ class TestKeyValueExtractionRule:
         base_mod_id, rule_id, cfg = rule.bundle()
         assert rule_id == KvRuleID.KEY_VALUE
 
-        nb_extract_key_value_row(in_batch.bundle, 0, cfg, tracker, string_table, out_batch.bundle, device.id)
+        nb_extract_key_value_row(
+            in_batch.bundle,
+            0,
+            cfg,
+            tracker,
+            string_table,
+            id_registry.modules_table.bundle(),
+            out_batch.bundle,
+            device.id,
+        )
         resolve_temp_ids(tracker, device, out_batch)
 
         rows = _rows(out_batch)
@@ -177,7 +195,16 @@ class TestKeyValueExtractionRule:
         string_table = device.modules_table.bundle()
 
         _base_mod_id, _rule_id, cfg = rule.bundle()
-        nb_extract_key_value_row(in_batch.bundle, 0, cfg, tracker, string_table, out_batch.bundle, device.id)
+        nb_extract_key_value_row(
+            in_batch.bundle,
+            0,
+            cfg,
+            tracker,
+            string_table,
+            id_registry.modules_table.bundle(),
+            out_batch.bundle,
+            device.id,
+        )
         resolve_temp_ids(tracker, device, out_batch)
 
         rows = _rows(out_batch)
@@ -198,7 +225,16 @@ class TestKeyValueExtractionRule:
         string_table = device.modules_table.bundle()
 
         _base_mod_id, _rule_id, cfg = rule.bundle()
-        nb_extract_key_value_row(in_batch.bundle, 0, cfg, tracker, string_table, out_batch.bundle, device.id)
+        nb_extract_key_value_row(
+            in_batch.bundle,
+            0,
+            cfg,
+            tracker,
+            string_table,
+            id_registry.modules_table.bundle(),
+            out_batch.bundle,
+            device.id,
+        )
         resolve_temp_ids(tracker, device, out_batch)
 
         rows = _rows(out_batch)
@@ -223,7 +259,16 @@ class TestKeyValueExtractionRule:
         string_table = device.modules_table.bundle()
 
         _base_mod_id, _rule_id, cfg = rule.bundle()
-        nb_extract_key_value_row(in_batch.bundle, 0, cfg, tracker, string_table, out_batch.bundle, device.id)
+        nb_extract_key_value_row(
+            in_batch.bundle,
+            0,
+            cfg,
+            tracker,
+            string_table,
+            id_registry.modules_table.bundle(),
+            out_batch.bundle,
+            device.id,
+        )
         resolve_temp_ids(tracker, device, out_batch)
 
         rows = _rows(out_batch)
@@ -249,7 +294,16 @@ class TestKeyValueExtractionRule:
         string_table = device.modules_table.bundle()
 
         _base_mod_id, _rule_id, cfg = rule.bundle()
-        nb_extract_key_value_row(in_batch.bundle, 0, cfg, tracker, string_table, out_batch.bundle, device.id)
+        nb_extract_key_value_row(
+            in_batch.bundle,
+            0,
+            cfg,
+            tracker,
+            string_table,
+            id_registry.modules_table.bundle(),
+            out_batch.bundle,
+            device.id,
+        )
         resolve_temp_ids(tracker, device, out_batch)
 
         rows = _rows(out_batch)
@@ -275,9 +329,13 @@ class TestKeyValueExtractionRule:
         _base_mod_id, _rule_id, cfg = rule.bundle()
 
         in1 = _in_batch(pool, "reading=1")
-        nb_extract_key_value_row(in1.bundle, 0, cfg, tracker, string_table, out_batch.bundle, device.id)
+        nb_extract_key_value_row(
+            in1.bundle, 0, cfg, tracker, string_table, id_registry.modules_table.bundle(), out_batch.bundle, device.id
+        )
         in2 = _in_batch(pool, "reading=2")
-        nb_extract_key_value_row(in2.bundle, 0, cfg, tracker, string_table, out_batch.bundle, device.id)
+        nb_extract_key_value_row(
+            in2.bundle, 0, cfg, tracker, string_table, id_registry.modules_table.bundle(), out_batch.bundle, device.id
+        )
 
         rows = _rows(out_batch)
         mods = {mod for _msg, mod in rows}
@@ -707,6 +765,7 @@ class TestWholeBatchSingleKernelCall:
             rules,
             tracker,
             string_table,
+            id_registry.modules_table.bundle(),
             out_batch.bundle,
             device.id,
             id_registry.get_device("SYSTEM").id,
@@ -774,7 +833,16 @@ class TestWholeBatchSingleKernelCall:
 
         while True:
             out_is_full = nb_process_kv_batch(
-                in_batch.bundle, state, rules, tracker, string_table, out_batch.bundle, device.id, system_id, device.id
+                in_batch.bundle,
+                state,
+                rules,
+                tracker,
+                string_table,
+                id_registry.modules_table.bundle(),
+                out_batch.bundle,
+                device.id,
+                system_id,
+                device.id,
             )
             collected.extend(_rows(out_batch))
             if not out_is_full:
@@ -896,6 +964,52 @@ class TestMultiRuleKeyValueParserRealThread:
             parser.stop()
 
         assert subscriber.queue.empty()
+
+    def test_a_key_value_rule_without_a_module_reads_every_module(self, id_registry):
+        """The any-module rule names each key after its line's module, through the real run()
+        loop - which hands the kernel the global module-name table that naming needs."""
+        parser = MultiRuleKeyValueParser()
+        parser.logger = PrintLogger("test.multi_rule_kv_any")
+        parser.shared = self.make_shared(id_registry)
+        device = id_registry.get_device("mrkv_any_dev")
+        parser.local = SimpleNamespace(device_id=device)
+        parser.apply_config({"delay": 20, "rules": [{"type": "key_value"}]})
+        parser.enabled = True
+
+        subscriber = QueueParser()
+        parser.subscribe(subscriber)
+
+        source_device = id_registry.get_device("mrkv_any_source_dev")
+        motor = source_device.get_module("App.Motor")
+        battery = source_device.get_module("app.battery")
+        root = source_device.get_module("")
+
+        pool = parser.shared.array_pool
+        batch = pool.create(PooledLogBatch, 8, 512, has_levels=True, has_modules=True, has_devices=True)
+        batch.insert(1000, 1000, b"rpm=1200 Temp=40", module=motor.id, device=source_device.id)
+        batch.insert(1001, 1001, b"vbat=3.7", module=battery.id, device=source_device.id)
+        batch.insert(1002, 1002, b"no pairs here", module=battery.id, device=source_device.id)
+        batch.insert(1003, 1003, b"up=1", module=root.id, device=source_device.id)
+        batch.insert(1004, 1004, b"own=1", module=device.get_module("x").id, device=device.id)
+        parser.put(batch)
+
+        parser.start()
+        try:
+            rows = drain(subscriber.queue, count=4)
+            time.sleep(0.1)  # a fifth row (the parser's own device) would show up by now
+        finally:
+            parser.stop()
+
+        rows += drain(subscriber.queue, count=1, timeout=0.0)
+        name_of = {
+            device.get_module(name).id: name for name in ("app.motor.rpm", "app.motor.temp", "app.battery.vbat", "up")
+        }
+        assert sorted((name_of.get(module, module), msg) for msg, module in rows) == [
+            ("app.battery.vbat", b"3.7"),
+            ("app.motor.rpm", b"1200"),
+            ("app.motor.temp", b"40"),
+            ("up", b"1"),
+        ]
 
     def test_multiple_rules_across_multiple_rows_in_one_go(self, id_registry):
         """Real end-to-end thread test with several rows spanning different configured rules,
@@ -1037,6 +1151,7 @@ class TestDocumentedExamples:
             parser._build_rules_list(),
             parser._tracker_state,
             device.modules_table.bundle(),
+            id_registry.modules_table.bundle(),
             out_batch.bundle,
             device.id,
             id_registry.get_device("SYSTEM").id,

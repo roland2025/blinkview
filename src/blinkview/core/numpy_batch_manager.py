@@ -73,7 +73,7 @@ class PooledLogBatch:
         # size/msg_cursor are built eagerly, for every batch: they are always *owned* 1-element
         # arrays (_from_cold_handles builds them with np.array([...])), never mmap views, and
         # there are ~100 .size/len() call sites plus per-row capacity checks in
-        # parsers/key_value.py and parsers/module_gen.py, which clears the ~450-550 ns build
+        # parsers/module_gen.py, which clears the ~450-550 ns build
         # cost several times over.
         #
         # sequences/timestamps are built lazily, on the first note_appended_rows(), and lazily is

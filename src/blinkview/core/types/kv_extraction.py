@@ -29,6 +29,10 @@ class KvRuleID:
     POSITIONAL = 4
 
 
+# A rule's module id that matches a line of any module (a KEY_VALUE rule left without module_name).
+# Real module ids start at 0.
+KV_ANY_MODULE = -1
+
 # Match modes for ANCHOR_WORD's pattern test - mirrors AnchorWordExtractionRule.match's enum.
 KV_MATCH_STARTS_WITH = 0
 KV_MATCH_ENDS_WITH = 1
@@ -46,6 +50,9 @@ class KvRuleConfig(NamedTuple):
     # KEY_VALUE only: "parent." or "suffix." bytes prepended (lowercase) to an extracted key
     # before hashing it against the module registry - see nb_write_prefixed_key_lower.
     name_prefix_bytes: np.ndarray = EMPTY_BYTES_RO
+    # KEY_VALUE only: name each key under the line's own module ("<module>.<key>") instead of
+    # name_prefix_bytes - an any-module rule has no single parent to put in a static prefix.
+    name_from_line_module: bool = False
     # ANCHOR_WORD: the pattern to match against; JSON_LITE: the `"key":` search bytes;
     # DSV: the optional "startswith" signature bytes.
     pattern_bytes: np.ndarray = EMPTY_BYTES_RO
