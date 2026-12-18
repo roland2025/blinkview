@@ -151,8 +151,15 @@ _WATCH_ENTRIES_DESCRIPTION = (
     "`row` (`label`, `modules`: a list of 'device.module' names as `list_modules` gives them, joined with "
     "a dot - the row shows their latest value), `section` (`label`: a heading), `button` (`label`, "
     "`command_payload`: text sent when clicked, `target_device`: a source id), and `group_start` "
-    "(`label`) ... `group_end` around buttons that belong together. Every entry but a section has a "
-    "`key`, any string unique within the watch."
+    "(`label`) ... `group_end` around buttons that belong together. Controls send `command_payload` "
+    "with `{value}` (or `{value:.2f}`, `{value:#x}`: a Python format spec) replaced by the picked value: "
+    "`slider` (`min`, `max`, `step` - a step of 1 gives integers, 0.05 two decimals -, `default`, "
+    "`unit`, `live`: true sends while dragging instead of on release, `log_scale`, `number_only`: a "
+    "number box with Send instead of a slider), `toggle` (`on_value`/`off_value`, default '1'/'0') "
+    "and `choice` (`options`: [{`label`, `value`}]). Each takes `target_device` and `readback`: a "
+    "'device.module' whose latest value the device reports - the control shows it and follows it "
+    "when the user leaves it alone. Toggles and choices may sit in a button group. Every entry but a "
+    "section has a `key`, any string unique within the watch."
 )
 _SOURCE_PROPERTY = {
     "type": "string",

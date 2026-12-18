@@ -54,7 +54,15 @@ _NO_FILE_EDIT_HINT = (
 _VIEW_ROOTS = {"watch": WATCHES_ROOT, "plot": PLOTS_ROOT}
 
 # Key prefixes of the watch entries that need a key, as the watch window generates them.
-_WATCH_KEY_PREFIXES = {"row": "row", "button": "btn", "group_start": "grp_start", "group_end": "grp_end"}
+_WATCH_KEY_PREFIXES = {
+    "row": "row",
+    "button": "btn",
+    "group_start": "grp_start",
+    "group_end": "grp_end",
+    "slider": "sld",
+    "toggle": "tgl",
+    "choice": "chc",
+}
 
 # `post`: the most `values` one call may log, and the levels it takes by name.
 MAX_POST_VALUES = 50

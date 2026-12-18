@@ -1074,6 +1074,29 @@ def test_create_watch_writes_the_watch_and_opens_it(registry, run_dir, gui):
     assert len(gui.opened) == 2
 
 
+def test_create_watch_takes_sliders_toggles_and_choices(registry, run_dir, gui):
+    created = _call(
+        run_dir,
+        "create_watch",
+        name="Tuning",
+        entries=[
+            {"type": "slider", "label": "PWM", "command_payload": "pwm {value}", "min": 0, "max": 100, "unit": "%"},
+            {"type": "group_start", "label": "Panel"},
+            {"type": "toggle", "label": "LED", "on_value": "led on", "off_value": "led off"},
+            {"type": "choice", "label": "Mode", "options": [{"label": "Idle", "value": "0"}, "boost"]},
+            {"type": "group_end"},
+        ],
+        open=False,
+    )
+    assert created["applied"] is True and created["warnings"] == []
+    entries = json.loads((gui.config.filepath).read_text())["watches"][created["id"]]["entries"]
+    keys = [e["key"] for e in entries]
+    assert keys[0].startswith("sld_") and keys[2].startswith("tgl_") and keys[3].startswith("chc_")
+
+    with pytest.raises(AgentApiError, match="must be below 'max'"):
+        _call(run_dir, "create_watch", name="Bad", entries=[{"type": "slider", "label": "S", "min": 5, "max": 1}])
+
+
 def test_a_watch_is_edited_by_patch_and_bad_edits_are_refused(registry, run_dir, gui):
     watch_id = _call(run_dir, "create_watch", name="Motor", entries=[{"label": "State", "modules": ["board.log"]}])[
         "id"

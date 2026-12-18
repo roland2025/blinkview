@@ -40,14 +40,42 @@ GUI_ROOTS = (WATCHES_ROOT, PLOTS_ROOT)
 _BY_ID_ROOTS = frozenset([*GUI_ROOTS, *(root for root, (_category, by_id) in CONFIG_ROOTS.items() if by_id)])
 
 # What each kind of watch entry needs (ui/widgets/TelemetryWatch.py reads these without a default)
-# and may also have. A row shows the latest value of its modules; a button sends a command.
+# and may also have. A row shows the latest value of its modules; a button sends a command; a
+# slider, toggle or choice sends its command with the picked value in it (wiki:plans/watch-controls.md).
+_CONTROL_FIELDS = ("command_payload", "target_device", "readback", "value")
 WATCH_ENTRY_FIELDS = {
     "section": (("label",), ("collapsed",)),
     "row": (("key", "label"), ("modules", "is_expanded")),
     "button": (("key", "label"), ("command_payload", "target_device")),
     "group_start": (("key",), ("label",)),
     "group_end": (("key",), ()),
+    "slider": (
+        ("key", "label"),
+        (*_CONTROL_FIELDS, "min", "max", "step", "default", "unit", "live", "log_scale", "mode", "number_only"),
+    ),
+    "toggle": (("key", "label"), (*_CONTROL_FIELDS, "on_value", "off_value")),
+    "choice": (("key", "label"), (*_CONTROL_FIELDS, "options")),
 }
+# The JSON types of the control fields; `value` depends on the kind.
+_CONTROL_FIELD_TYPES = {
+    "command_payload": "string",
+    "target_device": "string",
+    "readback": "string",
+    "min": "number",
+    "max": "number",
+    "step": "number",
+    "default": "number",
+    "unit": "string",
+    "live": "boolean",
+    "log_scale": "boolean",
+    "mode": "string",
+    "number_only": "boolean",
+    "on_value": "string",
+    "off_value": "string",
+    "options": "array",
+}
+_CONTROL_VALUE_TYPES = {"slider": "number", "toggle": "boolean", "choice": "string"}
+SLIDER_MODES = ("slider", "number")
 
 # The fields of a saved plot view (ui/widgets/plotter.py restores these) and their JSON types.
 # A view may leave any of them out but `name`: the plot ignores a view without one.
@@ -396,6 +424,47 @@ def for_agent(schema: Any) -> Any:
     return schema
 
 
+def _check_control(entry: dict, kind: str, path: str, check: ConfigCheck, known_modules) -> None:
+    """A slider's, toggle's or choice's fields: what the watch window would otherwise drop
+    silently or draw wrong."""
+    for field, value in entry.items():
+        expected = _CONTROL_VALUE_TYPES[kind] if field == "value" else _CONTROL_FIELD_TYPES.get(field)
+        if expected is not None and value is not None and not _matches_type(expected, value):
+            check.errors.append(f"{path}/{field}: expected {expected}, got {_describe(value)}")
+
+    readback = entry.get("readback")
+    if isinstance(readback, str) and readback:
+        _check_module_names([readback], f"{path}/readback", check, known_modules)
+
+    if kind == "slider":
+        low, high, step = entry.get("min", 0), entry.get("max", 100), entry.get("step", 1)
+        numbers = all(_matches_type("number", v) for v in (low, high, step))
+        if numbers and step <= 0:
+            check.errors.append(f"{path}/step: must be above 0, got {step!r}")
+        if numbers and low >= high:
+            check.errors.append(f"{path}: 'min' ({low!r}) must be below 'max' ({high!r})")
+        if numbers and entry.get("log_scale") is True and low <= 0:
+            check.errors.append(f"{path}: a log_scale slider needs 'min' above 0, got {low!r}")
+        mode = entry.get("mode")
+        if isinstance(mode, str) and mode not in SLIDER_MODES:
+            check.errors.append(f"{path}/mode: expected one of {', '.join(SLIDER_MODES)}, got {mode!r}")
+    elif kind == "choice":
+        options = entry.get("options", [])
+        if not isinstance(options, list):
+            check.errors.append(f"{path}/options: expected an array, got {_describe(options)}")
+            return
+        for index, option in enumerate(options):
+            if isinstance(option, str):
+                continue  # its own label and value
+            if not (isinstance(option, dict) and isinstance(option.get("value"), str)):
+                check.errors.append(
+                    f"{path}/options/{index}: expected a string or an object with a string 'value' "
+                    f"(and 'label'), got {_describe(option)}"
+                )
+            elif "label" in option and not isinstance(option["label"], str):
+                check.errors.append(f"{path}/options/{index}/label: expected string, got {_describe(option['label'])}")
+
+
 def check_watches(config: dict, known_modules=None) -> ConfigCheck:
     """The watch lists of a GUI config: what the watch window needs to load them. A row's
     module that is not in `known_modules` ('device.module' names) is a warning - it may only
@@ -462,6 +531,8 @@ def check_watches(config: dict, known_modules=None) -> ConfigCheck:
                     for module in modules:
                         if module not in known_modules:
                             check.warnings.append(f"{entry_path}: no module '{module}' has logged in this session")
+            elif kind in _CONTROL_VALUE_TYPES:
+                _check_control(entry, kind, entry_path, check, known_modules)
         if open_groups:
             check.errors.append(f"{path}/entries: {open_groups} group_start without a group_end")
     return check

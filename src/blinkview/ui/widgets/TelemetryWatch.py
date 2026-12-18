@@ -14,6 +14,7 @@ from qtpy.QtCore import QMimeData, QRect, QSize, Qt, QTimer, Signal
 from qtpy.QtGui import QAction, QColor, QCursor, QDrag, QFont, QPainter, QPalette, QPen, QPixmap
 from qtpy.QtWidgets import (
     QApplication,
+    QCheckBox,
     QComboBox,
     QFrame,
     QGridLayout,
@@ -40,6 +41,14 @@ from blinkview.ui.gui_context import GUIContext
 from blinkview.ui.widget_registry import register_widget_factory
 from blinkview.ui.widgets.config.style_config import StyleConfig
 from blinkview.ui.widgets.message_box import MessageBox
+from blinkview.ui.widgets.watch_controls import (
+    ChoiceControl,
+    ControlRuntime,
+    ModuleDropLineEdit,
+    SliderControl,
+    ToggleControl,
+)
+from blinkview.utils.command_template import CommandTemplateError, render_command, value_decimals
 from blinkview.utils.generate_id import generate_id
 
 
@@ -336,6 +345,207 @@ class GroupEndEntry(TelemetryEntry):
         pass
 
 
+def _number_field(data: dict, key: str, default):
+    value = data.get(key, default)
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return default
+    return value
+
+
+def _string_field(data: dict, key: str, default: str = "") -> str:
+    value = data.get(key, default)
+    return value if isinstance(value, str) else default
+
+
+def _bool_field(data: dict, key: str, default: bool = False) -> bool:
+    value = data.get(key, default)
+    return value if isinstance(value, bool) else default
+
+
+def _choice_options(raw) -> list:
+    """A choice's options as [{label, value}] strings; a bare string is its own label."""
+    options = []
+    for option in raw if isinstance(raw, list) else []:
+        if isinstance(option, dict) and "value" in option:
+            value = str(option["value"])
+            options.append({"label": str(option.get("label") or value), "value": value})
+        elif isinstance(option, (str, int, float)) and not isinstance(option, bool):
+            options.append({"label": str(option), "value": str(option)})
+    return options
+
+
+def parse_choice_options(text: str) -> list:
+    """'Idle=0, Run=1, Boost' (the edit card's field) -> options; 'Boost' is its own value."""
+    options = []
+    for part in text.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        label, sep, value = part.partition("=")
+        label, value = label.strip(), value.strip()
+        options.append({"label": label or value, "value": value if sep else label})
+    return options
+
+
+def format_choice_options(options: list) -> str:
+    return ", ".join(o["label"] if o["label"] == o["value"] else f"{o['label']}={o['value']}" for o in options)
+
+
+@dataclass(slots=True)
+class ControlEntry(TelemetryEntry):
+    """What sliders, toggles and choices share: a command template the picked value goes into,
+    the device it goes to, and an optional module whose latest value the device reports back.
+    See wiki:plans/watch-controls.md."""
+
+    label: str
+    key: str = ""
+    command_payload: str = ""
+    target_device: str = ""
+    readback: str = ""  # 'device.module'
+
+    readback_module: Optional[ModuleIdentity] = None
+    control: Optional[QWidget] = None
+    runtime: ControlRuntime = field(default_factory=ControlRuntime)
+
+    def _common_dict(self) -> dict:
+        return {
+            "type": self.type,
+            "key": self.key,
+            "label": self.label,
+            "command_payload": self.command_payload,
+            "target_device": self.target_device,
+            "readback": self.readback,
+        }
+
+    @staticmethod
+    def _common_kwargs(data: dict) -> dict:
+        return {
+            "key": _string_field(data, "key"),
+            "label": _string_field(data, "label"),
+            "command_payload": _string_field(data, "command_payload"),
+            "target_device": _string_field(data, "target_device"),
+            "readback": _string_field(data, "readback"),
+        }
+
+    def clear_widgets(self):
+        self.control = None
+
+
+@dataclass(slots=True)
+class SliderEntry(ControlEntry):
+    min_value: float = 0
+    max_value: float = 100
+    step: float = 1
+    default: Optional[float] = None
+    value: Optional[float] = None  # the last value sent
+    unit: str = ""
+    live: bool = False
+    log_scale: bool = False
+    mode: str = "slider"  # or "number": the ⇄ switch
+    number_only: bool = False
+    type: str = "slider"
+
+    def __post_init__(self):
+        if not self.key:
+            self.key = generate_id("sld")
+
+    def decimals(self) -> int:
+        return value_decimals(self.step, self.min_value, self.max_value)
+
+    def to_dict(self) -> dict:
+        data = self._common_dict()
+        data.update(
+            {
+                "min": self.min_value,
+                "max": self.max_value,
+                "step": self.step,
+                "unit": self.unit,
+                "live": self.live,
+                "log_scale": self.log_scale,
+                "mode": self.mode,
+                "number_only": self.number_only,
+            }
+        )
+        if self.default is not None:
+            data["default"] = self.default
+        if self.value is not None:
+            data["value"] = self.value
+        return data
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "SliderEntry":
+        mode = _string_field(data, "mode", "slider")
+        return cls(
+            **cls._common_kwargs(data),
+            min_value=_number_field(data, "min", 0),
+            max_value=_number_field(data, "max", 100),
+            step=_number_field(data, "step", 1),
+            default=_number_field(data, "default", None),
+            value=_number_field(data, "value", None),
+            unit=_string_field(data, "unit"),
+            live=_bool_field(data, "live"),
+            log_scale=_bool_field(data, "log_scale"),
+            mode=mode if mode in ("slider", "number") else "slider",
+            number_only=_bool_field(data, "number_only"),
+        )
+
+
+@dataclass(slots=True)
+class ToggleEntry(ControlEntry):
+    on_value: str = "1"
+    off_value: str = "0"
+    value: bool = False  # the last state sent
+    type: str = "toggle"
+
+    def __post_init__(self):
+        if not self.key:
+            self.key = generate_id("tgl")
+
+    def to_dict(self) -> dict:
+        data = self._common_dict()
+        data.update({"on_value": self.on_value, "off_value": self.off_value, "value": self.value})
+        return data
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "ToggleEntry":
+        return cls(
+            **cls._common_kwargs(data),
+            on_value=_string_field(data, "on_value", "1"),
+            off_value=_string_field(data, "off_value", "0"),
+            value=_bool_field(data, "value"),
+        )
+
+
+@dataclass(slots=True)
+class ChoiceEntry(ControlEntry):
+    options: list = field(default_factory=list)  # [{"label": ..., "value": ...}]
+    value: Optional[str] = None  # the last value sent
+    type: str = "choice"
+
+    def __post_init__(self):
+        if not self.key:
+            self.key = generate_id("chc")
+
+    def to_dict(self) -> dict:
+        data = self._common_dict()
+        data["options"] = [dict(o) for o in self.options]
+        if self.value is not None:
+            data["value"] = self.value
+        return data
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "ChoiceEntry":
+        value = data.get("value")
+        return cls(
+            **cls._common_kwargs(data),
+            options=_choice_options(data.get("options")),
+            value=None if value is None or isinstance(value, bool) else str(value),
+        )
+
+
+CONTROL_ENTRY_TYPES = {"slider": SliderEntry, "toggle": ToggleEntry, "choice": ChoiceEntry}
+
+
 class HighlightingContainer(QWidget):
     """Lightweight layout container that supports a single-row geometric overlay."""
 
@@ -591,10 +801,22 @@ class TelemetryWatch(QWidget):
         self.add_button_group_action = QAction("+ Button Group", self)
         self.add_button_group_action.triggered.connect(self.prompt_add_button_group)
 
+        self.add_slider_action = QAction("+ Slider", self)
+        self.add_slider_action.triggered.connect(self.prompt_add_slider)
+
+        self.add_toggle_action = QAction("+ Toggle", self)
+        self.add_toggle_action.triggered.connect(self.prompt_add_toggle)
+
+        self.add_choice_action = QAction("+ Choice", self)
+        self.add_choice_action.triggered.connect(self.prompt_add_choice)
+
         self.edit_toolbar.addAction(self.add_section_action)
         self.edit_toolbar.addAction(self.add_row_action)
         self.edit_toolbar.addAction(self.add_button_action)
         self.edit_toolbar.addAction(self.add_button_group_action)
+        self.edit_toolbar.addAction(self.add_slider_action)
+        self.edit_toolbar.addAction(self.add_toggle_action)
+        self.edit_toolbar.addAction(self.add_choice_action)
 
         # Edit Toggle Action
         self.edit_action = QAction("✎ Edit", self)
@@ -618,6 +840,9 @@ class TelemetryWatch(QWidget):
         self.main_layout.addWidget(self.scroll_area)
 
         self.entries: List = []
+        # The config a control's value-only save sent: its echo needs no rebuild (see
+        # _save_control_value).
+        self._quiet_echo: Optional[dict] = None
 
         self.prev_apply = 0.0
 
@@ -1164,6 +1389,48 @@ class TelemetryWatch(QWidget):
                 current_layout_row += 1
                 continue
 
+            elif isinstance(entry, ControlEntry):
+                if is_hidden:
+                    continue
+
+                if self.edit_mode:
+                    handle = DragHandle(current_layout_row, self)
+                    self.layout.addWidget(handle, current_layout_row, 0)
+                    lbl = QLineEdit(entry.label)
+                    lbl.setStyleSheet(
+                        "QLineEdit { color: #66cc99; font-weight: bold; background: transparent; border: none;"
+                        " border-bottom: 1px solid #444; margin-left: "
+                        + ("15px;" if in_button_group else "0px;")
+                        + " } QLineEdit:focus { border-bottom: 1px solid #66cc99; }"
+                    )
+                    lbl.textEdited.connect(lambda text, e=entry: setattr(e, "label", text))
+                    self.layout.addWidget(lbl, current_layout_row, 1)
+                    self.layout.addWidget(self._build_control_edit_card(entry), current_layout_row, 2)
+
+                    del_btn = QPushButton("Remove")
+                    del_btn.setStyleSheet("color: #ff5555; padding: 4px;")
+                    del_btn.clicked.connect(lambda checked, idx=self.entries.index(entry): self.remove_item(idx))
+                    self.layout.addWidget(del_btn, current_layout_row, 3)
+                else:
+                    # A toggle or choice fits in a button group's row; a slider needs a row of its own.
+                    compact = in_button_group and current_btn_layout is not None and not isinstance(entry, SliderEntry)
+                    control = self._build_control(entry, show_label=compact)
+                    if compact:
+                        current_btn_layout.addWidget(control)
+                    else:
+                        lbl = QLabel(entry.label)
+                        lbl.setFont(self.font)
+                        lbl.setContentsMargins(20 if current_section_active else 5, 0, 0, 0)
+                        lbl.setContextMenuPolicy(Qt.CustomContextMenu)
+                        lbl.customContextMenuRequested.connect(
+                            lambda pos, e=entry, w=lbl: self._show_control_context_menu(pos, e, w)
+                        )
+                        self.layout.addWidget(lbl, current_layout_row, 1)
+                        self.layout.addWidget(control, current_layout_row, 2)
+
+                current_layout_row += 1
+                continue
+
             # --- Row Logic ---
             if is_hidden:
                 continue
@@ -1316,16 +1583,25 @@ class TelemetryWatch(QWidget):
 
     def update_config_schema(self, config_: dict, schema_: dict):
         # self.print(f"update_config_schema: {config_}")
+        if self._quiet_echo is not None:
+            quiet, self._quiet_echo = self._quiet_echo, None
+            if config_ == quiet:
+                # The echo of a control's own value save: the entries already hold it, and a
+                # rebuild would take the control from under the mouse or the keyboard.
+                return
         raw_entries = config_.get("entries", [])
         # self.print(f"id: {self.watch_id}")
         self.name = config_.get("name")
 
         existing_by_key = {}
+        existing_controls = {}
         for entry in self.entries:
             # Check if entry has a key attribute (RowEntry, ButtonEntry, GroupStartEntry, GroupEndEntry)
             if isinstance(entry, RowEntry):
                 # Sections use labels as their structural identity since they lack random IDs
                 existing_by_key[entry.key] = entry
+            elif isinstance(entry, ControlEntry):
+                existing_controls[(entry.type, entry.key)] = entry
 
         self.default_target = config_.get("default_target", "")
         self.command_history = list(config_.get("command_history", []))
@@ -1377,6 +1653,17 @@ class TelemetryWatch(QWidget):
                         target_device=e.get("target_device", ""),
                     )
                 )
+            elif e.get("type") in CONTROL_ENTRY_TYPES:
+                control_entry = CONTROL_ENTRY_TYPES[e["type"]].from_dict(e)
+                old_control = existing_controls.get((control_entry.type, control_entry.key))
+                if old_control is not None:
+                    control_entry.runtime = old_control.runtime
+                    # A new module to read back from: the old one's last value is not its value
+                    if old_control.readback != control_entry.readback:
+                        control_entry.runtime.readback_seq = dtypes.SEQ_NONE
+                        control_entry.runtime.readback_text = None
+                control_entry.readback_module = self.gui_context.id_registry.resolve_module(control_entry.readback)
+                self.entries.append(control_entry)
             else:
                 row_key = e.get("key")
                 mods = self.gui_context.id_registry.resolve_modules(e.get("modules", []))
@@ -1397,19 +1684,220 @@ class TelemetryWatch(QWidget):
 
     # --- Prompts ---
 
+    def _config_dict(self) -> dict:
+        return {
+            "name": self.name,
+            "tab_name": self.tab_name,
+            "id": self.watch_id,
+            "default_target": self.default_target,
+            "command_history": self.command_history,
+            "device_cache": self.device_cache,
+            "entries": [e.to_dict() for e in self.entries],
+        }
+
     def save_config(self):
         print(f"command_history: {self.command_history}")
-        self.node.send_config(
-            {
-                "name": self.name,
-                "tab_name": self.tab_name,
-                "id": self.watch_id,
-                "default_target": self.default_target,
-                "command_history": self.command_history,
-                "device_cache": self.device_cache,
-                "entries": [e.to_dict() for e in self.entries],
-            }
+        self.node.send_config(self._config_dict())
+
+    def _save_control_value(self, entry: "ControlEntry"):
+        """Saves a control's last value (or its slider/number mode) without the rebuild that
+        follows a save: update_config_schema skips the echo of exactly this config."""
+        config = self._config_dict()
+        self._quiet_echo = config
+        self.node.send_config(config)
+
+    def _send_control_value(self, entry: "ControlEntry", value) -> bool:
+        """Sends a control's command with `value` in it; False when nothing was sent."""
+        target = entry.target_device or self.default_target
+        if not target:
+            self._show_send_problem(f"Not sent: '{entry.label}' has no target device (set one in Edit)")
+            return False
+        decimals = entry.decimals() if isinstance(entry, SliderEntry) else 0
+        try:
+            command = render_command(entry.command_payload, value, decimals)
+        except CommandTemplateError as e:
+            self._show_send_problem(f"Not sent: bad command template for '{entry.label}': {e}")
+            return False
+        self._send_command_to_target(command, target)
+        return True
+
+    def _build_control(self, entry: "ControlEntry", show_label: bool = False) -> QWidget:
+        send, save = self._send_control_value, self._save_control_value
+        if isinstance(entry, SliderEntry):
+            control = SliderControl(entry, send, save)
+        elif isinstance(entry, ToggleEntry):
+            control = ToggleControl(entry, send, save, show_label=show_label)
+        else:
+            control = ChoiceControl(entry, send, save, show_label=show_label)
+        if entry.runtime.readback_text is not None:
+            control.on_readback(entry.runtime.readback_text)
+        control.setContextMenuPolicy(Qt.CustomContextMenu)
+        control.customContextMenuRequested.connect(
+            lambda pos, e=entry, w=control: self._show_control_context_menu(pos, e, w)
         )
+        entry.control = control
+        return control
+
+    def _build_control_edit_card(self, entry: "ControlEntry") -> QWidget:
+        content = QWidget()
+        content.setObjectName("CommandCard")
+        content.setStyleSheet(
+            "QWidget#CommandCard { background-color: #2b2b2b; border: 1px solid #3d3d3d; border-radius: 4px; }"
+        )
+        card = QVBoxLayout(content)
+        card.setContentsMargins(8, 4, 8, 4)
+        card.setSpacing(4)
+
+        first = QHBoxLayout()
+        first.setSpacing(8)
+        device_combo = RequestComboBox()
+        device_combo.aboutToShowPopup.connect(self._trigger_device_fetch)
+        if entry.target_device:
+            device_combo.addItem(self._get_device_display_name(entry.target_device), entry.target_device)
+        else:
+            device_combo.addItem("None", "")
+        device_combo.currentIndexChanged.connect(
+            lambda idx, e=entry, cb=device_combo: self._handle_button_target_change(cb, e)
+        )
+        payload_input = QLineEdit(entry.command_payload)
+        payload_input.setPlaceholderText("Command, e.g. set pwm {value} or {value:.2f}")
+        payload_input.setToolTip(
+            "{value} is replaced by the picked value; {value:.2f}, {value:#x} and other Python format specs work.\n"
+            "Without {value} the value is sent after the command; an empty command sends the value alone."
+        )
+        payload_input.setStyleSheet(
+            "QLineEdit { font-family: 'Consolas', 'Monaco', monospace; background-color: #1e1e1e; color: #9cdcfe;"
+            " border: 1px solid #333; padding: 2px 5px; }"
+        )
+        payload_input.textEdited.connect(lambda text, e=entry: setattr(e, "command_payload", text))
+        readback = ModuleDropLineEdit(entry.readback)
+        readback.setPlaceholderText("readback: device.module")
+        readback.setToolTip(
+            "The module whose latest value the device reports; the control follows it when idle.\n"
+            "Drop a module from the telemetry table or a watch row here."
+        )
+        readback.textChanged.connect(lambda text, e=entry: setattr(e, "readback", text.strip()))
+        first.addWidget(QLabel("🎯"))
+        first.addWidget(device_combo)
+        first.addWidget(QLabel("⌨"))
+        first.addWidget(payload_input, 2)
+        first.addWidget(QLabel("↩"))
+        first.addWidget(readback, 1)
+        card.addLayout(first)
+
+        second = QHBoxLayout()
+        second.setSpacing(6)
+        if isinstance(entry, SliderEntry):
+            for title, attr, allow_none in (
+                ("min", "min_value", False),
+                ("max", "max_value", False),
+                ("step", "step", False),
+                ("default", "default", True),
+            ):
+                second.addWidget(QLabel(title))
+                second.addWidget(self._number_edit(entry, attr, allow_none))
+            second.addWidget(QLabel("unit"))
+            unit = QLineEdit(entry.unit)
+            unit.setFixedWidth(50)
+            unit.textEdited.connect(lambda text, e=entry: setattr(e, "unit", text.strip()))
+            second.addWidget(unit)
+            for title, attr, tip in (
+                ("live", "live", "Send while dragging (at most every 100 ms), not only on release"),
+                ("log", "log_scale", "Logarithmic scale (needs min > 0)"),
+                ("number only", "number_only", "A number box with a Send button, no slider"),
+            ):
+                box = QCheckBox(title)
+                box.setToolTip(tip)
+                box.setChecked(getattr(entry, attr))
+                box.toggled.connect(lambda checked, e=entry, a=attr: setattr(e, a, checked))
+                second.addWidget(box)
+        elif isinstance(entry, ToggleEntry):
+            for title, attr in (("on", "on_value"), ("off", "off_value")):
+                second.addWidget(QLabel(title))
+                edit = QLineEdit(getattr(entry, attr))
+                edit.setFixedWidth(90)
+                edit.setToolTip("Put into the command as {value}")
+                edit.textEdited.connect(lambda text, e=entry, a=attr: setattr(e, a, text))
+                second.addWidget(edit)
+        else:
+            second.addWidget(QLabel("options"))
+            options = QLineEdit(format_choice_options(entry.options))
+            options.setPlaceholderText("Idle=0, Run=1, Boost=2")
+            options.setToolTip("label=value pairs, comma separated; a bare word is its own value")
+            options.textEdited.connect(lambda text, e=entry: setattr(e, "options", parse_choice_options(text)))
+            second.addWidget(options, 1)
+        second.addStretch()
+        card.addLayout(second)
+        return content
+
+    @staticmethod
+    def _number_edit(entry: "SliderEntry", attr: str, allow_none: bool) -> QLineEdit:
+        current = getattr(entry, attr)
+        edit = QLineEdit("" if current is None else str(current))
+        edit.setFixedWidth(60)
+        if allow_none:
+            edit.setPlaceholderText("none")
+
+        def _on_edited(text: str, e=entry, a=attr):
+            text = text.strip()
+            if not text and allow_none:
+                setattr(e, a, None)
+                edit.setStyleSheet("")
+                return
+            try:
+                number = int(text)
+            except ValueError:
+                try:
+                    number = float(text)
+                except ValueError:
+                    edit.setStyleSheet("QLineEdit { border: 1px solid #ff5555; }")
+                    return
+            setattr(e, a, number)
+            edit.setStyleSheet("")
+
+        edit.textEdited.connect(_on_edited)
+        return edit
+
+    def _show_control_context_menu(self, pos, entry: "ControlEntry", widget: QWidget):
+        menu = QMenu(self)
+        title = menu.addAction(f"{entry.label}")
+        title.setEnabled(False)
+        menu.addSeparator()
+        control = entry.control
+        if isinstance(entry, SliderEntry) and isinstance(control, SliderControl):
+            send_now = menu.addAction(f"Send {control.value_label.text() or entry.runtime.display_value}")
+            send_now.triggered.connect(lambda: control.send_value(entry.runtime.display_value))
+            if entry.default is not None:
+                reset = menu.addAction(f"Reset to default ({entry.default})")
+                reset.triggered.connect(lambda: control.send_value(entry.default))
+            if not entry.number_only:
+                switch = menu.addAction("Number box" if entry.mode == "slider" else "Slider")
+                switch.triggered.connect(control.toggle_mode)
+        elif isinstance(entry, ToggleEntry) and isinstance(control, ToggleControl):
+            resend = menu.addAction("Send again")
+            resend.triggered.connect(lambda: control.send_state(control.isChecked()))
+        elif isinstance(entry, ChoiceEntry) and isinstance(control, ChoiceControl):
+            if entry.runtime.display_value is not None:
+                resend = menu.addAction("Send again")
+                resend.triggered.connect(lambda: control.send_choice(entry.runtime.display_value))
+        if entry.readback:
+            menu.addSeparator()
+            shown = entry.runtime.readback_text.strip() if entry.runtime.readback_text else "nothing yet"
+            reported = menu.addAction(f"Device reports: {shown}")
+            reported.setEnabled(False)
+            graph = menu.addAction(f"View Graph ({entry.readback})")
+            graph.triggered.connect(
+                lambda: (
+                    entry.readback_module is not None
+                    and self.gui_context.create_widget(
+                        WidgetName.TELEMETRY_PLOTTER,
+                        f"Graph: {entry.label} ({entry.readback})",
+                        as_window=True,
+                        params={"modules": [entry.readback_module]},
+                    )
+                )
+            )
+        menu.exec_(widget.mapToGlobal(pos))
 
     def _handle_default_target_change(self, index):
         # Get the ID (userData) instead of the text
@@ -1462,6 +1950,9 @@ class TelemetryWatch(QWidget):
             module_count = snap.bundle().count
             try:
                 for entry in self.entries:
+                    if isinstance(entry, ControlEntry):
+                        self._update_control(entry, snap, sequences, module_count, now)
+                        continue
                     if not isinstance(entry, RowEntry) or not entry.value_label:
                         continue
 
@@ -1518,6 +2009,21 @@ class TelemetryWatch(QWidget):
             finally:
                 sequences.release()
 
+    @staticmethod
+    def _update_control(entry: "ControlEntry", snap, sequences, module_count: int, now: float):
+        """Hands a control its readback module's latest message when it changes, and lets it
+        follow that value once the user has left it alone."""
+        control = entry.control
+        if control is None or not isValid(control):
+            return
+        module = entry.readback_module
+        if module is not None:
+            seq = sequences[module.id] if module.id < module_count else dtypes.SEQ_NONE
+            if seq != entry.runtime.readback_seq:
+                entry.runtime.readback_seq = seq
+                control.on_readback(snap.get_message(module.id) if seq != dtypes.SEQ_NONE else None)
+        control.follow(now)
+
     @classmethod
     def new_watch(cls, name, parent: dict = None):
         parent = parent or {}
@@ -1563,6 +2069,20 @@ class TelemetryWatch(QWidget):
 
     def prompt_add_button(self):
         self.entries.append(ButtonEntry(label="New Command"))
+        self.save_config()
+
+    def prompt_add_slider(self):
+        self.entries.append(SliderEntry(label="New Slider"))
+        self.save_config()
+
+    def prompt_add_toggle(self):
+        self.entries.append(ToggleEntry(label="New Toggle"))
+        self.save_config()
+
+    def prompt_add_choice(self):
+        self.entries.append(
+            ChoiceEntry(label="New Choice", options=[{"label": "Off", "value": "0"}, {"label": "On", "value": "1"}])
+        )
         self.save_config()
 
     def prompt_add_button_group(self):
@@ -1714,7 +2234,9 @@ class TelemetryWatch(QWidget):
     def _on_send_failed(self, target: str, message: str):
         """Shows a failed send where it was clicked: the watch button or the command input."""
         name = self._get_device_display_name(target)
-        text = f"Send to '{name}' failed: {message}"
+        self._show_send_problem(f"Send to '{name}' failed: {message}")
+
+    def _show_send_problem(self, text: str):
         self.print(text)
         QToolTip.showText(QCursor.pos(), text, self)
 
